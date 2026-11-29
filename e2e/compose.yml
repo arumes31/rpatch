@@ -1,0 +1,46 @@
+# End-to-end test stack (see run.sh): the server built from this checkout,
+# PostgreSQL, and a Debian host that runs the real installer and agent.
+name: rpatch-e2e
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: rpatch
+      POSTGRES_PASSWORD: e2e
+      POSTGRES_DB: rpatch
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U rpatch -d rpatch"]
+      interval: 2s
+      retries: 30
+
+  server:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+      args:
+        VERSION: e2e
+    environment:
+      DB_URL: postgres://rpatch:e2e@postgres:5432/rpatch?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?}
+      REGISTRATION_SECRET: ${REGISTRATION_SECRET:?}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?}
+      COMMAND_SIGNING_KEY: ${COMMAND_SIGNING_KEY:?}
+      BASE_URL: http://localhost:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      retries: 30
+
+  # Shares the server's network namespace, so the agent reaches it on
+  # loopback (plain HTTP is only allowed there).
+  agent:
+    image: debian:bookworm
+    network_mode: "service:server"
+    command: ["sleep", "infinity"]
+    depends_on:
+      - server
