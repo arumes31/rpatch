@@ -97,3 +97,24 @@ func TestAptManagerFull(t *testing.T) {
 		}
 	})
 }
+
+func TestAptWaitsForTheDpkgLock(t *testing.T) {
+	oldExec := execCommandContext
+	defer func() { execCommandContext = oldExec }()
+	var calls [][]string
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		calls = append(calls, append([]string{name}, arg...))
+		return getMockCommand(ctx, name, arg...)
+	}
+	m := &AptManager{}
+	_, _ = m.ApplyUpdates(context.Background(), nil)
+	_ = m.Cleanup(context.Background())
+	if len(calls) != 3 {
+		t.Fatalf("calls: %v", calls)
+	}
+	for _, c := range calls {
+		if len(c) < 3 || c[1] != "-o" || c[2] != "DPkg::Lock::Timeout=900" {
+			t.Errorf("apt-get without lock timeout: %v", c)
+		}
+	}
+}

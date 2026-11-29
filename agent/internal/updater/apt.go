@@ -9,11 +9,15 @@ import (
 	"strings"
 )
 
+// lockWait makes apt wait for the dpkg lock (held by unattended-upgrades,
+// for example) instead of failing at once with exit status 100.
+var lockWait = []string{"-o", "DPkg::Lock::Timeout=900"}
+
 // AptManager implements the PackageManager interface for apt (Debian/Ubuntu).
 type AptManager struct{}
 
 func (m *AptManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
-	cmd := execCommandContext(ctx, "apt-get", "update")
+	cmd := execCommandContext(ctx, "apt-get", append(lockWait, "update")...)
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 
 	var out bytes.Buffer
@@ -54,7 +58,7 @@ func (m *AptManager) ApplyUpdates(ctx context.Context, packages []string) (Updat
 	}
 
 	var out bytes.Buffer
-	update := execCommandContext(ctx, "apt-get", "update")
+	update := execCommandContext(ctx, "apt-get", append(lockWait, "update")...)
 	update.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 	update.Stdout = &out
 	update.Stderr = &out
@@ -62,7 +66,7 @@ func (m *AptManager) ApplyUpdates(ctx context.Context, packages []string) (Updat
 		return UpdateResult{Success: false, Output: out.String(), Error: err}, err
 	}
 
-	cmd := execCommandContext(ctx, "apt-get", args...)
+	cmd := execCommandContext(ctx, "apt-get", append(append([]string{}, lockWait...), args...)...)
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a")
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -111,7 +115,7 @@ func (m *AptManager) PreFlightCheck(ctx context.Context) error {
 }
 
 func (m *AptManager) Cleanup(ctx context.Context) error {
-	cmd := execCommandContext(ctx, "apt-get", "autoremove", "-y")
+	cmd := execCommandContext(ctx, "apt-get", append(lockWait, "autoremove", "-y")...)
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 	return cmd.Run()
 }
