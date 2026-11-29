@@ -22,6 +22,13 @@ services:
       - TRUSTED_PROXY=${TRUSTED_PROXY:-}
       # Hostname of the host running rpatch; it is patched after all others.
       - RPATCH_CONTROL_HOST=${RPATCH_CONTROL_HOST:-}
+      # Mail for window summaries and stops (see README).
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASS=${SMTP_PASS:-}
+      - MAIL_FROM=${MAIL_FROM:-}
+      - MAIL_TO=${MAIL_TO:-}
       # Serve HTTPS directly (agents require TLS); paths inside the container,
       # e.g. /app/data/tls/server.crt. The certificate must cover the host
       # name agents use in SERVER_URL.
