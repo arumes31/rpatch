@@ -70,7 +70,8 @@ func TestDisableUnattendedUpgrades(t *testing.T) {
 	oldCfg := aptConfigFunc
 	t.Cleanup(func() { aptConfigFunc = oldCfg })
 	aptConfigFunc = func() ([]byte, error) { return []byte(`APT::Periodic::Unattended-Upgrade "1";`), nil }
-	if !autoUpdatesEnabled() {
+	refreshAutoUpdates()
+	if !autoUpdatesEnabled() || !collectMetrics().AutoUpdates {
 		t.Error("enabled unattended-upgrades not reported")
 	}
 	aptConfigFunc = func() ([]byte, error) { return []byte(`APT::Periodic::Unattended-Upgrade "0";`), nil }

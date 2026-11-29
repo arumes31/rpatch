@@ -57,7 +57,7 @@ func readProc(name string) string {
 
 // collectMetrics reads disk, memory, load and uptime. Missing values stay 0.
 func collectMetrics() *HostMetrics {
-	m := &HostMetrics{CPUs: runtime.NumCPU(), AutoUpdates: autoUpdatesEnabled()}
+	m := &HostMetrics{CPUs: runtime.NumCPU(), AutoUpdates: autoUpdates.Load()}
 	seen := map[uint64]bool{}
 	for _, p := range []string{"/", "/var", "/boot"} {
 		free, total, err := diskUsageFunc(p)
@@ -106,8 +106,13 @@ var (
 	noUnattendedFile    = "/etc/apt/apt.conf.d/99rpatch-no-unattended"
 	noUnattendedContent = "// Managed by rpatch: patching runs in the rpatch window.\nAPT::Periodic::Unattended-Upgrade \"0\";\n"
 	aptConfigFunc       = func() ([]byte, error) {
-		return exec.Command("apt-config", "dump", "APT::Periodic::Unattended-Upgrade").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "apt-config", "dump", "APT::Periodic::Unattended-Upgrade").Output()
 	}
+	// autoUpdates caches autoUpdatesEnabled: the heartbeat must not fork
+	// apt-config every 30 seconds. Refreshed at start and after each job.
+	autoUpdates atomic.Bool
 	disableTimerFunc = func() error {
 		return exec.Command("systemctl", "disable", "--now", "apt-daily-upgrade.timer").Run()
 	}
@@ -130,6 +135,8 @@ func disableUnattendedUpgrades() {
 	}
 	_ = disableTimerFunc()
 }
+
+func refreshAutoUpdates() { autoUpdates.Store(autoUpdatesEnabled()) }
 
 func autoUpdatesEnabled() bool {
 	if !isApt() {

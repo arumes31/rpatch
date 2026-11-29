@@ -106,9 +106,6 @@ sequenceDiagram
 | `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for fleet alerts and job notifications | - | No |
 | `TEAMS_WEBHOOK_URL` | Microsoft Teams webhook URL for fleet alerts and job notifications | - | No |
 | `RPATCH_CONTROL_HOST` | Hostname of the host that runs rpatch itself; it is patched (and its agent updated) after all other hosts | - | No |
-| `SMTP_HOST` / `SMTP_PORT` | Mail server for window summaries and stops (STARTTLS on submission, default port `587`) | - | No |
-| `SMTP_USER` / `SMTP_PASS` | Mailbox login (only sent over TLS) | - | No |
-| `MAIL_FROM` / `MAIL_TO` | Sender and comma-separated recipients; mail is off unless `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO` are set | - | No |
 
 In Docker Compose, PostgreSQL and Redis are only published on `127.0.0.1`, and
 Redis requires `REDIS_PASSWORD`.
@@ -212,7 +209,7 @@ keeps the enrollment. The host appears on the Fleet page within seconds.
   10 minutes of the window. A host whose patch fails gets **one retry** at the
   end of the window. After two consecutive failures the window stops and a
   `window_paused` notification is sent; every window ends with a
-  `window_summary` (Discord, Slack, Teams webhooks and mail).
+  `window_summary` (Discord, Slack, Teams).
 - **Pause** stops the window before the next host (the running host finishes);
   the state survives restarts. **Blackout dates** skip the window on those days.
 - The host named in `RPATCH_CONTROL_HOST` is patched last, after the retries.

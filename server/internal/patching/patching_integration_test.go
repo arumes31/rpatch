@@ -430,3 +430,32 @@ func TestAgentRollout(t *testing.T) {
 		t.Fatalf("commands: %s (the control host must wait until the others succeeded)", got)
 	}
 }
+
+func TestFailedRetryDoesNotStopTheControlHost(t *testing.T) {
+	testDB(t)
+	enroll(t, "ok1", "fine", "boot", 1)
+	enroll(t, "bad", "broken", "boot", 900) // last regular slot, always fails
+	enroll(t, "ctl", "ctl", "boot", 999)
+	old := ControlHost
+	t.Cleanup(func() { ControlHost = old })
+	ControlHost = "ctl"
+	f := &fakeFleet{online: map[string]bool{"ok1": true, "bad": true, "ctl": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		if node == "bad" {
+			_ = HandleResult(node, Result{JobID: cmd.ID, Error: "exit status 100", Pending: -1})
+			return
+		}
+		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
+	}
+	installFake(t, f)
+	Default.run(context.Background(), true)
+	if got := strings.Join(f.sent, ","); got != "ok1:apply_updates,bad:apply_updates,bad:apply_updates,ctl:apply_updates" {
+		t.Fatalf("order: %s", got)
+	}
+	if lastNote(f, "window_paused") != "" {
+		t.Fatal("a failed retry stopped the window")
+	}
+	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "2 ok, 0 rebooted, 1 failed, 0 skipped") {
+		t.Fatalf("summary: %q", msg)
+	}
+}

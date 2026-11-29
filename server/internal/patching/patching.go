@@ -493,7 +493,13 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 		}
 		switch kind {
 		case "failed":
-			// Two failures in a row stop the window.
+			// Two failures in a row stop the window. A failed retry does
+			// not count: the host already counted once, and a single broken
+			// host must not stop the hosts after it (the control host).
+			if firstErr[n.ID] != "" {
+				failed = append(failed, n.Hostname+": "+msg)
+				break
+			}
 			if consecutiveFailures++; consecutiveFailures >= 2 && stopReason == "" {
 				stopReason = "stopped after failures"
 				notify(webhooks.WebhookPayload{Event: "window_paused", Message: "Patch window stopped after two consecutive failures, last: " + n.Hostname + ": " + msg})

@@ -277,6 +277,7 @@ func RunAgent(ctx context.Context) {
 
 	reportInterruptedJob(func() *state.State { st, _ := loadStateFunc(); return st }())
 	disableUnattendedUpgrades()
+	refreshAutoUpdates()
 	go runWatchdog(ctx)
 
 	serverURL := os.Getenv("SERVER_URL")

@@ -171,6 +171,7 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 
 	jobRunning.Store(true)
 	defer jobRunning.Store(false)
+	defer refreshAutoUpdates() // a package upgrade may change the apt config
 	ctx, cancel := context.WithTimeout(ctx, actionTimeout(cmd.Action))
 	defer cancel()
 	if cmd.Action == "apply_updates" || cmd.Action == "check_updates" {
