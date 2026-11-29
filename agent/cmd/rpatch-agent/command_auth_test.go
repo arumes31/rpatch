@@ -111,62 +111,40 @@ func TestVerifyManifest(t *testing.T) {
 	TrustedPubKey = base64.StdEncoding.EncodeToString(pub)
 
 	sum := sha256.Sum256([]byte("binary"))
-	manifest := func(version, goos string, size int64) ([]byte, []byte) {
-		data, err := json.Marshal(agentManifest{Version: version, OS: goos, Arch: runtime.GOARCH, SHA256: hex.EncodeToString(sum[:]), Size: size})
+	type manifestCase struct {
+		data, sig []byte
+		version   string
+		build     string
+	}
+	signed := func(version, goos string, size, built int64) manifestCase {
+		data, err := json.Marshal(agentManifest{Version: version, OS: goos, Arch: runtime.GOARCH, SHA256: hex.EncodeToString(sum[:]), Size: size, Built: built})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return data, []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, data)))
+		return manifestCase{data, []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, data))), "abc", "1000"}
 	}
 
-	data, sig := manifest("1.3.0", runtime.GOOS, 6)
-	if _, err := verifyManifest(data, sig, "1.2.9"); err != nil {
+	ok := signed("def", runtime.GOOS, 6, 2000)
+	if _, err := verifyManifest(ok.data, ok.sig, "abc", "1000"); err != nil {
 		t.Fatalf("valid manifest rejected: %v", err)
 	}
-	if _, err := verifyManifest(data, sig, "dev"); err != nil {
+	if _, err := verifyManifest(ok.data, ok.sig, "dev", "0"); err != nil {
 		t.Fatalf("development build refused update: %v", err)
 	}
-	type manifestCase struct {
-		data, sig []byte
-		current   string
-	}
-	signed := func(version, goos string, size int64) manifestCase {
-		d, s := manifest(version, goos, size)
-		return manifestCase{d, s, "1.0.0"}
-	}
 	for name, tc := range map[string]manifestCase{
-		"rollback":    {data, sig, "1.3.0"},
-		"older":       {data, sig, "v2.0.0"},
-		"bad sig":     {data, []byte(base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))), "1.0.0"},
-		"tampered":    {append([]byte(" "), data...), sig, "1.0.0"},
-		"wrong os":    signed("9.0.0", "plan9", 6),
-		"oversized":   signed("9.0.0", runtime.GOOS, maxAgentBinaryBytes+1),
-		"bad version": signed("latest", runtime.GOOS, 6),
+		"same version": {ok.data, ok.sig, "def", "1000"},
+		"older build":  {ok.data, ok.sig, "abc", "2000"},
+		"bad sig":      {ok.data, []byte(base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))), "abc", "1000"},
+		"tampered":     {append([]byte(" "), ok.data...), ok.sig, "abc", "1000"},
+		"wrong os":     signed("def", "plan9", 6, 2000),
+		"oversized":    signed("def", runtime.GOOS, maxAgentBinaryBytes+1, 2000),
+		"no version":   signed("", runtime.GOOS, 6, 2000),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := verifyManifest(tc.data, tc.sig, tc.current); err == nil {
+			if _, err := verifyManifest(tc.data, tc.sig, tc.version, tc.build); err == nil {
 				t.Fatal("manifest accepted")
 			}
 		})
-	}
-}
-
-func TestIsNewerVersion(t *testing.T) {
-	for _, tc := range []struct {
-		candidate, current string
-		want               bool
-	}{
-		{"1.2.4", "1.2.3", true},
-		{"v1.10.0", "1.9.9", true},
-		{"1.2.3", "1.2.3", false},
-		{"1.2", "1.2.0", false},
-		{"1.2.3-rc1", "1.2.2", true},
-		{"1.0.0", "dev", true},
-		{"garbage", "1.0.0", false},
-	} {
-		if got := isNewerVersion(tc.candidate, tc.current); got != tc.want {
-			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tc.candidate, tc.current, got, tc.want)
-		}
 	}
 }
 

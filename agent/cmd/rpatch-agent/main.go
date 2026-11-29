@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,11 +30,25 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-var TrustedPubKey = os.Getenv("TRUSTED_PUB_KEY")
+// trustedPubKeyBuild is the release signing key, set at build time with
+// -ldflags "-X main.trustedPubKeyBuild=<base64>"; TRUSTED_PUB_KEY overrides it.
+var trustedPubKeyBuild string
+
+var TrustedPubKey = firstNonEmpty(os.Getenv("TRUSTED_PUB_KEY"), trustedPubKeyBuild)
+
+// buildUnix is the build time (Unix seconds, -X main.buildUnix=...). A
+// self-update only accepts a signed build that is newer.
+var buildUnix = "0"
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
 
 // Version is the agent release version, set at build time with
-// -ldflags "-X main.Version=<version>". Self-updates refuse manifests that
-// are not newer than this version.
+// -ldflags "-X main.Version=<version>".
 var Version = "dev"
 
 const (
@@ -61,6 +76,7 @@ const (
 	MsgTypeLog       = "log"
 	MsgTypeResult    = "result"
 	MsgTypeAck       = "ack"
+	MsgTypeProgress  = "progress"
 )
 
 type WSMessage struct {
@@ -69,14 +85,15 @@ type WSMessage struct {
 }
 
 type HeartbeatPayload struct {
-	MacAddress   string `json:"mac_address"`
-	Hostname     string `json:"hostname"`
-	OS           string `json:"os"`
-	OSVersion    string `json:"os_version"`
-	Kernel       string `json:"kernel"`
-	BootID       string `json:"boot_id"`
-	AgentVersion string `json:"agent_version"`
-	RebootNeeded bool   `json:"reboot_needed"`
+	MacAddress   string       `json:"mac_address"`
+	Hostname     string       `json:"hostname"`
+	OS           string       `json:"os"`
+	OSVersion    string       `json:"os_version"`
+	Kernel       string       `json:"kernel"`
+	BootID       string       `json:"boot_id"`
+	AgentVersion string       `json:"agent_version"`
+	RebootNeeded bool         `json:"reboot_needed"`
+	Metrics      *HostMetrics `json:"metrics,omitempty"`
 }
 
 type CommandPayload struct {
@@ -259,6 +276,9 @@ func RunAgent(ctx context.Context) {
 	}
 
 	reportInterruptedJob(func() *state.State { st, _ := loadStateFunc(); return st }())
+	disableUnattendedUpgrades()
+	refreshAutoUpdates()
+	go runWatchdog(ctx)
 
 	serverURL := os.Getenv("SERVER_URL")
 	if serverURL == "" {
@@ -270,20 +290,40 @@ func RunAgent(ctx context.Context) {
 		log.Fatalf("Invalid controller configuration: %v", err)
 	}
 
+	backoff := minBackoff
 	for {
+		markAlive()
+		started := time.Now()
 		err := connectOnce(ctx, serverURL, nodeID, pm)
 		if errors.Is(err, errRetryNow) {
 			continue
 		}
-		if err != nil {
-			log.Printf("Connection error: %v. Retrying in 30s...", err)
+		if time.Since(started) > time.Minute {
+			backoff = minBackoff // the session ran; reconnect quickly
 		}
+		wait := jitter(backoff)
+		if err != nil {
+			log.Printf("Connection error: %v. Retrying in %v...", err, wait.Round(time.Second))
+		}
+		backoff = min(backoff*2, maxBackoff)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(30 * time.Second):
+		case <-time.After(wait):
 		}
 	}
+}
+
+// Reconnect backoff: quick after a control-plane restart, at most 30s.
+var (
+	minBackoff = 2 * time.Second
+	maxBackoff = 30 * time.Second
+)
+
+// jitter spreads reconnects of many agents over [d/2, d], so a wait never
+// exceeds the backoff cap.
+func jitter(d time.Duration) time.Duration {
+	return d/2 + time.Duration(rand.Int64N(int64(d)/2+1)) // #nosec G404 -- jitter, not security.
 }
 
 var (
@@ -405,6 +445,8 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	progressTicker := time.NewTicker(3 * time.Second)
+	defer progressTicker.Stop()
 	reconnect := time.NewTimer(sessionLifetime)
 	defer reconnect.Stop()
 	for {
@@ -417,7 +459,14 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 		case <-reconnect.C:
 			return errReconnect
 		case <-ticker.C:
+			markAlive()
 			err = sendHeartbeat()
+		case <-progressTicker.C:
+			if data, ok := progress.take(); ok {
+				if err = write(MsgTypeProgress, data); err != nil {
+					progress.resend() // send it on the next connection
+				}
+			}
 		case <-resultsReady:
 			err = flushResults()
 		}
@@ -439,6 +488,7 @@ func newHeartbeat(nodeID string, pm updater.PackageManager) HeartbeatPayload {
 		BootID:       bootID,
 		AgentVersion: Version,
 		RebootNeeded: pm.RebootRequired(),
+		Metrics:      collectMetrics(),
 	}
 }
 
@@ -508,6 +558,7 @@ type agentManifest struct {
 	Arch    string `json:"arch"`
 	SHA256  string `json:"sha256"`
 	Size    int64  `json:"size"`
+	Built   int64  `json:"built"` // Unix seconds; must be newer than this agent's build
 }
 
 var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResult {
@@ -517,20 +568,21 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 	}
 	client := controllerClient(5 * time.Minute)
 
-	manifestBytes, err := fetchLimited(ctx, client, serverURL, "/download/agent.manifest", maxManifestBytes)
+	binPath := "/download/rpatch-agent-" + runtime.GOOS + "-" + runtime.GOARCH
+	manifestBytes, err := fetchLimited(ctx, client, serverURL, binPath+".manifest", maxManifestBytes)
 	if err != nil {
 		return updater.UpdateResult{Success: false, Error: fmt.Errorf("failed to download manifest: %v", err)}
 	}
-	sigBytes, err := fetchLimited(ctx, client, serverURL, "/download/agent.manifest.sig", maxManifestBytes)
+	sigBytes, err := fetchLimited(ctx, client, serverURL, binPath+".manifest.sig", maxManifestBytes)
 	if err != nil {
 		return updater.UpdateResult{Success: false, Error: fmt.Errorf("failed to download manifest signature: %v", err)}
 	}
-	manifest, err := verifyManifest(manifestBytes, sigBytes, Version)
+	manifest, err := verifyManifest(manifestBytes, sigBytes, Version, buildUnix)
 	if err != nil {
 		return updater.UpdateResult{Success: false, Error: fmt.Errorf("manifest verification failed: %v", err)}
 	}
 
-	req, err := controllerRequest(ctx, "GET", serverURL, "/download/agent", nil)
+	req, err := controllerRequest(ctx, "GET", serverURL, binPath, nil)
 	if err != nil {
 		return updater.UpdateResult{Success: false, Error: err}
 	}
@@ -545,7 +597,12 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 		return updater.UpdateResult{Success: false, Error: fmt.Errorf("HTTP %d during agent download", resp.StatusCode)}
 	}
 
-	tmpFile, err := os.CreateTemp("", "rpatch-agent-*")
+	agentPath, err := os.Executable()
+	if err != nil {
+		return updater.UpdateResult{Success: false, Error: fmt.Errorf("failed to determine executable path: %v", err)}
+	}
+	// Next to the binary, so the final rename stays on one filesystem.
+	tmpFile, err := os.CreateTemp(filepath.Dir(agentPath), ".rpatch-agent-*")
 	if err != nil {
 		return updater.UpdateResult{Success: false, Error: err}
 	}
@@ -576,12 +633,7 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 		return updater.UpdateResult{Success: false, Error: err}
 	}
 
-	agentPath, err := os.Executable()
-	if err != nil {
-		return updater.UpdateResult{Success: false, Error: fmt.Errorf("failed to determine executable path: %v", err)}
-	}
-
-	backupPath := agentPath + ".bak." + fmt.Sprint(time.Now().Unix())
+	backupPath := agentPath + ".bak"
 	if err := os.Rename(agentPath, backupPath); err != nil && !os.IsNotExist(err) {
 		return updater.UpdateResult{Success: false, Error: err}
 	}
@@ -592,8 +644,8 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 	}
 
 	log.Printf("Agent updated from %s to %s", Version, manifest.Version)
-	out, err := restartAgent(ctx)
-	return updater.UpdateResult{Success: err == nil, Output: string(out), Error: err}
+	// executeCommand restarts the service once the result is delivered.
+	return updater.UpdateResult{Success: true, Output: "updated to " + manifest.Version}
 }
 
 // fetchLimited downloads a small controller resource, failing if it exceeds limit.
@@ -622,8 +674,10 @@ func fetchLimited(ctx context.Context, client *http.Client, serverURL, endpoint 
 }
 
 // verifyManifest checks the manifest signature against TRUSTED_PUB_KEY and
-// that it targets this platform with a version newer than currentVersion.
-func verifyManifest(manifestBytes, sigBase64 []byte, currentVersion string) (*agentManifest, error) {
+// that it targets this platform with another version built after this one
+// (versions are commit hashes, so the build time orders them; an older
+// signed build cannot be replayed).
+func verifyManifest(manifestBytes, sigBase64 []byte, currentVersion, currentBuild string) (*agentManifest, error) {
 	if TrustedPubKey == "" {
 		return nil, fmt.Errorf("TRUSTED_PUB_KEY not set: refusing to verify signature")
 	}
@@ -657,57 +711,14 @@ func verifyManifest(manifestBytes, sigBase64 []byte, currentVersion string) (*ag
 	if len(m.SHA256) != sha256.Size*2 {
 		return nil, fmt.Errorf("invalid binary hash")
 	}
-	if !isNewerVersion(m.Version, currentVersion) {
-		return nil, fmt.Errorf("refusing update to version %q: not newer than %q", m.Version, currentVersion)
+	built, _ := strconv.ParseInt(currentBuild, 10, 64)
+	if m.Version == "" || m.Version == currentVersion {
+		return nil, fmt.Errorf("version %q is already running", m.Version)
+	}
+	if m.Built <= built {
+		return nil, fmt.Errorf("refusing build from %d: not newer than this build (%d)", m.Built, built)
 	}
 	return &m, nil
-}
-
-// parseVersion parses "v1.2.3" / "1.2.3" into numeric components.
-func parseVersion(v string) ([]int, bool) {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if i := strings.IndexAny(v, "-+"); i >= 0 {
-		v = v[:i]
-	}
-	if v == "" {
-		return nil, false
-	}
-	parts := strings.Split(v, ".")
-	out := make([]int, len(parts))
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
-			return nil, false
-		}
-		out[i] = n
-	}
-	return out, true
-}
-
-// isNewerVersion reports whether candidate is strictly newer than current.
-// Development builds (unparseable current version) accept any valid version.
-func isNewerVersion(candidate, current string) bool {
-	c, ok := parseVersion(candidate)
-	if !ok {
-		return false
-	}
-	cur, ok := parseVersion(current)
-	if !ok {
-		return true
-	}
-	for i := 0; i < len(c) || i < len(cur); i++ {
-		var a, b int
-		if i < len(c) {
-			a = c[i]
-		}
-		if i < len(cur) {
-			b = cur[i]
-		}
-		if a != b {
-			return a > b
-		}
-	}
-	return false
 }
 
 func restartAgent(ctx context.Context) ([]byte, error) {

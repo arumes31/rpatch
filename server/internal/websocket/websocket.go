@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"unicode/utf8"
 	"encoding/json"
 	"errors"
 	"log"
@@ -20,6 +21,23 @@ import (
 )
 
 var jwtSecret []byte
+
+
+// maxProgressOutput caps the live output stored for a running job.
+const maxProgressOutput = 16 << 10
+
+// tailUTF8 returns at most the last n bytes of s, starting on a character
+// boundary so the result stays valid UTF-8.
+func tailUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[len(s)-n:]
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return s
+}
 
 func init() {
 	secret := os.Getenv("JWT_SECRET")
@@ -191,6 +209,26 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			patching.HandleHeartbeat(nodeID, p.BootID)
 			if err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded); err != nil {
 				log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
+			}
+			if len(p.Metrics) > 0 {
+				if err := db.SaveMetrics(nodeID, p.Metrics); err != nil {
+					log.Printf("Failed to store metrics of %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
+				}
+			}
+
+		case "progress":
+			if !registered {
+				continue
+			}
+			var pr struct {
+				JobID  string `json:"job_id"`
+				Output string `json:"output"`
+			}
+			if err := json.Unmarshal(wsMsg.Payload, &pr); err != nil {
+				continue
+			}
+			if err := db.UpdateJobProgress(nodeID, pr.JobID, tailUTF8(pr.Output, maxProgressOutput)); err != nil {
+				log.Printf("Storing progress of job %q failed: %v", pr.JobID, err) // #nosec G706 -- %q escapes control characters.
 			}
 
 		case "result":

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/server/internal/api"
 	"github.com/arumes31/rpatch/server/internal/auth"
@@ -75,6 +76,25 @@ func TestHandleWebSocket(t *testing.T) {
 		}
 		_ = ws.WriteJSON(logMsg)
 
+		time.Sleep(50 * time.Millisecond)
+	})
+
+	t.Run("Metrics and progress", func(t *testing.T) {
+		ws, _, err := websocket.DefaultDialer.Dial(u, header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ws.Close() }()
+		send := func(typ, payload string) {
+			_ = ws.WriteJSON(struct {
+				Type    string          `json:"type"`
+				Payload json.RawMessage `json:"payload"`
+			}{typ, json.RawMessage(payload)})
+		}
+		send("progress", `{"job_id":"early","output":"ignored before the heartbeat"}`)
+		send("heartbeat", `{"mac_address":"test-mac","hostname":"test-node","metrics":{"load1":0.5}}`)
+		send("progress", `{"job_id":"j1","output":"Unpacking..."}`)
+		send("progress", `"not an object"`)
 		time.Sleep(50 * time.Millisecond)
 	})
 
@@ -419,5 +439,16 @@ func TestRevocationClosesLiveSessionAndRefusesReconnect(t *testing.T) {
 	}
 	if resp2 == nil || resp2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("reconnect: want 401, got %v", resp2)
+	}
+}
+
+func TestTailUTF8(t *testing.T) {
+	if got := tailUTF8("short", 10); got != "short" {
+		t.Fatalf("short: %q", got)
+	}
+	s := strings.Repeat("é", 10) // 20 bytes
+	got := tailUTF8(s, 7)        // would start inside a character
+	if !utf8.ValidString(got) || got != "ééé" {
+		t.Fatalf("tail: %q", got)
 	}
 }

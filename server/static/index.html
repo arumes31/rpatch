@@ -7,6 +7,7 @@
 <link rel="icon" type="image/png" href="/favicon.png">
 <link href="/assets/css/fonts.css" rel="stylesheet">
 <link href="/assets/css/app.css" rel="stylesheet">
+<script>document.documentElement.dataset.theme = localStorage.getItem('rpatch-theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');</script>
 </head>
 <body>
 <header>
@@ -17,6 +18,7 @@
     <a href="#settings" data-tab="settings">Settings</a>
     <a href="/setup">Add host</a>
   </nav>
+  <button id="theme" class="icon" title="Switch light/dark theme" aria-label="Switch light/dark theme"></button>
   <button id="logout">Sign out</button>
 </header>
 
@@ -33,16 +35,23 @@
       <div class="panel-head">
         <h2>Patch order</h2>
         <span class="muted" id="window-state"></span>
+        <button id="pause-window">Pause window</button>
         <button id="run-window" class="primary">Run window now</button>
       </div>
       <div class="timeline" id="timeline"></div>
     </div>
 
     <div class="panel">
-      <div class="panel-head"><h2>Hosts</h2><button id="check-all">Check all</button></div>
+      <div class="panel-head"><h2>Hosts</h2><span class="muted" id="rollout-state"></span><button id="update-agents">Update agents</button></div>
+      <div class="bulk">
+        <span class="muted" id="bulk-count">No hosts selected</span>
+        <button data-bulk="check_updates" disabled>Check</button>
+        <button data-bulk="apply_updates" disabled>Patch</button>
+        <button data-bulk="update_agent" disabled>Update agent</button>
+      </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Host</th><th>Status</th><th>Updates</th><th>Kernel</th><th>Last seen</th><th>Last patch</th><th>Policy</th><th><span class="hidden">Actions</span></th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="select-all" aria-label="Select all hosts"></th><th>Host</th><th>Status</th><th>Updates</th><th>Resources</th><th>Kernel</th><th>Last seen</th><th>Last patch</th><th>Policy</th><th><span class="hidden">Actions</span></th></tr></thead>
           <tbody id="nodes"></tbody>
         </table>
       </div>
@@ -70,9 +79,11 @@
         <label for="s-start">Start</label><input type="time" id="s-start" required>
         <label for="s-end">End</label><input type="time" id="s-end" required>
         <label for="s-tz">Timezone</label><input id="s-tz" required placeholder="Europe/Vienna">
+        <label for="s-blackout">Blackout dates</label><textarea id="s-blackout" rows="4" placeholder="2026-12-24&#10;2026-12-31" aria-describedby="blackout-help"></textarea>
+        <span></span><span class="muted" id="blackout-help">One date (YYYY-MM-DD) per line; no window runs on these days.</span>
         <span></span><button class="primary" type="submit">Save</button>
       </form>
-      <p class="muted" style="padding: 0 1rem 1rem; margin: 0">Hosts are patched one at a time in the order shown on the Fleet page (lower slot first). A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of the window.</p>
+      <p class="muted" style="padding: 0 1rem 1rem; margin: 0">Hosts are patched one at a time in the order shown on the Fleet page (lower slot first). A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of the window. A host whose patch fails gets one retry at the end; the host running rpatch itself is always patched last.</p>
     </div>
   </section>
 </main>
@@ -90,14 +101,19 @@ const ICONS = {
   patch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v3h16v-3"/></svg>',
   reboot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>',
   logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>',
+  rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13 7 4 4"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>',
 };
 const STATUS = {
   'up to date': 's-ok', 'updates': 's-warn', 'reboot required': 's-bad', 'patching': 's-info s-run',
   'checking': 's-info s-run', 'rebooting': 's-info s-run', 'offline': 's-off', 'unknown': 's-off',
 };
 const JOBSTATE = { ok: 's-ok', failed: 's-bad', sent: 's-info s-run', rebooting: 's-info s-run' };
-const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot' };
-let nodes = [], windowInfo = {}, settings = null;
+const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update' };
+let nodes = [], windowInfo = {}, settings = null, stats = {};
+const selected = new Set();
+const nameOf = (n) => n.display_name || n.hostname;
 
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -140,8 +156,8 @@ async function runAction(node, action, btn) {
   if (btn) btn.disabled = true;
   try {
     const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) });
-    if (res.ok) toast(`${ACTION[action]} started on ${node.hostname}`);
-    else toast(`${node.hostname}: ${(await res.text()).trim()}`);
+    if (res.ok) toast(`${ACTION[action]} started on ${nameOf(node)}`);
+    else toast(`${nameOf(node)}: ${(await res.text()).trim()}`);
   } finally {
     refresh();
   }
@@ -173,8 +189,83 @@ function iconButton(icon, label, onclick, disabled) {
 
 async function savePolicy(node, body) {
   const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
-  toast(res.ok ? `Saved policy for ${node.hostname}` : `Saving failed: ${(await res.text()).trim()}`);
+  toast(res.ok ? `Saved ${body.display_name !== undefined ? 'name' : 'policy'} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
   refresh();
+}
+
+function gib(b) { return (b / 2 ** 30).toFixed(b < 10 * 2 ** 30 ? 1 : 0) + ' GiB'; }
+function level(v, warn, bad) { return v >= bad ? 'bad' : v >= warn ? 'warn' : ''; }
+function bar(pct, cls) {
+  const b = el('div', { class: 'bar ' + cls }, el('i'));
+  b.firstChild.style.width = Math.min(100, Math.max(0, pct)) + '%';
+  return b;
+}
+// num returns v if it is a finite number, else 0 (metrics come from agents).
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+// resources renders disk, memory and load from the agent's heartbeat.
+function resources(n) {
+  const raw = n.metrics;
+  if (!raw || typeof raw !== 'object') return el('span', { class: 'muted' }, '–');
+  const m = {
+    disks: (Array.isArray(raw.disks) ? raw.disks : []).filter((d) => d && num(d.total) > 0)
+      .map((d) => ({ path: String(d.path ?? '?'), free: num(d.free), total: num(d.total) })),
+    mem_total: num(raw.mem_total), mem_avail: num(raw.mem_avail), swap_total: num(raw.swap_total), swap_free: num(raw.swap_free),
+    load1: num(raw.load1), load5: num(raw.load5), cpus: num(raw.cpus), uptime_sec: num(raw.uptime_sec),
+  };
+  const box = el('div', { class: 'res' });
+  const worst = (m.disks || []).reduce((w, d) => (!w || d.free / d.total < w.free / w.total ? d : w), null);
+  if (worst) {
+    const used = 100 - (worst.free / worst.total) * 100, cls = level(used, 85, 95);
+    box.append(el('span', { class: cls, title: (m.disks || []).map((d) => `${d.path}: ${gib(d.free)} free of ${gib(d.total)}`).join('\n') },
+      `disk ${worst.path} ${used.toFixed(0)}% · ${gib(worst.free)} free`), bar(used, cls));
+  }
+  if (m.mem_total) {
+    const used = 100 - (m.mem_avail / m.mem_total) * 100, cls = level(used, 85, 95);
+    const swap = m.swap_total ? ` · swap ${(100 - (m.swap_free / m.swap_total) * 100).toFixed(0)}%` : '';
+    box.append(el('span', { class: cls, title: `${gib(m.mem_avail)} available of ${gib(m.mem_total)}` }, `mem ${used.toFixed(0)}%${swap}`), bar(used, cls));
+  }
+  const up = m.uptime_sec ? ` · up ${Math.floor(m.uptime_sec / 86400)}d` : '';
+  box.append(el('span', { class: level(m.load1 / (m.cpus || 1), 1, 2), title: `load ${m.load1} / ${m.load5} on ${m.cpus} CPUs` }, `load ${m.load1.toFixed(2)} (${m.cpus} CPU)${up}`));
+  return box;
+}
+
+function nameCell(n) {
+  const cell = el('td', { class: 'host' });
+  const show = () => {
+    const tags = el('div', { class: 'tags' });
+    if (n.metrics && n.metrics.auto_updates === true) tags.append(pill('unattended-upgrades on', 's-warn'));
+    if (stats.agent_version && n.agent_version !== stats.agent_version) tags.append(pill('agent ' + (n.agent_version || '?').slice(0, 7), 's-warn'));
+    const rename = iconButton('rename', `Rename ${nameOf(n)}`, edit);
+    cell.replaceChildren(el('div', { class: 'actions', style: 'justify-content:flex-start' }, el('b', { title: n.hostname }, nameOf(n)), rename),
+      el('span', { class: 'muted' }, (n.display_name ? n.hostname + ' · ' : '') + (n.os_version || n.os)), tags);
+  };
+  const edit = () => {
+    const input = el('input', { class: 'name-edit', value: n.display_name || '', placeholder: n.hostname, maxlength: '100', 'aria-label': `Display name of ${n.hostname}` });
+    let finished = false;
+    const done = (saveIt) => {
+      if (finished) return; // Escape/Enter remove the input, which also fires blur
+      finished = true;
+      if (saveIt && input.value.trim() !== (n.display_name || '')) {
+        savePolicy(n, { display_name: input.value.trim() }); // name only: keeps the current policy
+      }
+      show();
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(true); if (e.key === 'Escape') { e.stopPropagation(); done(false); } });
+    input.addEventListener('blur', () => done(true));
+    cell.replaceChildren(input);
+    input.focus();
+  };
+  show();
+  return cell;
+}
+
+function updateBulk() {
+  for (const id of [...selected]) if (!nodes.some((n) => n.id === id)) selected.delete(id);
+  document.getElementById('bulk-count').textContent = selected.size ? `${selected.size} host${selected.size === 1 ? '' : 's'} selected` : 'No hosts selected';
+  for (const b of document.querySelectorAll('[data-bulk]')) b.disabled = !selected.size;
+  const all = document.getElementById('select-all');
+  all.checked = nodes.length > 0 && selected.size === nodes.length;
+  all.indeterminate = selected.size > 0 && selected.size < nodes.length;
 }
 
 function renderNodes() {
@@ -186,6 +277,9 @@ function renderNodes() {
   for (const n of nodes) {
     const busy = !!n.job_id;
     const pending = n.pending_updates < 0 ? '–' : String(n.pending_updates);
+    const pick = el('input', { type: 'checkbox', 'aria-label': `Select ${nameOf(n)}` });
+    pick.checked = selected.has(n.id);
+    pick.addEventListener('change', () => { if (pick.checked) selected.add(n.id); else selected.delete(n.id); updateBulk(); });
     const auto = el('input', { type: 'checkbox', 'aria-label': `Auto-reboot ${n.hostname}` });
     auto.checked = n.auto_reboot;
 
@@ -199,9 +293,11 @@ function renderNodes() {
 
     const logs = iconButton('logs', 'Job history', () => showLatestJob(n));
     tbody.append(el('tr', {},
-      el('td', { class: 'host' }, el('b', {}, n.hostname), el('span', { class: 'muted' }, n.os_version || n.os)),
+      el('td', {}, pick),
+      nameCell(n),
       el('td', {}, pill(n.status, STATUS[n.status])),
       el('td', { class: 'mono' }, pending),
+      el('td', {}, resources(n)),
       el('td', { class: 'mono muted' }, n.kernel),
       el('td', { class: 'muted', title: fmtTime(n.last_heartbeat) }, ago(n.last_heartbeat)),
       el('td', { class: 'muted', title: fmtTime(n.last_patch_at) }, ago(n.last_patch_at)),
@@ -216,9 +312,10 @@ function renderNodes() {
         logs)),
     ));
   }
+  updateBulk();
 }
 
-function renderTiles(stats) {
+function renderTiles() {
   document.getElementById('t-online').textContent = `${stats.online}/${stats.total}`;
   document.getElementById('t-online-sub').textContent = stats.total - stats.online ? `${stats.total - stats.online} offline` : 'all connected';
   document.getElementById('t-pending').textContent = stats.pending_updates;
@@ -231,13 +328,19 @@ function renderWindow() {
   const state = document.getElementById('window-state');
   const runBtn = document.getElementById('run-window');
   runBtn.disabled = !!windowInfo.running;
-  if (windowInfo.running) {
+  const pauseBtn = document.getElementById('pause-window');
+  pauseBtn.textContent = windowInfo.paused ? 'Resume window' : 'Pause window';
+  pauseBtn.classList.toggle('primary', !!windowInfo.paused);
+  if (windowInfo.paused) {
+    v.textContent = 'paused';
+    sub.textContent = windowInfo.running ? `stopped before the next host${windowInfo.current ? ' (after ' + windowInfo.current + ')' : ''}` : 'no host is patched until resumed';
+    state.textContent = 'Paused';
+  } else if (windowInfo.running) {
     v.textContent = 'running';
     sub.textContent = windowInfo.current ? `now: ${windowInfo.current}` : 'starting';
     state.textContent = windowInfo.current ? `Patching ${windowInfo.current}…` : 'Window starting…';
   } else if (windowInfo.next_run) {
-    const mins = Math.max(0, Math.round((Date.parse(windowInfo.next_run) - Date.now()) / 60000));
-    v.textContent = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+    tickCountdown();
     sub.textContent = 'next: ' + fmtTime(windowInfo.next_run);
     state.textContent = settings ? `Daily ${settings.window_start}–${settings.window_end} ${settings.timezone}` : '';
   } else {
@@ -253,10 +356,29 @@ function renderWindow() {
     else if (n.last_patch_at && Date.now() - Date.parse(n.last_patch_at) < 20 * 3600 * 1000) {
       note = n.reboot_required ? 'reboot pending' : 'patched'; color = n.reboot_required ? 'var(--warn)' : 'var(--ok)';
     }
-    const seg = el('div', { class: 'seg', title: `${n.hostname}: ${note} (slot ${n.slot})` }, el('b', {}, n.hostname), el('span', {}, note));
+    const seg = el('div', { class: 'seg', title: `${nameOf(n)}: ${note} (slot ${n.slot})` }, el('b', {}, nameOf(n)), el('span', {}, note));
     seg.style.borderTopColor = color;
     tl.append(seg);
   }
+}
+
+// tickCountdown shows the time to the next window, to the second.
+function tickCountdown() {
+  if (windowInfo.running || windowInfo.paused || !windowInfo.next_run) return;
+  const s = Math.max(0, Math.round((Date.parse(windowInfo.next_run) - Date.now()) / 1000));
+  const p = (x) => String(x).padStart(2, '0');
+  document.getElementById('t-window').textContent = `${Math.floor(s / 3600)}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
+}
+
+async function refreshRollout() {
+  const res = await api('/api/v1/agents/update');
+  if (!res.ok) return;
+  const r = await res.json();
+  const btn = document.getElementById('update-agents');
+  btn.disabled = r.running || !stats.outdated_agents;
+  btn.textContent = stats.outdated_agents ? `Update agents (${stats.outdated_agents})` : 'Agents up to date';
+  document.getElementById('rollout-state').textContent = r.running ? `Updating ${r.current || '…'} (${r.updated.length} done)`
+    : r.failed ? `Agent update stopped: ${r.failed}` : '';
 }
 
 async function refresh() {
@@ -265,7 +387,9 @@ async function refresh() {
     if (!nr.ok || !sr.ok || !wr.ok) throw new Error('API error');
     nodes = await nr.json();
     windowInfo = await wr.json();
-    renderTiles(await sr.json());
+    stats = await sr.json();
+    renderTiles();
+    refreshRollout();
     renderNodes();
     renderWindow();
     if (location.hash === '#jobs') loadJobs();
@@ -283,7 +407,7 @@ async function loadJobs() {
   for (const j of jobs) {
     const tr = el('tr', { tabindex: '0', style: 'cursor:pointer' },
       el('td', { class: 'muted' }, fmtTime(j.created_at)),
-      el('td', {}, j.hostname),
+      el('td', {}, (nodes.find((n) => n.id === j.node_id) || {}).display_name || j.hostname),
       el('td', {}, ACTION[j.action] || j.action),
       el('td', { class: 'muted' }, j.trigger),
       el('td', {}, pill(j.state, JOBSTATE[j.state])),
@@ -296,14 +420,34 @@ async function loadJobs() {
   if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet.')));
 }
 
-async function openJob(id) {
-  const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
-  if (!res.ok) return;
-  const j = await res.json();
+let liveJob = null, drawerSeq = 0;
+async function openJob(id, follow) {
+  clearTimeout(liveJob);
+  const seq = ++drawerSeq;
+  const d = document.getElementById('drawer');
+  let j;
+  try {
+    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    j = await res.json();
+  } catch (err) {
+    // While following, retry a temporary failure instead of going silent.
+    if (follow && seq === drawerSeq && d.classList.contains('open') && err.message !== 'unauthorized') {
+      liveJob = setTimeout(() => openJob(id, true), 5000);
+    }
+    return;
+  }
+  if (seq !== drawerSeq) return; // another job was opened meanwhile
+  if (follow && !d.classList.contains('open')) return; // closed meanwhile
+  // A running job streams its output: poll until it finishes.
+  if (j.state === 'sent' || j.state === 'rebooting') liveJob = setTimeout(() => openJob(id, true), 2000);
   document.getElementById('drawer-title').textContent = `${ACTION[j.action] || j.action} · ${j.hostname}`;
   document.getElementById('drawer-meta').textContent = `${j.state} · ${j.trigger} · ${fmtTime(j.created_at)}${j.finished_at ? ' · ' + duration(j.created_at, j.finished_at) : ''}${j.error ? ' · ' + j.error : ''}`;
-  document.getElementById('drawer-output').textContent = j.output || '(no output)';
-  const d = document.getElementById('drawer');
+  const out = document.getElementById('drawer-output');
+  const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 20;
+  out.textContent = j.output || (j.state === 'sent' ? '(waiting for output…)' : '(no output)');
+  if (follow && atEnd) out.scrollTop = out.scrollHeight;
+  if (follow) return;
   d.classList.add('open'); d.setAttribute('aria-hidden', 'false');
   document.getElementById('drawer-close').focus();
 }
@@ -311,7 +455,7 @@ async function openJob(id) {
 async function showLatestJob(node) {
   const res = await api(`/api/v1/jobs?node=${encodeURIComponent(node.id)}&limit=1`);
   const jobs = res.ok ? await res.json() : [];
-  if (jobs.length) openJob(jobs[0].id); else toast(`No jobs for ${node.hostname} yet`);
+  if (jobs.length) openJob(jobs[0].id); else toast(`No jobs for ${nameOf(node)} yet`);
 }
 
 async function loadSettings() {
@@ -322,6 +466,7 @@ async function loadSettings() {
   document.getElementById('s-start').value = settings.window_start;
   document.getElementById('s-end').value = settings.window_end;
   document.getElementById('s-tz').value = settings.timezone;
+  document.getElementById('s-blackout').value = (settings.blackout_dates || []).join('\n');
 }
 
 function showTab() {
@@ -336,8 +481,57 @@ function showTab() {
 }
 
 document.getElementById('drawer-close').addEventListener('click', () => {
+  clearTimeout(liveJob);
+  drawerSeq++;
   const d = document.getElementById('drawer'); d.classList.remove('open'); d.setAttribute('aria-hidden', 'true');
 });
+function renderThemeButton() {
+  const light = document.documentElement.dataset.theme === 'light';
+  document.getElementById('theme').innerHTML = light ? ICONS.moon : ICONS.sun;
+}
+document.getElementById('theme').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('rpatch-theme', next);
+  renderThemeButton();
+});
+renderThemeButton();
+document.getElementById('pause-window').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  const paused = !windowInfo.paused;
+  try {
+    const res = await api('/api/v1/window/pause', { method: 'POST', body: JSON.stringify({ paused }) });
+    toast(res.ok ? (paused ? 'Patch window paused' : 'Patch window resumed') : (await res.text()).trim());
+    if (res.ok) windowInfo.paused = paused;
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Cannot reach the server');
+  } finally {
+    btn.disabled = false;
+    refresh(); // the server state decides the button label
+  }
+});
+document.getElementById('update-agents').addEventListener('click', async (e) => {
+  e.currentTarget.disabled = true;
+  const res = await api('/api/v1/agents/update', { method: 'POST' });
+  toast(res.ok ? 'Agent update started (one host at a time)' : (await res.text()).trim());
+  refresh();
+});
+document.getElementById('select-all').addEventListener('change', (e) => {
+  for (const n of nodes) { if (e.target.checked) selected.add(n.id); else selected.delete(n.id); }
+  renderNodes();
+});
+for (const b of document.querySelectorAll('[data-bulk]')) {
+  b.addEventListener('click', async () => {
+    const action = b.dataset.bulk;
+    const targets = nodes.filter((n) => selected.has(n.id));
+    const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) })));
+    const started = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+    const unknown = results.filter((r) => r.status === 'rejected').length;
+    toast(`${ACTION[action]} started on ${started} of ${targets.length} host${targets.length === 1 ? '' : 's'}${unknown ? ` (${unknown} unreachable, state unknown)` : started < targets.length ? ' (others offline or busy)' : ''}`);
+    refresh();
+  });
+}
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.getElementById('drawer-close').click(); });
 document.getElementById('logout').addEventListener('click', async () => {
   await fetch('/api/v1/admin/logout', { method: 'POST' });
@@ -349,12 +543,6 @@ document.getElementById('run-window').addEventListener('click', async (e) => {
   toast(res.ok ? 'Patch window started' : (await res.text()).trim());
   refresh();
 });
-document.getElementById('check-all').addEventListener('click', async () => {
-  const targets = nodes.filter((n) => n.online && !n.job_id);
-  await Promise.all(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action: 'check_updates' }) })));
-  toast(`Check started on ${targets.length} host${targets.length === 1 ? '' : 's'}`);
-  refresh();
-});
 document.getElementById('settings-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = {
@@ -362,6 +550,7 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
     window_start: document.getElementById('s-start').value,
     window_end: document.getElementById('s-end').value,
     timezone: document.getElementById('s-tz').value.trim(),
+    blackout_dates: document.getElementById('s-blackout').value.split(/[\s,]+/).filter(Boolean),
   };
   const res = await api('/api/v1/settings', { method: 'PUT', body: JSON.stringify(body) });
   toast(res.ok ? 'Settings saved' : (await res.text()).trim());
@@ -372,6 +561,7 @@ window.addEventListener('hashchange', showTab);
 showTab();
 loadSettings().then(refresh);
 setInterval(refresh, 5000);
+setInterval(tickCountdown, 1000);
 </script>
 </body>
 </html>

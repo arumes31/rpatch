@@ -1,13 +1,17 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/server/internal/db"
 	"github.com/arumes31/rpatch/server/internal/fleet"
@@ -23,8 +27,11 @@ var (
 	isOnline      = fleet.Registry.IsOnline
 	dispatch      = patching.Dispatch
 	setNodePolicy = db.SetNodePolicy
-	getSettings   = db.GetSettings
-	saveSettings  = db.SaveSettings
+	getSettings    = db.GetSettings
+	saveSettings   = db.SaveSettings
+	setDisplayName = db.SetDisplayName
+	setPaused      = db.SetPaused
+	startRollout   = patching.StartAgentUpdate
 )
 
 // NodeView is a node with its live state for the UI.
@@ -98,13 +105,16 @@ func HandleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var st struct {
-		Total          int `json:"total"`
-		Online         int `json:"online"`
-		WithUpdates    int `json:"with_updates"`
-		PendingUpdates int `json:"pending_updates"`
-		RebootRequired int `json:"reboot_required"`
+		Total          int    `json:"total"`
+		Online         int    `json:"online"`
+		WithUpdates    int    `json:"with_updates"`
+		PendingUpdates int    `json:"pending_updates"`
+		RebootRequired int    `json:"reboot_required"`
+		AgentVersion   string `json:"agent_version"` // what this server rolls out
+		Outdated       int    `json:"outdated_agents"`
 	}
 	st.Total = len(nodes)
+	st.AgentVersion = patching.AgentVersion
 	for _, n := range nodes {
 		if n.Online {
 			st.Online++
@@ -116,6 +126,9 @@ func HandleStats(w http.ResponseWriter, r *http.Request) {
 		if n.RebootRequired {
 			st.RebootRequired++
 		}
+		if n.AgentVersion != patching.AgentVersion {
+			st.Outdated++
+		}
 	}
 	writeJSON(w, http.StatusOK, st)
 }
@@ -126,7 +139,7 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || !patching.Actions[req.Action] {
-		http.Error(w, "action must be check_updates, apply_updates or reboot", http.StatusBadRequest)
+		http.Error(w, "action must be check_updates, apply_updates, reboot or update_agent", http.StatusBadRequest)
 		return
 	}
 	id, err := dispatch(r.PathValue("id"), req.Action, "manual")
@@ -143,18 +156,33 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleNodePolicy sets auto_reboot, excluded and slot of a node.
+// HandleNodePolicy sets auto_reboot, excluded and slot of a node, and its
+// display_name if given. A body with only display_name renames the node and
+// leaves the policy as it is.
 func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AutoReboot bool `json:"auto_reboot"`
-		Excluded   bool `json:"excluded"`
-		Slot       int  `json:"slot"`
+		AutoReboot  *bool   `json:"auto_reboot"`
+		Excluded    *bool   `json:"excluded"`
+		Slot        *int    `json:"slot"`
+		DisplayName *string `json:"display_name"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || req.Slot < 0 || req.Slot > 10000 {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req)
+	nameOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && req.DisplayName != nil
+	if err != nil || (req.Slot != nil && (*req.Slot < 0 || *req.Slot > 10000)) ||
+		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
 	}
-	err := setNodePolicy(r.PathValue("id"), req.AutoReboot, req.Excluded, req.Slot)
+	if !nameOnly {
+		slot := 0
+		if req.Slot != nil {
+			slot = *req.Slot
+		}
+		err = setNodePolicy(r.PathValue("id"), req.AutoReboot != nil && *req.AutoReboot, req.Excluded != nil && *req.Excluded, slot)
+	}
+	if err == nil && req.DisplayName != nil {
+		err = setDisplayName(r.PathValue("id"), strings.TrimSpace(*req.DisplayName))
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		http.NotFound(w, r)
@@ -206,7 +234,7 @@ func HandleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var s db.Settings
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&s); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&s); err != nil {
 		http.Error(w, "Invalid settings", http.StatusBadRequest)
 		return
 	}
@@ -216,6 +244,19 @@ func HandleSettings(w http.ResponseWriter, r *http.Request) {
 	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || !end.After(start) {
 		http.Error(w, "window_start and window_end must be HH:MM with end after start, timezone an IANA name", http.StatusBadRequest)
 		return
+	}
+	if len(s.BlackoutDates) > 366 {
+		http.Error(w, "at most 366 blackout dates", http.StatusBadRequest)
+		return
+	}
+	for _, d := range s.BlackoutDates {
+		if _, err := time.Parse("2006-01-02", d); err != nil {
+			http.Error(w, "blackout_dates must be YYYY-MM-DD", http.StatusBadRequest)
+			return
+		}
+	}
+	if s.BlackoutDates == nil {
+		s.BlackoutDates = []string{}
 	}
 	if err := saveSettings(s); err != nil {
 		http.Error(w, "Failed to save settings", http.StatusInternalServerError)
@@ -236,4 +277,50 @@ func HandleWindowRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// validDisplayName allows up to 100 printable characters ("" resets it).
+func validDisplayName(name string) bool {
+	if utf8.RuneCountInString(name) > 100 {
+		return false
+	}
+	for _, r := range name {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// HandleWindowPause pauses ({"paused":true}) or resumes the patch window.
+// A paused window finishes the current host and waits; the state survives
+// restarts.
+func HandleWindowPause(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Paused *bool `json:"paused"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&req); err != nil || req.Paused == nil {
+		http.Error(w, "body must be {\"paused\": true|false}", http.StatusBadRequest)
+		return
+	}
+	if err := setPaused(*req.Paused); err != nil {
+		http.Error(w, "Failed to save", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleAgentUpdate starts (POST) or reports (GET) the rollout of this
+// server's agent version to all online agents.
+func HandleAgentUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		// The rollout outlives the request.
+		if err := startRollout(context.WithoutCancel(r.Context())); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeJSON(w, http.StatusOK, patching.Rollout())
 }

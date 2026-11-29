@@ -5,21 +5,37 @@ FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff48
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
+# Public half of the release signing key, compiled into the agents; the
+# private half is the build secret agent_signing_key (CD only).
+ARG AGENT_PUBKEY=
 
 WORKDIR /src/agent
 COPY agent/go.mod agent/go.sum ./
 RUN go mod download
 COPY agent/ ./
-RUN for arch in amd64 arm64; do \
-      CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" \
+RUN --mount=type=secret,id=agent_signing_key \
+    BUILT=$(date +%s); \
+    for arch in amd64 arm64; do \
+      CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
+        -ldflags "-s -w -X main.Version=${VERSION} -X main.buildUnix=${BUILT} -X main.trustedPubKeyBuild=${AGENT_PUBKEY}" \
         -o /out/agents/rpatch-agent-linux-$arch ./cmd/rpatch-agent || exit 1; \
-    done
+    done; \
+    if [ -s /run/secrets/agent_signing_key ]; then \
+      [ "$(go run ./cmd/rpatch-sign -key /run/secrets/agent_signing_key -pub)" = "${AGENT_PUBKEY}" ] \
+        || { echo "AGENT_PUBKEY does not match the signing key" >&2; exit 1; }; \
+      for arch in amd64 arm64; do \
+        go run ./cmd/rpatch-sign -key /run/secrets/agent_signing_key -version "${VERSION}" -built "${BUILT}" \
+          -arch $arch /out/agents/rpatch-agent-linux-$arch || exit 1; \
+      done; \
+    elif [ -n "${AGENT_PUBKEY}" ]; then \
+      echo "AGENT_PUBKEY is set but the agent_signing_key secret is missing" >&2; exit 1; \
+    else echo "No agent signing key: agents cannot self-update from this image"; fi
 
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -o /out/rpatch-server ./cmd/rpatch-server
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-X main.Version=${VERSION}" -o /out/rpatch-server ./cmd/rpatch-server
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 WORKDIR /app

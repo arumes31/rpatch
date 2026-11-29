@@ -202,6 +202,9 @@ EnvironmentFile=/etc/rpatch/agent.env
 ExecStart=/usr/local/bin/rpatch-agent
 Restart=always
 RestartSec=10
+# The agent pings systemd while it is healthy (and during jobs).
+WatchdogSec=300
+NotifyAccess=main
 # Package upgrades must not be killed with the agent.
 KillMode=process
 
@@ -273,15 +276,21 @@ func HandleStream(w http.ResponseWriter, r *http.Request) {
 	<-r.Context().Done()
 }
 
+// agentFiles are the only files served from AGENT_DIR: the agent binaries
+// and the signed release manifests the agents verify before a self-update.
+// Nothing from the request reaches the file system.
+var agentFiles = map[string]string{
+	"rpatch-agent-linux-amd64":              "rpatch-agent-linux-amd64",
+	"rpatch-agent-linux-arm64":              "rpatch-agent-linux-arm64",
+	"rpatch-agent-linux-amd64.manifest":     "rpatch-agent-linux-amd64.manifest",
+	"rpatch-agent-linux-arm64.manifest":     "rpatch-agent-linux-arm64.manifest",
+	"rpatch-agent-linux-amd64.manifest.sig": "rpatch-agent-linux-amd64.manifest.sig",
+	"rpatch-agent-linux-arm64.manifest.sig": "rpatch-agent-linux-arm64.manifest.sig",
+}
+
 func HandleAgentDownload(w http.ResponseWriter, r *http.Request) {
-	// Only these constant names are served; nothing from the request reaches the file system.
-	var name string
-	switch r.PathValue("file") {
-	case "rpatch-agent-linux-amd64":
-		name = "rpatch-agent-linux-amd64"
-	case "rpatch-agent-linux-arm64":
-		name = "rpatch-agent-linux-arm64"
-	default:
+	name, ok := agentFiles[r.PathValue("file")]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}

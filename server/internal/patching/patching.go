@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +21,24 @@ import (
 )
 
 // Actions an operator or the scheduler may start.
-var Actions = map[string]bool{"check_updates": true, "apply_updates": true, "reboot": true}
+var Actions = map[string]bool{"check_updates": true, "apply_updates": true, "reboot": true, "update_agent": true}
 
 var (
 	ErrOffline = errors.New("node is offline")
 	ErrBusy    = errors.New("node already has a running job")
 )
+
+// ControlHost is the hostname of the node that runs rpatch itself
+// (RPATCH_CONTROL_HOST). It is patched last, after every other host and the
+// retries, because its reboot restarts the control plane.
+var ControlHost = os.Getenv("RPATCH_CONTROL_HOST")
+
+// preflightPrefix starts the error of a job the agent refused before
+// changing anything (disk space): the host is skipped, not failed.
+const preflightPrefix = "pre-flight check failed"
+
+// jobRetentionDays is how long finished jobs are kept.
+const jobRetentionDays = 180
 
 // Test seams.
 var (
@@ -42,7 +56,20 @@ const (
 	// reconnectGrace lets agents reconnect after a control-plane restart
 	// before the window treats them as offline.
 	reconnectGrace = 3 * time.Minute
+	minPatchWait   = 30 * time.Minute
 )
+
+// slowPatchAfter is when a patch counts as unusually slow for this node:
+// three times its longest recent run plus 10 minutes, between 30 and 95
+// minutes. It only triggers a notice; the window keeps waiting up to
+// patchTimeout, so it never moves on while the agent may still be patching.
+func slowPatchAfter(nodeID string) time.Duration {
+	longest, err := db.LongestPatch(nodeID)
+	if err != nil || longest <= 0 {
+		return patchTimeout
+	}
+	return min(max(3*longest+10*time.Minute, minPatchWait), patchTimeout)
+}
 
 // Dispatch records a job and sends it to the node.
 func Dispatch(nodeID, action, trigger string) (string, error) {
@@ -143,6 +170,7 @@ func HandleHeartbeat(nodeID, bootID string) {
 // Status describes the patch window for the UI.
 type Status struct {
 	Running bool   `json:"running"`
+	Paused  bool   `json:"paused"`
 	Current string `json:"current"`
 	NextRun string `json:"next_run"`
 }
@@ -164,9 +192,12 @@ func (s *Scheduler) Status() Status {
 	s.mu.Lock()
 	st := Status{Running: s.running, Current: s.current}
 	s.mu.Unlock()
-	if set, err := db.GetSettings(); err == nil && set.Enabled {
-		if next, err := nextStart(set, now()); err == nil {
-			st.NextRun = next.Format(time.RFC3339)
+	if set, err := db.GetSettings(); err == nil {
+		st.Paused = set.Paused
+		if set.Enabled {
+			if next, err := nextStart(set, now()); err == nil {
+				st.NextRun = next.Format(time.RFC3339)
+			}
 		}
 	}
 	return st
@@ -189,9 +220,18 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer close(s.done)
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
+		var lastPurge time.Time
 		for {
 			if err := db.ExpireJobs(); err != nil {
 				log.Printf("Expiring jobs failed: %v", err)
+			}
+			if now().Sub(lastPurge) > time.Hour {
+				lastPurge = now()
+				if n, err := db.PurgeJobs(jobRetentionDays); err != nil {
+					log.Printf("Purging old jobs failed: %v", err)
+				} else if n > 0 {
+					log.Printf("Purged %d jobs older than %d days", n, jobRetentionDays)
+				}
 			}
 			select {
 			case <-ctx.Done():
@@ -252,22 +292,37 @@ func due(set db.Settings, t time.Time) (string, bool) {
 		return "", false
 	}
 	date := start.Format("2006-01-02")
-	if set.LastRunDate != nil && *set.LastRunDate == date {
+	if (set.LastRunDate != nil && *set.LastRunDate == date) || slices.Contains(set.BlackoutDates, date) {
 		return date, false
 	}
 	return date, !t.Before(start) && t.Before(end)
 }
 
+// nextStart returns the start of the next window, skipping blackout dates.
 func nextStart(set db.Settings, t time.Time) (time.Time, error) {
-	start, _, err := window(set, t)
+	loc, err := time.LoadLocation(set.Timezone)
 	if err != nil {
-		return start, err
+		return time.Time{}, err
 	}
-	if _, ok := due(set, t); ok || t.Before(start) {
-		return start, nil
+	local := t.In(loc)
+	for day := 0; day < 400; day++ {
+		// Calendar days in the window's timezone: 24h steps skip or repeat
+		// a date around DST changes.
+		start, _, err := window(set, local.AddDate(0, 0, day))
+		if err != nil {
+			return start, err
+		}
+		if slices.Contains(set.BlackoutDates, start.Format("2006-01-02")) {
+			continue
+		}
+		if day > 0 {
+			return start, nil
+		}
+		if _, ok := due(set, t); ok || t.Before(start) {
+			return start, nil
+		}
 	}
-	start, _, err = window(set, t.Add(24*time.Hour))
-	return start, err
+	return time.Time{}, errors.New("no window in the next 400 days")
 }
 
 // skipReason says why a node is not patched in this window, or "".
@@ -304,6 +359,106 @@ func waitForJob(ctx context.Context, n db.Node, action string, timeout time.Dura
 	return Wait(ctx, id, timeout)
 }
 
+// patchNode patches one node and reboots it when required. kind is ok,
+// rebooted, skipped or failed; err is set only when ctx ended.
+func patchNode(ctx context.Context, n db.Node, start time.Time) (kind, msg string, err error) {
+	if fresh, gerr := db.GetNode(n.ID); gerr == nil {
+		n = fresh
+	}
+	switch reason := skipReason(n, isOnline(n.ID), start); reason {
+	case "":
+	case "already patched":
+		// e.g. the window resumed after the control plane rebooted itself
+		return "ok", "", nil
+	default:
+		return "skipped", reason, nil
+	}
+
+	job := db.Job{}
+	if n.LastPatchAt == nil || n.LastPatchAt.Before(start) {
+		slow := time.AfterFunc(slowPatchAfter(n.ID), func() {
+			notify(webhooks.WebhookPayload{Event: "job_slow", Message: "Patching " + n.Hostname + " takes longer than usual", NodeMac: n.ID})
+		})
+		job, err = waitForJob(ctx, n, "apply_updates", patchTimeout)
+		slow.Stop()
+		if err != nil {
+			return "", "", err
+		}
+		if job.State != "ok" {
+			if strings.HasPrefix(job.Error, preflightPrefix) {
+				return "skipped", job.Error, nil
+			}
+			return "failed", job.Error, nil
+		}
+	}
+
+	needsReboot := (job.RebootNeeded != nil && *job.RebootNeeded) || (job.ID == "" && n.RebootRequired)
+	if !needsReboot || !n.AutoReboot {
+		return "ok", "", nil
+	}
+	rj, err := waitForJob(ctx, n, "reboot", rebootTimeout)
+	if err != nil {
+		return "", "", err
+	}
+	if rj.State != "ok" {
+		return "failed", "reboot " + rj.Error, nil
+	}
+	return "rebooted", "", nil
+}
+
+// waitWhilePaused blocks while the window is paused. It returns false when
+// ctx ended or the window closed during the pause.
+func (s *Scheduler) waitWhilePaused(ctx context.Context, end time.Time) bool {
+	logged := false
+	for {
+		set, err := db.GetSettings()
+		if err == nil && !set.Paused {
+			return true
+		}
+		// A failed read keeps waiting: the window may be paused.
+		if err != nil {
+			log.Printf("Window: cannot read the pause state: %v", err)
+		} else if !logged {
+			log.Print("Window: paused")
+			logged = true
+		}
+		if now().After(end.Add(-10 * time.Minute)) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// reserve marks the window as running once no agent rollout runs. Both
+// sides check and reserve under rolloutMu, so a window and a rollout never
+// overlap; the window waits for a running rollout.
+func (s *Scheduler) reserve(ctx context.Context) bool {
+	for {
+		rolloutMu.Lock()
+		if !rollout.Running {
+			s.setCurrent(true, "")
+			rolloutMu.Unlock()
+			return true
+		}
+		rolloutMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (s *Scheduler) isRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
 func (s *Scheduler) setCurrent(running bool, host string) {
 	s.mu.Lock()
 	s.running, s.current = running, host
@@ -314,12 +469,20 @@ func (s *Scheduler) setCurrent(running bool, host string) {
 // the window reached its end (all hosts handled, the window closed or the
 // failure limit stopped it).
 func (s *Scheduler) run(ctx context.Context, manual bool) bool {
-	s.setCurrent(true, "")
+	if !s.reserve(ctx) {
+		return false
+	}
 	defer s.setCurrent(false, "")
 
 	set, err := db.GetSettings()
 	if err != nil {
 		log.Printf("Window: cannot read settings: %v", err)
+		return false
+	}
+	// A scheduled window may have waited for an agent rollout: it only runs
+	// if the schedule still allows it (enabled, no blackout date).
+	if _, ok := due(set, now()); !manual && !ok {
+		log.Print("Window: no longer due after waiting; not started")
 		return false
 	}
 	start, end, err := window(set, now())
@@ -341,71 +504,114 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 	}
 	log.Printf("Window started (manual=%v) for %d nodes", manual, len(nodes))
 
-	var ok, rebooted, failed, skipped []string
-	consecutiveFailures, stop := 0, false
-	// fail records a failed host; two in a row stop the window.
-	fail := func(i int, msg string) {
-		failed = append(failed, msg)
-		if consecutiveFailures++; consecutiveFailures >= 2 {
-			notify(webhooks.WebhookPayload{Event: "window_paused", Message: "Patch window stopped after two consecutive failures: " + strings.Join(failed, "; ")})
-			for _, rest := range nodes[i+1:] {
-				skipped = append(skipped, rest.Hostname+" (stopped after failures)")
-			}
-			stop = true
+	// The control host goes last; failed hosts get one retry before it.
+	var first []db.Node
+	var control []db.Node
+	for _, n := range nodes {
+		if ControlHost != "" && n.Hostname == ControlHost {
+			control = append(control, n)
+			continue
 		}
+		first = append(first, n)
 	}
-	for i, n := range nodes {
-		if stop {
-			break
+
+	var ok, rebooted, failed, skipped, recovered []string
+	done := map[string]bool{}
+	firstErr := map[string]string{}
+	var retry []db.Node
+	consecutiveFailures, stopReason := 0, ""
+	record := func(n db.Node, kind, msg string, canRetry bool) {
+		name := n.Hostname
+		if firstErr[n.ID] != "" && (kind == "ok" || kind == "rebooted") {
+			recovered = append(recovered, name)
 		}
-		if ctx.Err() != nil {
+		switch kind {
+		case "failed":
+			// Two failures in a row stop the window. A failed retry does
+			// not count: the host already counted once, and a single broken
+			// host must not stop the hosts after it (the control host).
+			if firstErr[n.ID] != "" {
+				failed = append(failed, n.Hostname+": "+msg)
+				break
+			}
+			if consecutiveFailures++; consecutiveFailures >= 2 && stopReason == "" {
+				stopReason = "stopped after failures"
+				notify(webhooks.WebhookPayload{Event: "window_paused", Message: "Patch window stopped after two consecutive failures, last: " + n.Hostname + ": " + msg})
+			}
+			if canRetry {
+				firstErr[n.ID] = msg
+				retry = append(retry, n)
+				return
+			}
+			failed = append(failed, n.Hostname+": "+msg)
+		case "skipped":
+			skipped = append(skipped, name+" ("+msg+")")
+		case "rebooted":
+			consecutiveFailures = 0
+			rebooted = append(rebooted, name)
+		default:
+			consecutiveFailures = 0
+			ok = append(ok, name)
+		}
+		done[n.ID] = true
+	}
+	// pass handles list in order; false means ctx ended.
+	pass := func(list []db.Node, canRetry bool) bool {
+		for _, n := range list {
+			if stopReason != "" {
+				return true
+			}
+			if !s.waitWhilePaused(ctx, end) {
+				if ctx.Err() != nil {
+					return false
+				}
+				stopReason = "window ended"
+				return true
+			}
+			if now().After(end.Add(-10 * time.Minute)) {
+				stopReason = "window ended"
+				return true
+			}
+			s.setCurrent(true, n.Hostname)
+			kind, msg, err := patchNode(ctx, n, start)
+			if err != nil {
+				return false
+			}
+			record(n, kind, msg, canRetry)
+		}
+		return true
+	}
+
+	if !pass(first, true) {
+		return false
+	}
+	if len(retry) > 0 && stopReason == "" {
+		list := retry
+		retry = nil
+		log.Printf("Window: retrying %d failed host(s)", len(list))
+		if !pass(list, false) {
 			return false
 		}
-		if now().After(end.Add(-10 * time.Minute)) {
-			for _, rest := range nodes[i:] {
-				skipped = append(skipped, rest.Hostname+" (window ended)")
-			}
-			break
+	}
+	// The control host goes last and gets its own retry after the others.
+	if !pass(control, true) {
+		return false
+	}
+	if len(retry) > 0 && stopReason == "" {
+		list := retry
+		retry = nil
+		if !pass(list, false) {
+			return false
 		}
-		switch reason := skipReason(n, isOnline(n.ID), start); reason {
-		case "":
-		case "already patched":
-			// e.g. the window resumed after the control plane rebooted itself
-			ok = append(ok, n.Hostname)
-			continue
+	}
+	for _, n := range nodes {
+		switch {
+		case done[n.ID]:
+		case firstErr[n.ID] != "":
+			failed = append(failed, n.Hostname+": "+firstErr[n.ID])
 		default:
-			skipped = append(skipped, n.Hostname+" ("+reason+")")
-			continue
+			skipped = append(skipped, n.Hostname+" ("+stopReason+")")
 		}
-		s.setCurrent(true, n.Hostname)
-
-		job := db.Job{}
-		if n.LastPatchAt == nil || n.LastPatchAt.Before(start) {
-			job, err = waitForJob(ctx, n, "apply_updates", patchTimeout)
-			if err != nil {
-				return false
-			}
-			if job.State != "ok" {
-				fail(i, n.Hostname+": "+job.Error)
-				continue
-			}
-		}
-
-		needsReboot := (job.RebootNeeded != nil && *job.RebootNeeded) || (job.ID == "" && n.RebootRequired)
-		if needsReboot && n.AutoReboot {
-			rj, err := waitForJob(ctx, n, "reboot", rebootTimeout)
-			if err != nil {
-				return false
-			}
-			if rj.State != "ok" {
-				fail(i, n.Hostname+": reboot "+rj.Error)
-				continue
-			}
-			rebooted = append(rebooted, n.Hostname)
-		} else {
-			ok = append(ok, n.Hostname)
-		}
-		consecutiveFailures = 0
 	}
 
 	msg := fmt.Sprintf("Patch window done: %d ok, %d rebooted, %d failed, %d skipped.", len(ok), len(rebooted), len(failed), len(skipped))
@@ -414,6 +620,9 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 	}
 	if len(skipped) > 0 {
 		msg += " Skipped: " + strings.Join(skipped, ", ") + "."
+	}
+	if len(recovered) > 0 {
+		msg += " Recovered on retry: " + strings.Join(recovered, ", ") + "."
 	}
 	log.Print(msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})

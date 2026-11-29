@@ -162,7 +162,9 @@ func TestExecuteCommand(t *testing.T) {
 	useTempResults(t)
 	pm := &mockPM{}
 	oldSave, oldClear, oldDestruct, oldReboot := saveStateFunc, clearStateFunc, selfDestructFunc, rebootFunc
-	t.Cleanup(func() { saveStateFunc, clearStateFunc, selfDestructFunc, rebootFunc = oldSave, oldClear, oldDestruct, oldReboot })
+	t.Cleanup(func() {
+		saveStateFunc, clearStateFunc, selfDestructFunc, rebootFunc = oldSave, oldClear, oldDestruct, oldReboot
+	})
 	var saved *state.State
 	cleared, destructed := false, false
 	saveStateFunc = func(value state.State) error { saved = &value; return nil }
@@ -170,6 +172,9 @@ func TestExecuteCommand(t *testing.T) {
 	selfDestructFunc = func() error { destructed = true; return nil }
 	rebooted := make(chan struct{}, 1)
 	rebootFunc = func() error { rebooted <- struct{}{}; return nil }
+	oldEnabled := agentEnabledFunc
+	t.Cleanup(func() { agentEnabledFunc = oldEnabled })
+	agentEnabledFunc = func(context.Context) error { return nil }
 
 	oldUpdate := performSecureAgentUpdateFunc
 	t.Cleanup(func() { performSecureAgentUpdateFunc = oldUpdate })

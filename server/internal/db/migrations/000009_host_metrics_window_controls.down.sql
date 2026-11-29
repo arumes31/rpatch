@@ -1,0 +1,5 @@
+DROP INDEX IF EXISTS jobs_created_at_idx;
+ALTER TABLE settings DROP COLUMN IF EXISTS paused;
+ALTER TABLE settings DROP COLUMN IF EXISTS blackout_dates;
+ALTER TABLE nodes DROP COLUMN IF EXISTS metrics;
+ALTER TABLE nodes DROP COLUMN IF EXISTS display_name;

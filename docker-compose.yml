@@ -20,6 +20,8 @@ services:
       # Base64 Ed25519 key used to sign agent commands (see README).
       - COMMAND_SIGNING_KEY=${COMMAND_SIGNING_KEY:-}
       - TRUSTED_PROXY=${TRUSTED_PROXY:-}
+      # Hostname of the host running rpatch; it is patched after all others.
+      - RPATCH_CONTROL_HOST=${RPATCH_CONTROL_HOST:-}
       # Serve HTTPS directly (agents require TLS); paths inside the container,
       # e.g. /app/data/tls/server.crt. The certificate must cover the host
       # name agents use in SERVER_URL.

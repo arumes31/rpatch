@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -25,6 +26,8 @@ type HeartbeatPayload struct {
 	BootID       string `json:"boot_id"`
 	AgentVersion string `json:"agent_version"`
 	RebootNeeded bool   `json:"reboot_needed"`
+	// Metrics is the agent's host report (disks, memory, load), stored as is.
+	Metrics json.RawMessage `json:"metrics,omitempty"`
 }
 
 type CommandPayload struct {

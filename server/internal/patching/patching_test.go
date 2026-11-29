@@ -107,3 +107,15 @@ func TestDispatchRejectsUnknownAndOffline(t *testing.T) {
 		t.Errorf("offline node: got %v", err)
 	}
 }
+
+func TestBlackoutDates(t *testing.T) {
+	set := db.Settings{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "UTC", Enabled: true, BlackoutDates: []string{"2026-12-24", "2026-12-25"}}
+	at := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
+	if _, ok := due(set, at); ok {
+		t.Fatal("window due on a blackout date")
+	}
+	next, err := nextStart(set, at)
+	if err != nil || !next.Equal(time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)) {
+		t.Fatalf("next start: %v %v", next, err)
+	}
+}

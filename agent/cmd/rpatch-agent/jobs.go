@@ -169,8 +169,16 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	}
 	defer jobMu.Unlock()
 
+	jobRunning.Store(true)
+	defer jobRunning.Store(false)
+	defer refreshAutoUpdates() // a package upgrade may change the apt config
 	ctx, cancel := context.WithTimeout(ctx, actionTimeout(cmd.Action))
 	defer cancel()
+	if cmd.Action == "apply_updates" || cmd.Action == "check_updates" {
+		progress.start(cmd.ID)
+		defer progress.stop()
+		ctx = updater.WithProgress(ctx, &progress)
+	}
 
 	res, err := runAction(ctx, pm, cmd)
 	if cmd.Action == "chaos_restart" {
@@ -197,26 +205,43 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	if err := queueResult(r); err != nil {
 		// Keep the running marker: the next start reports the job as interrupted.
 		log.Printf("Cannot store result for job %q: %v", cmd.ID, err)
+		if cmd.Action == "update_agent" && r.Success {
+			afterDelivery("Restarting the updated agent", restartFunc) // the new binary is installed
+		}
 		return
 	}
 	if cmd.Action == "apply_updates" {
 		_ = clearStateFunc()
 	}
 
+	// Synchronous: jobMu stays held until the reboot or restart starts, so
+	// no new job can begin in between. executeCommand runs in its own
+	// goroutine, so the session writer keeps delivering the result.
 	if cmd.Action == "reboot" && r.Success {
-		go rebootSoon()
+		afterDelivery("Rebooting the host as requested by the controller", rebootFunc)
+	}
+	if cmd.Action == "update_agent" && r.Success {
+		afterDelivery("Restarting the updated agent", restartFunc)
 	}
 }
 
-// rebootSoon gives the writer a moment to deliver the result, then reboots.
-func rebootSoon() {
+var restartFunc = func() error {
+	out, err := restartAgent(context.Background())
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, out)
+	}
+	return nil
+}
+
+// afterDelivery gives the writer a moment to deliver the result, then runs fn.
+func afterDelivery(msg string, fn func() error) {
 	deadline := time.Now().Add(rebootDelay)
 	for time.Now().Before(deadline) && !resultsEmpty() {
 		time.Sleep(500 * time.Millisecond)
 	}
-	log.Println("Rebooting the host as requested by the controller")
-	if err := rebootFunc(); err != nil {
-		log.Printf("Reboot failed: %v", err)
+	log.Println(msg)
+	if err := fn(); err != nil {
+		log.Printf("%s failed: %v", msg, err)
 	}
 }
 
@@ -227,6 +252,9 @@ func runAction(ctx context.Context, pm updater.PackageManager, cmd CommandPayloa
 	case "apply_updates":
 		return applyUpdates(ctx, pm, cmd)
 	case "reboot":
+		if err := agentEnabledFunc(ctx); err != nil {
+			return updater.UpdateResult{}, fmt.Errorf("refusing to reboot: %w", err)
+		}
 		return updater.UpdateResult{Success: true, Output: "rebooting"}, nil
 	case "cleanup":
 		err := pm.Cleanup(ctx)

@@ -38,6 +38,9 @@ func TestRoutes(t *testing.T) {
 		{"PUT", "/api/v1/settings", http.StatusUnauthorized},
 		{"GET", "/api/v1/window", http.StatusUnauthorized},
 		{"POST", "/api/v1/window/run", http.StatusUnauthorized},
+		{"POST", "/api/v1/window/pause", http.StatusUnauthorized},
+		{"GET", "/api/v1/agents/update", http.StatusUnauthorized},
+		{"POST", "/api/v1/agents/update", http.StatusUnauthorized},
 		{"GET", "/ws", http.StatusUnauthorized},
 	} {
 		rr := httptest.NewRecorder()
