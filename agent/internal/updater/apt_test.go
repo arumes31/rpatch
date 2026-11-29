@@ -1,9 +1,11 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -74,7 +76,9 @@ func TestAptWaitsForTheDpkgLock(t *testing.T) {
 	defer func() { execCommandContext = oldExec }()
 	var calls [][]string
 	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-		calls = append(calls, append([]string{name}, arg...))
+		if name == "apt-get" {
+			calls = append(calls, append([]string{name}, arg...))
+		}
 		return getMockCommand(ctx, name, arg...)
 	}
 	m := &AptManager{}
@@ -87,5 +91,34 @@ func TestAptWaitsForTheDpkgLock(t *testing.T) {
 		if len(c) < 3 || c[1] != "-o" || c[2] != "DPkg::Lock::Timeout=900" {
 			t.Errorf("apt-get without lock timeout: %v", c)
 		}
+	}
+}
+
+func TestAptRecoversInterruptedDpkg(t *testing.T) {
+	oldExec, oldStat := execCommandContext, statFunc
+	t.Cleanup(func() { execCommandContext, statFunc = oldExec, oldStat })
+	statFunc = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	var calls []string
+	upgrades := 0
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		calls = append(calls, name+" "+arg[len(arg)-1])
+		if name == "apt-get" && arg[len(arg)-1] == "--with-new-pkgs" {
+			if upgrades++; upgrades == 1 {
+				return exec.CommandContext(ctx, "sh", "-c", "echo 'E: dpkg was interrupted, you must manually run dpkg --configure -a'; exit 100")
+			}
+		}
+		return exec.CommandContext(ctx, "true")
+	}
+	var live bytes.Buffer
+	res, err := (&AptManager{}).ApplyUpdates(WithProgress(context.Background(), &live), nil)
+	if err != nil || !res.Success {
+		t.Fatalf("not recovered: %v\n%s", err, res.Output)
+	}
+	want := "apt-get update,apt-get --with-new-pkgs,dpkg -a,apt-get --with-new-pkgs"
+	if got := strings.Join(calls, ","); got != want {
+		t.Fatalf("commands: %s", got)
+	}
+	if !strings.Contains(live.String(), "dpkg was interrupted") {
+		t.Fatalf("output not streamed: %q", live.String())
 	}
 }

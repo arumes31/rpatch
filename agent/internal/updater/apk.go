@@ -42,8 +42,9 @@ func (m *ApkManager) ApplyUpdates(ctx context.Context, packages []string) (Updat
 	cmd := execCommandContext(ctx, "apk", args...)
 
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	w := outputTo(ctx, &out)
+	cmd.Stdout = w
+	cmd.Stderr = w
 
 	err := cmd.Run()
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
@@ -55,7 +56,7 @@ func (m *ApkManager) RebootRequired() bool {
 
 func (m *ApkManager) PreFlightCheck(ctx context.Context) error {
 	// Check disk space (require 500MB for Alpine)
-	if err := checkDiskSpaceFunc("/var/lib/rpatch", 500*1024*1024); err != nil {
+	if err := checkDiskSpaceFunc("/", 500*1024*1024); err != nil {
 		return err
 	}
 

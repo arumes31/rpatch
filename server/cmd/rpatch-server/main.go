@@ -21,7 +21,12 @@ import (
 	"github.com/arumes31/rpatch/server/static"
 )
 
+// Version is the release (commit) this server and its agent binaries were
+// built from: -ldflags "-X main.Version=...".
+var Version = "dev"
+
 func main() {
+	patching.AgentVersion = Version
 	log.Println("Starting rpatch Server (Control Plane)...")
 	auth.InitSecrets()
 	websocket.InitSecrets()
@@ -180,6 +185,9 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("PUT /api/v1/settings", api.AuthMiddleware(api.HandleSettings))
 	mux.HandleFunc("GET /api/v1/window", api.AuthMiddleware(api.HandleWindowStatus))
 	mux.HandleFunc("POST /api/v1/window/run", api.AuthMiddleware(api.HandleWindowRun))
+	mux.HandleFunc("POST /api/v1/window/pause", api.AuthMiddleware(api.HandleWindowPause))
+	mux.HandleFunc("GET /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
+	mux.HandleFunc("POST /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 
 	// Agent Auth (rate limited per client IP)
 	authLimiter := api.NewRateLimiter(30, time.Minute)

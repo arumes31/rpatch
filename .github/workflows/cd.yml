@@ -61,7 +61,11 @@ jobs:
         with:
           context: .
           file: server/Dockerfile
-          build-args: VERSION=${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            AGENT_PUBKEY=${{ vars.AGENT_PUBKEY }}
+          secrets: |
+            agent_signing_key=${{ secrets.AGENT_SIGNING_KEY }}
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/server:${{ github.ref_name }}

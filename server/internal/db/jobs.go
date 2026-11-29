@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -25,6 +27,9 @@ type Node struct {
 	Excluded       bool       `json:"excluded"`
 	Slot           int        `json:"slot"`
 	BootID         string     `json:"-"`
+	DisplayName    string     `json:"display_name"`
+	// Metrics is the agent's last host report (disks, memory, load), or null.
+	Metrics json.RawMessage `json:"metrics"`
 }
 
 // Job is one command sent to an agent.
@@ -49,16 +54,22 @@ type Settings struct {
 	Timezone    string  `json:"timezone"`
 	Enabled     bool    `json:"enabled"`
 	LastRunDate *string `json:"last_run_date"`
+	// BlackoutDates are local dates (YYYY-MM-DD) without a window.
+	BlackoutDates []string `json:"blackout_dates"`
+	Paused        bool     `json:"paused"`
 }
 
 const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_version,''), COALESCE(kernel_version,''),
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
-	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,'')`
+	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null')`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
+	var metrics string
 	err := row.Scan(&n.ID, &n.Hostname, &n.OS, &n.OSVersion, &n.Kernel, &n.AgentVersion, &n.LastHeartbeat,
-		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID)
+		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID,
+		&n.DisplayName, &metrics)
+	n.Metrics = json.RawMessage(metrics)
 	return n, err
 }
 
@@ -104,6 +115,80 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 			agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
 			status = 'online', last_heartbeat = CURRENT_TIMESTAMP`,
 		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired)
+	return err
+}
+
+// SaveMetrics stores the host metrics of the last heartbeat (JSON).
+func SaveMetrics(id string, metrics []byte) error {
+	if DB == nil {
+		return errNoDB
+	}
+	if !json.Valid(metrics) {
+		return errors.New("metrics are not valid JSON")
+	}
+	_, err := DB.Exec(`UPDATE nodes SET metrics = $2::jsonb WHERE mac_address = $1`, id, string(metrics))
+	return err
+}
+
+// SetDisplayName sets the name the UI shows for a node ("" shows the hostname).
+func SetDisplayName(id, name string) error {
+	if DB == nil {
+		return errNoDB
+	}
+	res, err := DB.Exec(`UPDATE nodes SET display_name = NULLIF($2::varchar,'') WHERE mac_address = $1`, id, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// UpdateJobProgress stores the live output of a job that is still running.
+func UpdateJobProgress(nodeID, jobID, output string) error {
+	if DB == nil {
+		return errNoDB
+	}
+	_, err := DB.Exec(`UPDATE jobs SET output = $3 WHERE id = $1 AND node_id = $2 AND state = 'sent'`, jobID, nodeID, output)
+	return err
+}
+
+// PurgeJobs deletes jobs created more than days ago.
+func PurgeJobs(days int) (int64, error) {
+	if DB == nil {
+		return 0, errNoDB
+	}
+	res, err := DB.Exec(`DELETE FROM jobs WHERE created_at < CURRENT_TIMESTAMP - make_interval(days => $1::int)`, days)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// LongestPatch returns the longest of the node's last 10 successful patch
+// runs, or 0 without history.
+func LongestPatch(nodeID string) (time.Duration, error) {
+	if DB == nil {
+		return 0, errNoDB
+	}
+	var secs sql.NullFloat64
+	err := DB.QueryRow(`SELECT MAX(EXTRACT(EPOCH FROM finished_at - created_at)) FROM (
+			SELECT created_at, finished_at FROM jobs
+			WHERE node_id = $1 AND action = 'apply_updates' AND state = 'ok' AND finished_at IS NOT NULL
+			ORDER BY created_at DESC LIMIT 10) recent`, nodeID).Scan(&secs)
+	if err != nil || !secs.Valid {
+		return 0, err
+	}
+	return time.Duration(secs.Float64 * float64(time.Second)), nil
+}
+
+// SetPaused pauses or resumes the patch window; it survives restarts.
+func SetPaused(paused bool) error {
+	if DB == nil {
+		return errNoDB
+	}
+	_, err := DB.Exec(`UPDATE settings SET paused = $1 WHERE id = 1`, paused)
 	return err
 }
 
@@ -267,18 +352,24 @@ func GetSettings() (Settings, error) {
 		return Settings{}, errNoDB
 	}
 	var s Settings
+	var blackout string
 	err := DB.QueryRow(`SELECT to_char(window_start,'HH24:MI'), to_char(window_end,'HH24:MI'), timezone, enabled,
-		to_char(last_run_date,'YYYY-MM-DD') FROM settings WHERE id = 1`).Scan(&s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate)
+		to_char(last_run_date,'YYYY-MM-DD'), blackout_dates, paused FROM settings WHERE id = 1`).
+		Scan(&s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate, &blackout, &s.Paused)
+	s.BlackoutDates = []string{}
+	if blackout != "" {
+		s.BlackoutDates = strings.Split(blackout, ",")
+	}
 	return s, err
 }
 
-// SaveSettings stores the patch window settings (not last_run_date).
+// SaveSettings stores the patch window settings (not last_run_date or paused).
 func SaveSettings(s Settings) error {
 	if DB == nil {
 		return errNoDB
 	}
-	_, err := DB.Exec(`UPDATE settings SET window_start = $1::time, window_end = $2::time, timezone = $3, enabled = $4 WHERE id = 1`,
-		s.WindowStart, s.WindowEnd, s.Timezone, s.Enabled)
+	_, err := DB.Exec(`UPDATE settings SET window_start = $1::time, window_end = $2::time, timezone = $3, enabled = $4,
+		blackout_dates = $5 WHERE id = 1`, s.WindowStart, s.WindowEnd, s.Timezone, s.Enabled, strings.Join(s.BlackoutDates, ","))
 	return err
 }
 

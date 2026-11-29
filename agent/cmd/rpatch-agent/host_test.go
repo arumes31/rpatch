@@ -1,0 +1,150 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coreos/go-systemd/v22/daemon"
+)
+
+func TestCollectMetrics(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("uptime", "3600.52 100.0\n")
+	write("loadavg", "1.50 0.75 0.20 1/100 999\n")
+	write("meminfo", "MemTotal:       1000 kB\nMemAvailable:    250 kB\nSwapTotal:       400 kB\nSwapFree:        100 kB\n")
+	oldProc, oldDisk := procDir, diskUsageFunc
+	t.Cleanup(func() { procDir, diskUsageFunc = oldProc, oldDisk })
+	procDir = dir
+	diskUsageFunc = func(p string) (uint64, uint64, error) {
+		switch p {
+		case "/":
+			return 10, 100, nil
+		case "/var":
+			return 10, 100, nil // same filesystem as /
+		case "/boot":
+			return 5, 50, nil
+		}
+		return 0, 0, errors.New("missing")
+	}
+	m := collectMetrics()
+	if m.UptimeSec != 3600 || m.Load1 != 1.5 || m.Load5 != 0.75 {
+		t.Fatalf("uptime/load: %+v", m)
+	}
+	if m.MemTotal != 1000<<10 || m.MemAvail != 250<<10 || m.SwapTotal != 400<<10 || m.SwapFree != 100<<10 {
+		t.Fatalf("memory: %+v", m)
+	}
+	if len(m.Disks) != 2 || m.Disks[0].Path != "/" || m.Disks[1].Path != "/boot" {
+		t.Fatalf("disks: %+v", m.Disks)
+	}
+}
+
+func TestDisableUnattendedUpgrades(t *testing.T) {
+	if !isApt() {
+		t.Skip("needs apt-get")
+	}
+	oldFile, oldTimer := noUnattendedFile, disableTimerFunc
+	t.Cleanup(func() { noUnattendedFile, disableTimerFunc = oldFile, oldTimer })
+	noUnattendedFile = filepath.Join(t.TempDir(), "99rpatch")
+	timer := 0
+	disableTimerFunc = func() error { timer++; return nil }
+	disableUnattendedUpgrades()
+	disableUnattendedUpgrades() // idempotent
+	got, err := os.ReadFile(noUnattendedFile)
+	if err != nil || string(got) != noUnattendedContent || timer != 2 {
+		t.Fatalf("override %q %v, timer calls %d", got, err, timer)
+	}
+
+	oldCfg := aptConfigFunc
+	t.Cleanup(func() { aptConfigFunc = oldCfg })
+	aptConfigFunc = func() ([]byte, error) { return []byte(`APT::Periodic::Unattended-Upgrade "1";`), nil }
+	if !autoUpdatesEnabled() {
+		t.Error("enabled unattended-upgrades not reported")
+	}
+	aptConfigFunc = func() ([]byte, error) { return []byte(`APT::Periodic::Unattended-Upgrade "0";`), nil }
+	if autoUpdatesEnabled() {
+		t.Error("disabled unattended-upgrades reported as enabled")
+	}
+}
+
+func TestJobProgress(t *testing.T) {
+	var p jobProgress
+	if _, ok := p.take(); ok {
+		t.Fatal("progress without a job")
+	}
+	p.start("job-1")
+	_, _ = p.Write([]byte(strings.Repeat("x", maxResultOutput)))
+	_, _ = p.Write([]byte("tail"))
+	data, ok := p.take()
+	if !ok {
+		t.Fatal("no progress after output")
+	}
+	var msg map[string]string
+	if err := json.Unmarshal(data, &msg); err != nil || msg["job_id"] != "job-1" || len(msg["output"]) != maxResultOutput || !strings.HasSuffix(msg["output"], "tail") {
+		t.Fatalf("progress message: %v %d", err, len(msg["output"]))
+	}
+	if _, ok := p.take(); ok {
+		t.Fatal("unchanged output sent again")
+	}
+	p.stop()
+	_, _ = p.Write([]byte("late"))
+	if _, ok := p.take(); ok {
+		t.Fatal("progress after the job ended")
+	}
+}
+
+func TestWatchdogHealthy(t *testing.T) {
+	now := time.Now()
+	lastAlive.Store(now.Add(-time.Hour).UnixNano())
+	jobRunning.Store(false)
+	if watchdogHealthy(time.Minute, now) {
+		t.Fatal("stalled agent reported healthy")
+	}
+	jobRunning.Store(true) // a long patch must never trip the watchdog
+	if !watchdogHealthy(time.Minute, now) {
+		t.Fatal("running job tripped the watchdog")
+	}
+	jobRunning.Store(false)
+	markAlive()
+	if !watchdogHealthy(time.Minute, time.Now()) {
+		t.Fatal("live agent reported unhealthy")
+	}
+}
+
+func TestRunWatchdogPings(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "30000") // 30ms
+	t.Setenv("WATCHDOG_PID", "")
+	pings := make(chan string, 10)
+	old := sdNotify
+	t.Cleanup(func() { sdNotify = old })
+	sdNotify = func(_ bool, state string) (bool, error) { pings <- state; return true, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runWatchdog(ctx)
+	select {
+	case s := <-pings:
+		if s != daemon.SdNotifyWatchdog {
+			t.Fatalf("ping %q", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no watchdog ping")
+	}
+}
+
+func TestJitter(t *testing.T) {
+	for range 100 {
+		if d := jitter(2 * time.Second); d < 2*time.Second || d > 3*time.Second {
+			t.Fatalf("jitter %v out of range", d)
+		}
+	}
+}

@@ -105,6 +105,10 @@ sequenceDiagram
 | `DISCORD_WEBHOOK_URL` | Discord webhook URL for fleet alerts and job notifications | - | No |
 | `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for fleet alerts and job notifications | - | No |
 | `TEAMS_WEBHOOK_URL` | Microsoft Teams webhook URL for fleet alerts and job notifications | - | No |
+| `RPATCH_CONTROL_HOST` | Hostname of the host that runs rpatch itself; it is patched (and its agent updated) after all other hosts | - | No |
+| `SMTP_HOST` / `SMTP_PORT` | Mail server for window summaries and stops (STARTTLS on submission, default port `587`) | - | No |
+| `SMTP_USER` / `SMTP_PASS` | Mailbox login (only sent over TLS) | - | No |
+| `MAIL_FROM` / `MAIL_TO` | Sender and comma-separated recipients; mail is off unless `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO` are set | - | No |
 
 In Docker Compose, PostgreSQL and Redis are only published on `127.0.0.1`, and
 Redis requires `REDIS_PASSWORD`.
@@ -202,16 +206,46 @@ keeps the enrollment. The host appears on the Fleet page within seconds.
   (`/var/run/reboot-required` on Debian/Ubuntu, a replaced kernel on Alpine)
   and its **auto-reboot** policy is on. The reboot counts as done when the
   host reconnects with a new boot ID (timeout 15 minutes).
-- Excluded and offline hosts are skipped. No new host is started in the last
-  10 minutes of the window. After two consecutive failures the window stops and
-  a `window_paused` webhook is sent; every window ends with a
-  `window_summary` webhook (Discord, Slack, Teams).
-- Put the control-plane host in the last slot. When it reboots itself, the
-  window resumes after the restart: hosts already patched in this window are
-  counted as done, and the pending reboot is confirmed when its agent returns.
+- Excluded and offline hosts are skipped, and so are hosts whose agent refuses
+  the patch before changing anything (pre-flight: less than 1 GiB free in
+  `/var/cache/apt` or 150 MiB in `/boot`). No new host is started in the last
+  10 minutes of the window. A host whose patch fails gets **one retry** at the
+  end of the window. After two consecutive failures the window stops and a
+  `window_paused` notification is sent; every window ends with a
+  `window_summary` (Discord, Slack, Teams webhooks and mail).
+- **Pause** stops the window before the next host (the running host finishes);
+  the state survives restarts. **Blackout dates** skip the window on those days.
+- The host named in `RPATCH_CONTROL_HOST` is patched last, after the retries.
+  When it reboots itself, the window resumes after the restart: hosts already
+  patched in this window are counted as done, and the pending reboot is
+  confirmed when its agent returns.
+- The wait for a patch adapts to the host: three times its longest recent run
+  plus 10 minutes, between 30 and 95 minutes.
+- Before a reboot the agent checks that its service starts at boot, so a host
+  never reboots into a state where it cannot report back.
+- Agents switch off unattended-upgrades on apt hosts (it would race the window
+  for the dpkg lock) and wait up to 15 minutes for a busy lock. An interrupted
+  dpkg is repaired with `dpkg --configure -a` and the upgrade retried once.
+  After an upgrade, `needrestart` restarts services that still use old
+  libraries.
+- Job output streams live to the job drawer while the job runs. Jobs are kept
+  for 180 days.
 - Apt runs `apt-get update` and `apt-get upgrade --with-new-pkgs` (new
   kernels included, nothing removed) and keeps local config files. Upgrading
   Docker restarts the host's containers regardless of the reboot policy.
+
+## 🔄 Agent self-update
+
+The server image carries agent binaries built from the same commit, plus a
+release manifest (version, build time, SHA-256, size) signed with an Ed25519
+key that only CD holds (`AGENT_SIGNING_KEY` secret, public half in the
+`AGENT_PUBKEY` variable, compiled into the agents). **Update agents** on the
+Fleet page updates every outdated agent one at a time, control host last, and
+stops at the first host that does not come back with the new version. An agent
+only installs a build that verifies against its compiled-in key and is newer
+than itself, so neither a compromised server nor an old signed build can push
+code to the hosts. Images built without the secret serve no manifest and
+agents refuse to update from them.
 
 ## 🔌 Admin API
 
@@ -221,11 +255,13 @@ All endpoints accept the UI session cookie or `Authorization: Bearer $ADMIN_TOKE
 | :--- | :--- |
 | `GET /api/v1/nodes` | Hosts with status, pending updates, policy |
 | `GET /api/v1/stats` | Fleet totals |
-| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"}` |
-| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100}` |
+| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"}` |
+| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100,"display_name":"Mail"}` (`display_name` optional, `""` resets) |
 | `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}` | Job history / one job with output |
-| `GET`/`PUT /api/v1/settings` | `{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true}` |
+| `GET`/`PUT /api/v1/settings` | `{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true,"blackout_dates":["2026-12-24"]}` |
 | `GET /api/v1/window` / `POST /api/v1/window/run` | Window status / start a window now |
+| `POST /api/v1/window/pause` | `{"paused":true\|false}` |
+| `GET`/`POST /api/v1/agents/update` | Agent rollout status / update all outdated agents, one at a time |
 | `GET /api/v1/setup?os=linux&group=` | Installer with a fresh one-time grant |
 | `POST /api/v1/nodes/revoke` | `{"mac":"<node-id>"}` removes a host's enrollment |
 

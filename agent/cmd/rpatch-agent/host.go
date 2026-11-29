@@ -1,0 +1,230 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/arumes31/rpatch/agent/internal/updater"
+	"github.com/coreos/go-systemd/v22/daemon"
+)
+
+// DiskMetric is the space of one filesystem.
+type DiskMetric struct {
+	Path  string `json:"path"`
+	Free  uint64 `json:"free"`
+	Total uint64 `json:"total"`
+}
+
+// HostMetrics is the host state sent with every heartbeat.
+type HostMetrics struct {
+	Disks       []DiskMetric `json:"disks,omitempty"`
+	UptimeSec   int64        `json:"uptime_sec"`
+	Load1       float64      `json:"load1"`
+	Load5       float64      `json:"load5"`
+	CPUs        int          `json:"cpus"`
+	MemTotal    uint64       `json:"mem_total"`
+	MemAvail    uint64       `json:"mem_avail"`
+	SwapTotal   uint64       `json:"swap_total"`
+	SwapFree    uint64       `json:"swap_free"`
+	AutoUpdates bool         `json:"auto_updates"` // unattended-upgrades enabled
+}
+
+var (
+	procDir       = "/proc"
+	diskUsageFunc = updater.DiskUsage
+)
+
+func readProc(name string) string {
+	b, err := os.ReadFile(procDir + "/" + name) // #nosec G304 -- fixed /proc files.
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// collectMetrics reads disk, memory, load and uptime. Missing values stay 0.
+func collectMetrics() *HostMetrics {
+	m := &HostMetrics{CPUs: runtime.NumCPU(), AutoUpdates: autoUpdatesEnabled()}
+	seen := map[uint64]bool{}
+	for _, p := range []string{"/", "/var", "/boot"} {
+		free, total, err := diskUsageFunc(p)
+		if err != nil || total == 0 || seen[total^free] {
+			continue // missing, or the same filesystem as an earlier path
+		}
+		seen[total^free] = true
+		m.Disks = append(m.Disks, DiskMetric{Path: p, Free: free, Total: total})
+	}
+	if f := strings.Fields(readProc("uptime")); len(f) > 0 {
+		up, _ := strconv.ParseFloat(f[0], 64)
+		m.UptimeSec = int64(up)
+	}
+	if f := strings.Fields(readProc("loadavg")); len(f) > 1 {
+		m.Load1, _ = strconv.ParseFloat(f[0], 64)
+		m.Load5, _ = strconv.ParseFloat(f[1], 64)
+	}
+	for _, line := range strings.Split(readProc("meminfo"), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		kb, _ := strconv.ParseUint(f[1], 10, 64)
+		switch f[0] {
+		case "MemTotal:":
+			m.MemTotal = kb << 10
+		case "MemAvailable:":
+			m.MemAvail = kb << 10
+		case "SwapTotal:":
+			m.SwapTotal = kb << 10
+		case "SwapFree:":
+			m.SwapFree = kb << 10
+		}
+	}
+	return m
+}
+
+// Unattended upgrades would race the patch window for the dpkg lock; rpatch
+// owns patching on its hosts, so the agent switches them off.
+var (
+	noUnattendedFile    = "/etc/apt/apt.conf.d/99rpatch-no-unattended"
+	noUnattendedContent = "// Managed by rpatch: patching runs in the rpatch window.\nAPT::Periodic::Unattended-Upgrade \"0\";\n"
+	aptConfigFunc       = func() ([]byte, error) {
+		return exec.Command("apt-config", "dump", "APT::Periodic::Unattended-Upgrade").Output()
+	}
+	disableTimerFunc = func() error {
+		return exec.Command("systemctl", "disable", "--now", "apt-daily-upgrade.timer").Run()
+	}
+)
+
+func isApt() bool { _, err := os.Stat("/usr/bin/apt-get"); return err == nil }
+
+// disableUnattendedUpgrades writes the apt override and stops the timer.
+func disableUnattendedUpgrades() {
+	if !isApt() {
+		return
+	}
+	if cur, err := os.ReadFile(noUnattendedFile); err != nil || string(cur) != noUnattendedContent {
+		// #nosec G306 -- apt configuration must be world-readable.
+		if err := os.WriteFile(noUnattendedFile, []byte(noUnattendedContent), 0o644); err != nil {
+			log.Printf("Cannot disable unattended-upgrades: %v", err)
+			return
+		}
+		log.Println("Disabled unattended-upgrades (rpatch patches this host)")
+	}
+	_ = disableTimerFunc()
+}
+
+func autoUpdatesEnabled() bool {
+	if !isApt() {
+		return false
+	}
+	out, err := aptConfigFunc()
+	return err == nil && strings.Contains(string(out), `"1"`)
+}
+
+// agentEnabledFunc reports an error unless the agent starts at boot; a host
+// rebooted without it would never report back.
+var agentEnabledFunc = func(ctx context.Context) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if _, err := os.Stat("/run/openrc"); err == nil {
+		out, err := exec.CommandContext(ctx, "rc-update", "show", "default").Output()
+		if err != nil || !bytes.Contains(out, []byte("rpatch-agent")) {
+			return errors.New("rpatch-agent is not in the default runlevel")
+		}
+		return nil
+	}
+	out, _ := exec.CommandContext(ctx, "systemctl", "is-enabled", "rpatch-agent").Output()
+	if s := strings.TrimSpace(string(out)); s != "enabled" {
+		return fmt.Errorf("rpatch-agent is %q at boot, not enabled", s)
+	}
+	return nil
+}
+
+// jobProgress holds the live output of the running job.
+type jobProgress struct {
+	mu    sync.Mutex
+	jobID string
+	buf   []byte
+	dirty bool
+}
+
+var progress jobProgress
+
+func (p *jobProgress) start(jobID string) {
+	p.mu.Lock()
+	p.jobID, p.buf, p.dirty = jobID, nil, false
+	p.mu.Unlock()
+}
+
+func (p *jobProgress) stop() { p.start("") }
+
+func (p *jobProgress) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.buf = append(p.buf, b...)
+	if len(p.buf) > maxResultOutput {
+		p.buf = p.buf[len(p.buf)-maxResultOutput:]
+	}
+	p.dirty = true
+	return len(b), nil
+}
+
+// take returns a progress message if the output changed since the last call.
+func (p *jobProgress) take() ([]byte, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.dirty || p.jobID == "" {
+		return nil, false
+	}
+	p.dirty = false
+	data, err := json.Marshal(map[string]string{"job_id": p.jobID, "output": string(p.buf)})
+	return data, err == nil
+}
+
+// Watchdog: systemd restarts the agent if it stops pinging. It pings while
+// the connection loop makes progress or a job runs, so a long patch is never
+// killed.
+var (
+	lastAlive  atomic.Int64
+	jobRunning atomic.Bool
+	sdNotify   = daemon.SdNotify
+)
+
+func markAlive() { lastAlive.Store(time.Now().UnixNano()) }
+
+func watchdogHealthy(interval time.Duration, now time.Time) bool {
+	return jobRunning.Load() || now.Sub(time.Unix(0, lastAlive.Load())) < interval
+}
+
+func runWatchdog(ctx context.Context) {
+	interval, err := daemon.SdWatchdogEnabled(false)
+	if err != nil || interval <= 0 {
+		return
+	}
+	markAlive()
+	t := time.NewTicker(interval / 3)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			if watchdogHealthy(interval, now) {
+				_, _ = sdNotify(false, daemon.SdNotifyWatchdog)
+			}
+		}
+	}
+}

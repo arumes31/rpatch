@@ -3,6 +3,7 @@ package updater
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 
 	"strings"
@@ -20,8 +21,9 @@ func (m *AptManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	w := outputTo(ctx, &out)
+	cmd.Stdout = w
+	cmd.Stderr = w
 
 	err := cmd.Run()
 	if err != nil {
@@ -57,20 +59,36 @@ func (m *AptManager) ApplyUpdates(ctx context.Context, packages []string) (Updat
 	}
 
 	var out bytes.Buffer
-	update := execCommandContext(ctx, "apt-get", append(lockWait, "update")...)
-	update.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	update.Stdout = &out
-	update.Stderr = &out
-	if err := update.Run(); err != nil {
+	w := outputTo(ctx, &out)
+	run := func(env []string, name string, arg ...string) error {
+		cmd := execCommandContext(ctx, name, arg...)
+		cmd.Env = append(os.Environ(), env...)
+		cmd.Stdout = w
+		cmd.Stderr = w
+		return cmd.Run()
+	}
+	env := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"}
+	if err := run(env, "apt-get", append(lockWait, "update")...); err != nil {
 		return UpdateResult{Success: false, Output: out.String(), Error: err}, err
 	}
 
-	cmd := execCommandContext(ctx, "apt-get", append(append([]string{}, lockWait...), args...)...)
-	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a")
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-
-	err := cmd.Run()
+	upgrade := append(append([]string{}, lockWait...), args...)
+	before := out.Len()
+	err := run(env, "apt-get", upgrade...)
+	if err != nil && strings.Contains(out.String()[before:], "dpkg was interrupted") {
+		_, _ = fmt.Fprintln(w, "rpatch: dpkg was interrupted; running dpkg --configure -a and retrying")
+		if err = run(env, "dpkg", "--configure", "-a"); err == nil {
+			err = run(env, "apt-get", upgrade...)
+		}
+	}
+	if err == nil {
+		if _, serr := statFunc("/usr/sbin/needrestart"); serr == nil {
+			// Restart services still running outdated libraries and list
+			// what is left (for example the kernel).
+			_, _ = fmt.Fprintln(w, "rpatch: needrestart")
+			_ = run(env, "needrestart", "-r", "a", "-b")
+		}
+	}
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
 }
 
@@ -96,9 +114,14 @@ func (m *AptManager) RebootRequired() bool {
 }
 
 func (m *AptManager) PreFlightCheck(ctx context.Context) error {
-	// 1. Check disk space (require 1GB)
-	if err := checkDiskSpaceFunc("/var/lib/rpatch", 1024*1024*1024); err != nil {
-		return err
+	// Downloads land in /var/cache/apt; a new kernel and initramfs in /boot.
+	if err := checkDiskSpaceFunc("/var/cache/apt", 1024*1024*1024); err != nil {
+		return fmt.Errorf("/var/cache/apt: %w", err)
+	}
+	if _, err := statFunc("/boot"); err == nil {
+		if err := checkDiskSpaceFunc("/boot", 150*1024*1024); err != nil {
+			return fmt.Errorf("/boot: %w", err)
+		}
 	}
 
 	// A busy dpkg lock is not an error: apt waits for it (lockWait).

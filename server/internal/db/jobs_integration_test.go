@@ -3,6 +3,7 @@
 package db
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -122,5 +123,75 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	}
 	if s, _ = GetSettings(); s.WindowStart != "02:15" || s.LastRunDate == nil || *s.LastRunDate != "2026-11-28" {
 		t.Fatalf("saved settings: %+v", s)
+	}
+}
+
+func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
+	conn, m := migrationDatabase(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	previous := DB
+	DB = conn
+	t.Cleanup(func() { DB = previous })
+
+	const node = "5c1d9e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+	if err := EnrollNode(node, "metrics-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); string(n.Metrics) != "null" || n.DisplayName != "" {
+		t.Fatalf("defaults: %q %q", n.Metrics, n.DisplayName)
+	}
+	if err := SaveMetrics(node, []byte(`{"load1":1.5}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveMetrics(node, []byte(`{bad`)); err == nil {
+		t.Fatal("invalid JSON stored")
+	}
+	if err := SetDisplayName(node, "Mail server"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDisplayName("missing", "x"); err == nil {
+		t.Fatal("name set on a missing node")
+	}
+	n, _ := GetNode(node)
+	if !strings.Contains(string(n.Metrics), `"load1": 1.5`) || n.DisplayName != "Mail server" {
+		t.Fatalf("node: %q %q", n.Metrics, n.DisplayName)
+	}
+
+	id, err := CreateJob(node, "apply_updates", "manual", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateJobProgress(node, id, "Unpacking libc6..."); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := GetJob(id); j.Output != "Unpacking libc6..." {
+		t.Fatalf("progress: %q", j.Output)
+	}
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = UpdateJobProgress(node, id, "late")
+	if j, _ := GetJob(id); j.Output != "done" {
+		t.Fatalf("progress overwrote a finished job: %q", j.Output)
+	}
+
+	s, err := GetSettings()
+	if err != nil || len(s.BlackoutDates) != 0 || s.Paused {
+		t.Fatalf("settings defaults: %+v %v", s, err)
+	}
+	s.BlackoutDates = []string{"2026-12-24", "2026-12-31"}
+	if err := SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = GetSettings(); len(s.BlackoutDates) != 2 || s.BlackoutDates[1] != "2026-12-31" || !s.Paused {
+		t.Fatalf("settings: %+v", s)
 	}
 }

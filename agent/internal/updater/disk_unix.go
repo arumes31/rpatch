@@ -31,3 +31,14 @@ func CheckDiskSpace(path string, minBytes uint64) error {
 	}
 	return nil
 }
+
+// DiskUsage returns the free (available to unprivileged users) and total
+// bytes of the filesystem holding path.
+func DiskUsage(path string) (free, total uint64, err error) {
+	var stat syscall.Statfs_t
+	if err := syscallStatfs(path, &stat); err != nil {
+		return 0, 0, err
+	}
+	bs := uint64(stat.Bsize) // #nosec G115 -- block sizes are small positive values.
+	return stat.Bavail * bs, stat.Blocks * bs, nil
+}

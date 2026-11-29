@@ -18,6 +18,8 @@ type WebhookPayload struct {
 }
 
 var NotifyWebhooks = func(payload WebhookPayload) {
+	go notifyMail(payload)
+
 	urls := []string{
 		os.Getenv("SLACK_WEBHOOK_URL"),
 		os.Getenv("TEAMS_WEBHOOK_URL"),

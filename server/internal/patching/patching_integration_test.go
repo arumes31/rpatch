@@ -284,3 +284,148 @@ func TestBusyNodeRunsRequestedActionAfterOtherJob(t *testing.T) {
 		t.Fatalf("a running check was taken for the patch: %+v %v", job, err)
 	}
 }
+
+func TestRetryPreflightSkipAndControlHostLast(t *testing.T) {
+	testDB(t)
+	enroll(t, "ctl", "ctl", "boot", 1) // lowest slot, still last
+	enroll(t, "a", "alpha", "boot", 2)
+	enroll(t, "b", "bravo", "boot", 3)
+	enroll(t, "c", "charlie", "boot", 4)
+	old := ControlHost
+	t.Cleanup(func() { ControlHost = old })
+	ControlHost = "ctl"
+	attempts := map[string]int{}
+	var mu sync.Mutex
+	f := &fakeFleet{online: map[string]bool{"ctl": true, "a": true, "b": true, "c": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		mu.Lock()
+		attempts[node]++
+		n := attempts[node]
+		mu.Unlock()
+		switch {
+		case node == "a" && n == 1:
+			_ = HandleResult(node, Result{JobID: cmd.ID, Error: "exit status 100", Pending: -1})
+		case node == "b":
+			_ = HandleResult(node, Result{JobID: cmd.ID, Error: "pre-flight check failed: insufficient disk space", Pending: -1})
+		default:
+			_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
+		}
+	}
+	installFake(t, f)
+	if !Default.run(context.Background(), true) {
+		t.Fatal("window did not complete")
+	}
+	want := "a:apply_updates,b:apply_updates,c:apply_updates,a:apply_updates,ctl:apply_updates"
+	if got := strings.Join(f.sent, ","); got != want {
+		t.Fatalf("order: %s", got)
+	}
+	msg := lastNote(f, "window_summary")
+	if !strings.Contains(msg, "3 ok, 0 rebooted, 0 failed, 1 skipped") || !strings.Contains(msg, "Recovered on retry: alpha.") || !strings.Contains(msg, "bravo (pre-flight") {
+		t.Fatalf("summary: %q", msg)
+	}
+}
+
+func TestPausedWindowWaits(t *testing.T) {
+	testDB(t)
+	enroll(t, "p1", "paused-host", "boot", 1)
+	f := &fakeFleet{online: map[string]bool{"p1": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
+	}
+	installFake(t, f)
+	if err := db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if st := Default.Status(); !st.Paused {
+		t.Fatalf("status: %+v", st)
+	}
+	finished := make(chan bool, 1)
+	go func() { finished <- Default.run(context.Background(), true) }()
+	time.Sleep(150 * time.Millisecond)
+	f.mu.Lock()
+	sent := len(f.sent)
+	f.mu.Unlock()
+	if sent != 0 {
+		t.Fatal("paused window sent commands")
+	}
+	if err := db.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-finished:
+		if !ok || len(f.sent) != 1 {
+			t.Fatalf("resumed window: %v %v", ok, f.sent)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("window did not resume")
+	}
+}
+
+func TestPatchTimeoutFromHistoryAndPurge(t *testing.T) {
+	testDB(t)
+	enroll(t, "h1", "history", "boot", 1)
+	if got := patchTimeoutFor("h1"); got != patchTimeout {
+		t.Fatalf("without history: %v", got)
+	}
+	addJob := func(age, took time.Duration) {
+		id, err := db.CreateJob("h1", "apply_updates", "schedule", "boot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.DB.Exec(`UPDATE jobs SET state='ok', created_at = now() - $2::interval, finished_at = now() - $2::interval + $3::interval WHERE id = $1`,
+			id, age.String(), took.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addJob(time.Hour, 5*time.Minute)
+	if got := patchTimeoutFor("h1"); got != minPatchWait {
+		t.Fatalf("fast host: %v", got)
+	}
+	addJob(2*time.Hour, 20*time.Minute)
+	if got := patchTimeoutFor("h1"); got != 70*time.Minute {
+		t.Fatalf("20-minute host: %v", got)
+	}
+	addJob(200*24*time.Hour, time.Minute)
+	n, err := db.PurgeJobs(jobRetentionDays)
+	if err != nil || n != 1 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+}
+
+func TestAgentRollout(t *testing.T) {
+	testDB(t)
+	enroll(t, "ctl", "ctl", "boot", 1)
+	enroll(t, "r1", "one", "boot", 2)
+	enroll(t, "r2", "two", "boot", 3)
+	oldVersion, oldControl, oldWait := AgentVersion, ControlHost, agentWait
+	t.Cleanup(func() { AgentVersion, ControlHost, agentWait = oldVersion, oldControl, oldWait })
+	AgentVersion, ControlHost, agentWait = "v2", "ctl", time.Second
+	f := &fakeFleet{online: map[string]bool{"ctl": true, "r1": true, "r2": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
+		if node != "r2" { // r2 never comes back with the new version
+			_ = db.UpdateHeartbeat(node, node, "linux", "Debian", "6.1", "boot", "v2", false)
+		}
+	}
+	installFake(t, f)
+	if err := StartAgentUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartAgentUpdate(context.Background()); err != ErrRolloutBusy {
+		t.Fatalf("second rollout: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for Rollout().Running {
+		if time.Now().After(deadline) {
+			t.Fatal("rollout did not finish")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st := Rollout()
+	if strings.Join(st.Updated, ",") != "one" || !strings.HasPrefix(st.Failed, "two:") {
+		t.Fatalf("rollout: %+v", st)
+	}
+	if got := strings.Join(f.sent, ","); got != "r1:update_agent,r2:update_agent" {
+		t.Fatalf("commands: %s (the control host must wait until the others succeeded)", got)
+	}
+}

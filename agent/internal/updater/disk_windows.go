@@ -23,3 +23,8 @@ if ($disk.FreeSpace -lt %d) { exit 1 }
 	}
 	return nil
 }
+
+// DiskUsage is not reported on Windows.
+func DiskUsage(path string) (free, total uint64, err error) {
+	return 0, 0, fmt.Errorf("disk usage is not reported on windows")
+}
