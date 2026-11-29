@@ -22,7 +22,7 @@ func TestNotifyMail(t *testing.T) {
 	}
 	t.Setenv("SMTP_HOST", "mail.example.test")
 	t.Setenv("MAIL_FROM", "rpatch@example.test")
-	t.Setenv("MAIL_TO", "Ops <ops@example.test>")
+	t.Setenv("MAIL_TO", `"Doe, Jane" <ops@example.test>`)
 	t.Setenv("SMTP_PORT", "")
 
 	notifyMail(WebhookPayload{Event: "job_failed", Message: "not mailed"})
@@ -47,15 +47,26 @@ func TestNotifyMail(t *testing.T) {
 		}
 	}
 
+	t.Setenv("MAIL_TO", "a@example.test, b@example.test")
+	notifyMail(WebhookPayload{Event: "window_summary", Message: "x"})
+	if calls != 2 || strings.Join(gotTo, " ") != "a@example.test b@example.test" || !strings.Contains(gotMsg, "To: <a@example.test>,\r\n <b@example.test>\r\n") {
+		t.Fatalf("two recipients: %v %q", gotTo, gotMsg)
+	}
+	t.Setenv("MAIL_TO", `"a b"@example.test`)
+	notifyMail(WebhookPayload{Event: "window_summary", Message: "x"})
+	if calls != 2 {
+		t.Fatal("mailed to a quoted local part")
+	}
+
 	t.Setenv("MAIL_TO", "ops@example.test\r\nRCPT TO:<x@y>")
 	notifyMail(WebhookPayload{Event: "window_summary", Message: "x"})
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatal("mailed to an invalid MAIL_TO")
 	}
 
 	t.Setenv("MAIL_TO", "")
 	notifyMail(WebhookPayload{Event: "window_summary", Message: "x"})
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatal("mailed without MAIL_TO")
 	}
 }

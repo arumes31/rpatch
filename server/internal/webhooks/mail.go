@@ -37,21 +37,31 @@ func notifyMail(p WebhookPayload) {
 		return
 	}
 	// The envelope takes the bare addresses; display names stay in the headers.
-	var envelope []string
-	for _, a := range append([]string{from}, strings.Split(to, ",")...) {
-		parsed, err := mail.ParseAddress(strings.TrimSpace(a))
-		if err != nil || strings.ContainsAny(a, "\r\n") {
-			log.Printf("Mail not sent: invalid address in MAIL_FROM/MAIL_TO")
+	sender, ferr := mail.ParseAddress(from)
+	rcpts, terr := mail.ParseAddressList(to) // keeps commas inside quoted names
+	if ferr != nil || terr != nil || strings.ContainsAny(from+to, "\r\n") {
+		log.Printf("Mail not sent: invalid address in MAIL_FROM/MAIL_TO")
+		return
+	}
+	envelope := []string{sender.Address}
+	header := make([]string, 0, len(rcpts))
+	for _, r := range rcpts {
+		envelope = append(envelope, r.Address)
+		header = append(header, r.String())
+	}
+	for _, a := range envelope {
+		// shortcut: quoted local parts ("a b"@x) would need re-quoting in the envelope; rejected instead.
+		if strings.ContainsAny(a, " \"\\") {
+			log.Printf("Mail not sent: quoted local parts are not supported in MAIL_FROM/MAIL_TO")
 			return
 		}
-		envelope = append(envelope, parsed.Address)
 	}
 	var auth smtp.Auth
 	if user := os.Getenv("SMTP_USER"); user != "" {
 		auth = smtp.PlainAuth("", user, os.Getenv("SMTP_PASS"), host)
 	}
 	addr := net.JoinHostPort(host, cmp.Or(os.Getenv("SMTP_PORT"), "587"))
-	if err := sendMail(addr, auth, envelope[0], envelope[1:], buildMail(from, to, subject, p.Message)); err != nil {
+	if err := sendMail(addr, auth, envelope[0], envelope[1:], buildMail(sender.String(), strings.Join(header, ","), subject, p.Message)); err != nil {
 		log.Printf("Mail delivery failed: %v", err)
 	}
 }
@@ -72,7 +82,7 @@ func buildMail(from, to, subject, message string) []byte {
 	_, _ = qp.Write([]byte(strings.ReplaceAll(text, "\n", "\r\n") + "\r\n"))
 	_ = qp.Close()
 	// One recipient per folded line keeps each header line under 998 bytes.
-	head := "From: " + from + "\r\nTo: " + strings.Join(strings.Split(to, ","), ",\r\n ") + "\r\nSubject: " + subject +
+	head := "From: " + from + "\r\nTo: " + strings.ReplaceAll(to, ">,", ">,\r\n ") + "\r\nSubject: " + subject +
 		"\r\nDate: " + time.Now().Format(time.RFC1123Z) +
 		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n"
 	return append([]byte(head), body.Bytes()...)
