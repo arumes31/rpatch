@@ -159,6 +159,10 @@ func TestSessionRoundTrip(t *testing.T) {
 }
 
 func TestExecuteCommand(t *testing.T) {
+	// An earlier test's job may still run its deferred cleanup after its
+	// result was queued; wait for it, or these jobs are rejected as busy.
+	jobMu.Lock()
+	jobMu.Unlock() //nolint:staticcheck // SA2001: waiting for the lock is the point
 	useTempResults(t)
 	pm := &mockPM{}
 	oldSave, oldClear, oldDestruct, oldReboot := saveStateFunc, clearStateFunc, selfDestructFunc, rebootFunc
@@ -172,6 +176,10 @@ func TestExecuteCommand(t *testing.T) {
 	selfDestructFunc = func() error { destructed = true; return nil }
 	rebooted := make(chan struct{}, 1)
 	rebootFunc = func() error { rebooted <- struct{}{}; return nil }
+	oldRestart := restartFunc
+	t.Cleanup(func() { restartFunc = oldRestart })
+	restarted := false
+	restartFunc = func() error { restarted = true; return nil }
 	oldEnabled := agentEnabledFunc
 	t.Cleanup(func() { agentEnabledFunc = oldEnabled })
 	agentEnabledFunc = func(context.Context) error { return nil }
@@ -193,6 +201,9 @@ func TestExecuteCommand(t *testing.T) {
 	}
 	if saved == nil || saved.JobID != "job2" || saved.Status != "running" || !cleared {
 		t.Fatalf("apply_updates state handling: saved=%+v cleared=%v", saved, cleared)
+	}
+	if !restarted {
+		t.Fatal("a successful update_agent did not restart the agent")
 	}
 	if !destructed {
 		t.Fatal("self-destruct command did not reach the host operation boundary")

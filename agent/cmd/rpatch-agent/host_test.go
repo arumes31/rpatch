@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"runtime"
 	"encoding/json"
 	"errors"
 	"os"
@@ -167,5 +168,20 @@ func TestJitter(t *testing.T) {
 		if d := jitter(2 * time.Second); d < time.Second || d > 2*time.Second {
 			t.Fatalf("jitter %v out of range", d)
 		}
+	}
+}
+
+func TestOpenRCRestartExitsUnderSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix restart path")
+	}
+	oldRC, oldSup, oldExit := isOpenRC, underSupervisor, exitFunc
+	t.Cleanup(func() { isOpenRC, underSupervisor, exitFunc = oldRC, oldSup, oldExit })
+	isOpenRC = func() bool { return true }
+	underSupervisor = func() bool { return true }
+	code := -1
+	exitFunc = func(c int) { code = c }
+	if _, err := restartAgent(context.Background()); err != nil || code != 1 {
+		t.Fatalf("restart under supervise-daemon: code %d, err %v", code, err)
 	}
 }

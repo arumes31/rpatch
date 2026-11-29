@@ -725,8 +725,27 @@ func restartAgent(ctx context.Context) ([]byte, error) {
 	if runtime.GOOS == "windows" {
 		return restartWindowsAgent()
 	}
-	if _, err := os.Stat("/run/openrc"); err == nil {
+	if isOpenRC() {
+		// "rc-service restart" from inside the service dies with it: the stop
+		// cleans up the service's processes before the start. Under
+		// supervise-daemon (the installer's init script) exiting is enough,
+		// it starts the new binary after respawn_delay.
+		if underSupervisor() {
+			log.Println("Exiting; supervise-daemon starts the new binary")
+			exitFunc(1)
+			return nil, nil
+		}
 		return exec.CommandContext(ctx, "rc-service", "rpatch-agent", "restart").CombinedOutput()
 	}
 	return exec.CommandContext(ctx, "systemctl", "restart", "rpatch-agent").CombinedOutput()
+}
+
+var exitFunc = os.Exit
+
+var isOpenRC = func() bool { _, err := os.Stat("/run/openrc"); return err == nil }
+
+// underSupervisor reports whether the parent process is supervise-daemon.
+var underSupervisor = func() bool {
+	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", os.Getppid()))
+	return err == nil && strings.TrimSpace(string(comm)) == "supervise-daemon"
 }
