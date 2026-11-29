@@ -462,7 +462,9 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 			err = sendHeartbeat()
 		case <-progressTicker.C:
 			if data, ok := progress.take(); ok {
-				err = write(MsgTypeProgress, data)
+				if err = write(MsgTypeProgress, data); err != nil {
+					progress.resend() // send it on the next connection
+				}
 			}
 		case <-resultsReady:
 			err = flushResults()

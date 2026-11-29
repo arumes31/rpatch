@@ -27,6 +27,8 @@ RUN --mount=type=secret,id=agent_signing_key \
         go run ./cmd/rpatch-sign -key /run/secrets/agent_signing_key -version "${VERSION}" -built "${BUILT}" \
           -arch $arch /out/agents/rpatch-agent-linux-$arch || exit 1; \
       done; \
+    elif [ -n "${AGENT_PUBKEY}" ]; then \
+      echo "AGENT_PUBKEY is set but the agent_signing_key secret is missing" >&2; exit 1; \
     else echo "No agent signing key: agents cannot self-update from this image"; fi
 
 WORKDIR /src/server

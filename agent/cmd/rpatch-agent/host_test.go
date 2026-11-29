@@ -23,9 +23,11 @@ func TestCollectMetrics(t *testing.T) {
 	write("uptime", "3600.52 100.0\n")
 	write("loadavg", "1.50 0.75 0.20 1/100 999\n")
 	write("meminfo", "MemTotal:       1000 kB\nMemAvailable:    250 kB\nSwapTotal:       400 kB\nSwapFree:        100 kB\n")
-	oldProc, oldDisk := procDir, diskUsageFunc
-	t.Cleanup(func() { procDir, diskUsageFunc = oldProc, oldDisk })
+	oldProc, oldDisk, oldDev := procDir, diskUsageFunc, deviceIDFunc
+	t.Cleanup(func() { procDir, diskUsageFunc, deviceIDFunc = oldProc, oldDisk, oldDev })
 	procDir = dir
+	// / and /var share a device; equal capacities alone must not merge paths.
+	deviceIDFunc = func(p string) (uint64, bool) { return map[string]uint64{"/": 1, "/var": 1, "/boot": 2}[p], true }
 	diskUsageFunc = func(p string) (uint64, uint64, error) {
 		switch p {
 		case "/":
@@ -96,6 +98,10 @@ func TestJobProgress(t *testing.T) {
 	if _, ok := p.take(); ok {
 		t.Fatal("unchanged output sent again")
 	}
+	p.resend() // a failed send keeps the snapshot for the next connection
+	if _, ok := p.take(); !ok {
+		t.Fatal("snapshot lost after a failed send")
+	}
 	p.stop()
 	_, _ = p.Write([]byte("late"))
 	if _, ok := p.take(); ok {
@@ -129,8 +135,10 @@ func TestRunWatchdogPings(t *testing.T) {
 	t.Cleanup(func() { sdNotify = old })
 	sdNotify = func(_ bool, state string) (bool, error) { pings <- state; return true, nil }
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go runWatchdog(ctx)
+	done := make(chan struct{})
+	go func() { runWatchdog(ctx); close(done) }()
+	// Stop the goroutine before Cleanup restores sdNotify.
+	defer func() { cancel(); <-done }()
 	select {
 	case s := <-pings:
 		if s != daemon.SdNotifyWatchdog {

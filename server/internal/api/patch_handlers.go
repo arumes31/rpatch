@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/server/internal/db"
 	"github.com/arumes31/rpatch/server/internal/fleet"
@@ -271,7 +272,7 @@ func HandleWindowRun(w http.ResponseWriter, r *http.Request) {
 
 // validDisplayName allows up to 100 printable characters ("" resets it).
 func validDisplayName(name string) bool {
-	if len(name) > 100 {
+	if utf8.RuneCountInString(name) > 100 {
 		return false
 	}
 	for _, r := range name {

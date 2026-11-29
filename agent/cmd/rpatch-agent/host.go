@@ -44,6 +44,7 @@ type HostMetrics struct {
 var (
 	procDir       = "/proc"
 	diskUsageFunc = updater.DiskUsage
+	deviceIDFunc  = updater.DeviceID
 )
 
 func readProc(name string) string {
@@ -60,10 +61,15 @@ func collectMetrics() *HostMetrics {
 	seen := map[uint64]bool{}
 	for _, p := range []string{"/", "/var", "/boot"} {
 		free, total, err := diskUsageFunc(p)
-		if err != nil || total == 0 || seen[total^free] {
-			continue // missing, or the same filesystem as an earlier path
+		if err != nil || total == 0 {
+			continue
 		}
-		seen[total^free] = true
+		if dev, ok := deviceIDFunc(p); ok {
+			if seen[dev] {
+				continue // same filesystem as an earlier path
+			}
+			seen[dev] = true
+		}
 		m.Disks = append(m.Disks, DiskMetric{Path: p, Free: free, Total: total})
 	}
 	if f := strings.Fields(readProc("uptime")); len(f) > 0 {
@@ -180,6 +186,13 @@ func (p *jobProgress) Write(b []byte) (int, error) {
 	}
 	p.dirty = true
 	return len(b), nil
+}
+
+// resend makes the latest output eligible again after a failed send.
+func (p *jobProgress) resend() {
+	p.mu.Lock()
+	p.dirty = p.jobID != ""
+	p.mu.Unlock()
 }
 
 // take returns a progress message if the output changed since the last call.

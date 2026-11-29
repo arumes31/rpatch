@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strconv"
 	"sync"
 	"time"
 
@@ -110,7 +111,10 @@ func updateOne(ctx context.Context, n db.Node) string {
 		return err.Error()
 	}
 	if j.State != "ok" {
-		return j.Error
+		if j.Error != "" {
+			return j.Error
+		}
+		return "agent update ended in state " + strconv.Quote(j.State)
 	}
 	deadline := now().Add(agentWait)
 	for now().Before(deadline) {

@@ -28,3 +28,6 @@ if ($disk.FreeSpace -lt %d) { exit 1 }
 func DiskUsage(path string) (free, total uint64, err error) {
 	return 0, 0, fmt.Errorf("disk usage is not reported on windows")
 }
+
+// DeviceID is not reported on Windows.
+func DeviceID(path string) (uint64, bool) { return 0, false }

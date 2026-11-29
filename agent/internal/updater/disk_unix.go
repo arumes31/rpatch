@@ -5,6 +5,7 @@ package updater
 import (
 	"fmt"
 	"math"
+	"os"
 	"syscall"
 )
 
@@ -41,4 +42,17 @@ func DiskUsage(path string) (free, total uint64, err error) {
 	}
 	bs := uint64(stat.Bsize) // #nosec G115 -- block sizes are small positive values.
 	return stat.Bavail * bs, stat.Blocks * bs, nil
+}
+
+// DeviceID returns the device of the filesystem holding path.
+func DeviceID(path string) (uint64, bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true // #nosec G115 -- device numbers are non-negative.
 }

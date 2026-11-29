@@ -200,10 +200,18 @@ function bar(pct, cls) {
   b.firstChild.style.width = Math.min(100, Math.max(0, pct)) + '%';
   return b;
 }
+// num returns v if it is a finite number, else 0 (metrics come from agents).
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 // resources renders disk, memory and load from the agent's heartbeat.
 function resources(n) {
-  const m = n.metrics;
-  if (!m) return el('span', { class: 'muted' }, '–');
+  const raw = n.metrics;
+  if (!raw || typeof raw !== 'object') return el('span', { class: 'muted' }, '–');
+  const m = {
+    disks: (Array.isArray(raw.disks) ? raw.disks : []).filter((d) => d && num(d.total) > 0)
+      .map((d) => ({ path: String(d.path ?? '?'), free: num(d.free), total: num(d.total) })),
+    mem_total: num(raw.mem_total), mem_avail: num(raw.mem_avail), swap_total: num(raw.swap_total), swap_free: num(raw.swap_free),
+    load1: num(raw.load1), load5: num(raw.load5), cpus: num(raw.cpus), uptime_sec: num(raw.uptime_sec),
+  };
   const box = el('div', { class: 'res' });
   const worst = (m.disks || []).reduce((w, d) => (!w || d.free / d.total < w.free / w.total ? d : w), null);
   if (worst) {
@@ -225,7 +233,7 @@ function nameCell(n) {
   const cell = el('td', { class: 'host' });
   const show = () => {
     const tags = el('div', { class: 'tags' });
-    if (n.metrics && n.metrics.auto_updates) tags.append(pill('unattended-upgrades on', 's-warn'));
+    if (n.metrics && n.metrics.auto_updates === true) tags.append(pill('unattended-upgrades on', 's-warn'));
     if (stats.agent_version && n.agent_version !== stats.agent_version) tags.append(pill('agent ' + (n.agent_version || '?').slice(0, 7), 's-warn'));
     const rename = iconButton('rename', `Rename ${nameOf(n)}`, edit);
     cell.replaceChildren(el('div', { class: 'actions', style: 'justify-content:flex-start' }, el('b', { title: n.hostname }, nameOf(n)), rename),
@@ -409,12 +417,14 @@ async function loadJobs() {
   if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet.')));
 }
 
-let liveJob = null;
+let liveJob = null, drawerSeq = 0;
 async function openJob(id, follow) {
   clearTimeout(liveJob);
+  const seq = ++drawerSeq;
   const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
-  if (!res.ok) return;
+  if (!res.ok || seq !== drawerSeq) return;
   const j = await res.json();
+  if (seq !== drawerSeq) return; // another job was opened meanwhile
   const d = document.getElementById('drawer');
   if (follow && !d.classList.contains('open')) return; // closed meanwhile
   // A running job streams its output: poll until it finishes.
@@ -460,6 +470,7 @@ function showTab() {
 
 document.getElementById('drawer-close').addEventListener('click', () => {
   clearTimeout(liveJob);
+  drawerSeq++;
   const d = document.getElementById('drawer'); d.classList.remove('open'); d.setAttribute('aria-hidden', 'true');
 });
 function renderThemeButton() {

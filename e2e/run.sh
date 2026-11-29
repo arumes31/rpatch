@@ -59,7 +59,7 @@ expect_ok() { [ "$(printf '%s\n' "$2" | jq -r .state)" = ok ] || fail "$1: $(pri
 echo "== start stack"
 docker compose up -d --build --wait net postgres server
 docker compose up -d agent
-docker compose exec -T agent sh -c 'apt-get update -qq && apt-get install -y -qq curl python3-minimal >/dev/null'
+docker compose exec -T agent sh -c 'apt-get update -qq && apt-get install -y -qq curl python3-minimal procps >/dev/null'
 
 echo "== install agent with the real installer"
 api "$B/api/v1/setup?os=linux" > installer.sh
@@ -80,9 +80,11 @@ echo "ok: metrics"
 echo "== patch while another process holds the dpkg lock"
 docker compose exec -T -d agent python3 -c 'import fcntl,time;f=open("/var/lib/dpkg/lock-frontend","w");fcntl.lockf(f,fcntl.LOCK_EX);time.sleep(20)'
 sleep 1
+started=$(date +%s)
 j=$(job apply_updates)
 expect_ok "patch with a busy lock" "$j"
-printf '%s\n' "$j" | jq -r .output | grep -q "Waiting for cache lock" || fail "apt did not wait for the lock"
+# The lock is held for 20 s: a patch that finished earlier did not wait.
+[ $(($(date +%s) - started)) -ge 15 ] || fail "apt did not wait for the lock"
 
 echo "== control-plane restart during a job"
 docker compose exec -T -d agent python3 -c 'import fcntl,time;f=open("/var/lib/dpkg/lock-frontend","w");fcntl.lockf(f,fcntl.LOCK_EX);time.sleep(15)'
@@ -95,7 +97,7 @@ expect_ok "job across a server restart" "$(finished "$id")"
 wait_for 60 "agent reconnect" online
 
 echo "== agent restart"
-docker compose exec -T agent pkill -x rpatch-agent || true
+docker compose exec -T agent pkill -x rpatch-agent
 start_agent
 wait_for 60 "agent back" online
 echo "ok: agent restarted"

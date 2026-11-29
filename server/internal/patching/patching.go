@@ -59,9 +59,11 @@ const (
 	minPatchWait   = 30 * time.Minute
 )
 
-// patchTimeoutFor waits three times the node's longest recent patch (plus
-// 10 minutes), between 30 and 95 minutes; the agent itself stops at 90.
-func patchTimeoutFor(nodeID string) time.Duration {
+// slowPatchAfter is when a patch counts as unusually slow for this node:
+// three times its longest recent run plus 10 minutes, between 30 and 95
+// minutes. It only triggers a notice; the window keeps waiting up to
+// patchTimeout, so it never moves on while the agent may still be patching.
+func slowPatchAfter(nodeID string) time.Duration {
 	longest, err := db.LongestPatch(nodeID)
 	if err != nil || longest <= 0 {
 		return patchTimeout
@@ -298,8 +300,15 @@ func due(set db.Settings, t time.Time) (string, bool) {
 
 // nextStart returns the start of the next window, skipping blackout dates.
 func nextStart(set db.Settings, t time.Time) (time.Time, error) {
+	loc, err := time.LoadLocation(set.Timezone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	local := t.In(loc)
 	for day := 0; day < 400; day++ {
-		start, _, err := window(set, t.Add(time.Duration(day)*24*time.Hour))
+		// Calendar days in the window's timezone: 24h steps skip or repeat
+		// a date around DST changes.
+		start, _, err := window(set, local.AddDate(0, 0, day))
 		if err != nil {
 			return start, err
 		}
@@ -367,7 +376,11 @@ func patchNode(ctx context.Context, n db.Node, start time.Time) (kind, msg strin
 
 	job := db.Job{}
 	if n.LastPatchAt == nil || n.LastPatchAt.Before(start) {
-		job, err = waitForJob(ctx, n, "apply_updates", patchTimeoutFor(n.ID))
+		slow := time.AfterFunc(slowPatchAfter(n.ID), func() {
+			notify(webhooks.WebhookPayload{Event: "job_slow", Message: "Patching " + n.Hostname + " takes longer than usual", NodeMac: n.ID})
+		})
+		job, err = waitForJob(ctx, n, "apply_updates", patchTimeout)
+		slow.Stop()
 		if err != nil {
 			return "", "", err
 		}
@@ -399,10 +412,13 @@ func (s *Scheduler) waitWhilePaused(ctx context.Context, end time.Time) bool {
 	logged := false
 	for {
 		set, err := db.GetSettings()
-		if err != nil || !set.Paused {
+		if err == nil && !set.Paused {
 			return true
 		}
-		if !logged {
+		// A failed read keeps waiting: the window may be paused.
+		if err != nil {
+			log.Printf("Window: cannot read the pause state: %v", err)
+		} else if !logged {
 			log.Print("Window: paused")
 			logged = true
 		}
@@ -537,8 +553,16 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 			return false
 		}
 	}
-	if !pass(control, false) {
+	// The control host goes last and gets its own retry after the others.
+	if !pass(control, true) {
 		return false
+	}
+	if len(retry) > 0 && stopReason == "" {
+		list := retry
+		retry = nil
+		if !pass(list, false) {
+			return false
+		}
 	}
 	for _, n := range nodes {
 		switch {

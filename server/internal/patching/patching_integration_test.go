@@ -303,7 +303,7 @@ func TestRetryPreflightSkipAndControlHostLast(t *testing.T) {
 		n := attempts[node]
 		mu.Unlock()
 		switch {
-		case node == "a" && n == 1:
+		case (node == "a" || node == "ctl") && n == 1:
 			_ = HandleResult(node, Result{JobID: cmd.ID, Error: "exit status 100", Pending: -1})
 		case node == "b":
 			_ = HandleResult(node, Result{JobID: cmd.ID, Error: "pre-flight check failed: insufficient disk space", Pending: -1})
@@ -315,12 +315,12 @@ func TestRetryPreflightSkipAndControlHostLast(t *testing.T) {
 	if !Default.run(context.Background(), true) {
 		t.Fatal("window did not complete")
 	}
-	want := "a:apply_updates,b:apply_updates,c:apply_updates,a:apply_updates,ctl:apply_updates"
+	want := "a:apply_updates,b:apply_updates,c:apply_updates,a:apply_updates,ctl:apply_updates,ctl:apply_updates"
 	if got := strings.Join(f.sent, ","); got != want {
 		t.Fatalf("order: %s", got)
 	}
 	msg := lastNote(f, "window_summary")
-	if !strings.Contains(msg, "3 ok, 0 rebooted, 0 failed, 1 skipped") || !strings.Contains(msg, "Recovered on retry: alpha.") || !strings.Contains(msg, "bravo (pre-flight") {
+	if !strings.Contains(msg, "3 ok, 0 rebooted, 0 failed, 1 skipped") || !strings.Contains(msg, "Recovered on retry: alpha, ctl.") || !strings.Contains(msg, "bravo (pre-flight") {
 		t.Fatalf("summary: %q", msg)
 	}
 }
@@ -364,7 +364,8 @@ func TestPausedWindowWaits(t *testing.T) {
 func TestPatchTimeoutFromHistoryAndPurge(t *testing.T) {
 	testDB(t)
 	enroll(t, "h1", "history", "boot", 1)
-	if got := patchTimeoutFor("h1"); got != patchTimeout {
+	if got := slowPatchAfter("h1"); got != patchTimeout {
+		// without history the notice comes at the hard limit
 		t.Fatalf("without history: %v", got)
 	}
 	addJob := func(age, took time.Duration) {
@@ -378,11 +379,11 @@ func TestPatchTimeoutFromHistoryAndPurge(t *testing.T) {
 		}
 	}
 	addJob(time.Hour, 5*time.Minute)
-	if got := patchTimeoutFor("h1"); got != minPatchWait {
+	if got := slowPatchAfter("h1"); got != minPatchWait {
 		t.Fatalf("fast host: %v", got)
 	}
 	addJob(2*time.Hour, 20*time.Minute)
-	if got := patchTimeoutFor("h1"); got != 70*time.Minute {
+	if got := slowPatchAfter("h1"); got != 70*time.Minute {
 		t.Fatalf("20-minute host: %v", got)
 	}
 	addJob(200*24*time.Hour, time.Minute)
