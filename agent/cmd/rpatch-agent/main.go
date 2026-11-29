@@ -745,7 +745,11 @@ var exitFunc = os.Exit
 var isOpenRC = func() bool { _, err := os.Stat("/run/openrc"); return err == nil }
 
 // underSupervisor reports whether the parent process is supervise-daemon.
+// It reads the executable path: /proc/<pid>/comm is cut to 15 characters
+// ("supervise-daemo").
 var underSupervisor = func() bool {
-	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", os.Getppid()))
-	return err == nil && strings.TrimSpace(string(comm)) == "supervise-daemon"
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", os.Getppid()))
+	return err == nil && isSupervisorExe(exe)
 }
+
+func isSupervisorExe(path string) bool { return filepath.Base(path) == "supervise-daemon" }

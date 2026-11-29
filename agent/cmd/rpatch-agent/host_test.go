@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
-	"runtime"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -183,5 +183,11 @@ func TestOpenRCRestartExitsUnderSupervisor(t *testing.T) {
 	exitFunc = func(c int) { code = c }
 	if _, err := restartAgent(context.Background()); err != nil || code != 1 {
 		t.Fatalf("restart under supervise-daemon: code %d, err %v", code, err)
+	}
+}
+
+func TestIsSupervisorExe(t *testing.T) {
+	if !isSupervisorExe("/sbin/supervise-daemon") || isSupervisorExe("/sbin/supervise-daemo") || isSupervisorExe("/usr/lib/systemd/systemd") {
+		t.Fatal("supervise-daemon detection")
 	}
 }
