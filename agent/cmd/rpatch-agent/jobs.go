@@ -54,7 +54,7 @@ func actionTimeout(action string) time.Duration {
 	switch action {
 	case "apply_updates":
 		return 90 * time.Minute
-	case "check_updates":
+	case "check_updates", "cleanup": // longer than apt's 15-minute lock wait
 		return 20 * time.Minute
 	default:
 		return 10 * time.Minute
