@@ -243,7 +243,7 @@ function nameCell(n) {
     const input = el('input', { class: 'name-edit', value: n.display_name || '', placeholder: n.hostname, maxlength: '100', 'aria-label': `Display name of ${n.hostname}` });
     const done = (saveIt) => {
       if (saveIt && input.value.trim() !== (n.display_name || '')) {
-        savePolicy(n, { auto_reboot: n.auto_reboot, excluded: n.excluded, slot: n.slot, display_name: input.value.trim() });
+        savePolicy(n, { display_name: input.value.trim() }); // name only: keeps the current policy
       }
       show();
     };
@@ -421,14 +421,23 @@ let liveJob = null, drawerSeq = 0;
 async function openJob(id, follow) {
   clearTimeout(liveJob);
   const seq = ++drawerSeq;
-  const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
-  if (!res.ok || seq !== drawerSeq) return;
-  const j = await res.json();
-  if (seq !== drawerSeq) return; // another job was opened meanwhile
   const d = document.getElementById('drawer');
+  let j;
+  try {
+    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    j = await res.json();
+  } catch (err) {
+    // While following, retry a temporary failure instead of going silent.
+    if (follow && seq === drawerSeq && d.classList.contains('open') && err.message !== 'unauthorized') {
+      liveJob = setTimeout(() => openJob(id, true), 5000);
+    }
+    return;
+  }
+  if (seq !== drawerSeq) return; // another job was opened meanwhile
   if (follow && !d.classList.contains('open')) return; // closed meanwhile
   // A running job streams its output: poll until it finishes.
-  if (j.state === 'sent') liveJob = setTimeout(() => openJob(id, true), 2000);
+  if (j.state === 'sent' || j.state === 'rebooting') liveJob = setTimeout(() => openJob(id, true), 2000);
   document.getElementById('drawer-title').textContent = `${ACTION[j.action] || j.action} · ${j.hostname}`;
   document.getElementById('drawer-meta').textContent = `${j.state} · ${j.trigger} · ${fmtTime(j.created_at)}${j.finished_at ? ' · ' + duration(j.created_at, j.finished_at) : ''}${j.error ? ' · ' + j.error : ''}`;
   const out = document.getElementById('drawer-output');
@@ -488,11 +497,16 @@ document.getElementById('pause-window').addEventListener('click', async (e) => {
   const btn = e.currentTarget;
   btn.disabled = true;
   const paused = !windowInfo.paused;
-  const res = await api('/api/v1/window/pause', { method: 'POST', body: JSON.stringify({ paused }) });
-  toast(res.ok ? (paused ? 'Patch window paused' : 'Patch window resumed') : (await res.text()).trim());
-  if (res.ok) windowInfo.paused = paused;
-  btn.disabled = false;
-  refresh();
+  try {
+    const res = await api('/api/v1/window/pause', { method: 'POST', body: JSON.stringify({ paused }) });
+    toast(res.ok ? (paused ? 'Patch window paused' : 'Patch window resumed') : (await res.text()).trim());
+    if (res.ok) windowInfo.paused = paused;
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Cannot reach the server');
+  } finally {
+    btn.disabled = false;
+    refresh(); // the server state decides the button label
+  }
 });
 document.getElementById('update-agents').addEventListener('click', async (e) => {
   e.currentTarget.disabled = true;

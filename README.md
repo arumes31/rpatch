@@ -253,7 +253,7 @@ All endpoints accept the UI session cookie or `Authorization: Bearer $ADMIN_TOKE
 | `GET /api/v1/nodes` | Hosts with status, pending updates, policy |
 | `GET /api/v1/stats` | Fleet totals |
 | `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"}` |
-| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100,"display_name":"Mail"}` (`display_name` optional, `""` resets) |
+| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100,"display_name":"Mail"}` (`display_name` optional, `""` resets; a body with only `display_name` renames without touching the policy) |
 | `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}` | Job history / one job with output |
 | `GET`/`PUT /api/v1/settings` | `{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true,"blackout_dates":["2026-12-24"]}` |
 | `GET /api/v1/window` / `POST /api/v1/window/run` | Window status / start a window now |

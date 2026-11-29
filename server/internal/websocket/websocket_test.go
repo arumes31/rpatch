@@ -94,7 +94,7 @@ func TestHandleWebSocket(t *testing.T) {
 		send("progress", `{"job_id":"early","output":"ignored before the heartbeat"}`)
 		send("heartbeat", `{"mac_address":"test-mac","hostname":"test-node","metrics":{"load1":0.5}}`)
 		send("progress", `{"job_id":"j1","output":"Unpacking..."}`)
-		send("progress", `not json`)
+		send("progress", `"not an object"`)
 		time.Sleep(50 * time.Millisecond)
 	})
 

@@ -135,6 +135,8 @@ func TestRunWatchdogPings(t *testing.T) {
 	old := sdNotify
 	t.Cleanup(func() { sdNotify = old })
 	sdNotify = func(_ bool, state string) (bool, error) { pings <- state; return true, nil }
+	jobRunning.Store(true) // healthy regardless of scheduling delays
+	defer jobRunning.Store(false)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { runWatchdog(ctx); close(done) }()

@@ -234,7 +234,8 @@ func TestHandleAgentDownload(t *testing.T) {
 func TestHandleNodePolicyDisplayName(t *testing.T) {
 	oldPolicy, oldName := setNodePolicy, setDisplayName
 	t.Cleanup(func() { setNodePolicy, setDisplayName = oldPolicy, oldName })
-	setNodePolicy = func(string, bool, bool, int) error { return nil }
+	policyCalls := 0
+	setNodePolicy = func(string, bool, bool, int) error { policyCalls++; return nil }
 	var name *string
 	setDisplayName = func(_ string, n string) error { name = &n; return nil }
 	mux := http.NewServeMux()
@@ -249,6 +250,10 @@ func TestHandleNodePolicyDisplayName(t *testing.T) {
 	}
 	if c := do(`{"slot":1,"display_name":"  Mail server  "}`); c != http.StatusNoContent || name == nil || *name != "Mail server" {
 		t.Fatalf("name: %d %v", c, name)
+	}
+	before := policyCalls
+	if c := do(`{"display_name":"Renamed"}`); c != http.StatusNoContent || *name != "Renamed" || policyCalls != before {
+		t.Fatalf("a rename changed the policy: %d calls %d->%d", c, before, policyCalls)
 	}
 	if c := do(`{"slot":1,"display_name":"bad\u0007"}`); c != http.StatusBadRequest {
 		t.Fatalf("control character accepted: %d", c)

@@ -156,21 +156,30 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleNodePolicy sets auto_reboot, excluded, slot and, if given,
-// display_name of a node.
+// HandleNodePolicy sets auto_reboot, excluded and slot of a node, and its
+// display_name if given. A body with only display_name renames the node and
+// leaves the policy as it is.
 func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AutoReboot  bool    `json:"auto_reboot"`
-		Excluded    bool    `json:"excluded"`
-		Slot        int     `json:"slot"`
+		AutoReboot  *bool   `json:"auto_reboot"`
+		Excluded    *bool   `json:"excluded"`
+		Slot        *int    `json:"slot"`
 		DisplayName *string `json:"display_name"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || req.Slot < 0 || req.Slot > 10000 ||
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req)
+	nameOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && req.DisplayName != nil
+	if err != nil || (req.Slot != nil && (*req.Slot < 0 || *req.Slot > 10000)) ||
 		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
 	}
-	err := setNodePolicy(r.PathValue("id"), req.AutoReboot, req.Excluded, req.Slot)
+	if !nameOnly {
+		slot := 0
+		if req.Slot != nil {
+			slot = *req.Slot
+		}
+		err = setNodePolicy(r.PathValue("id"), req.AutoReboot != nil && *req.AutoReboot, req.Excluded != nil && *req.Excluded, slot)
+	}
 	if err == nil && req.DisplayName != nil {
 		err = setDisplayName(r.PathValue("id"), strings.TrimSpace(*req.DisplayName))
 	}
