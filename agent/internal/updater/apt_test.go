@@ -118,6 +118,24 @@ func TestAptRecoversInterruptedDpkg(t *testing.T) {
 	if got := strings.Join(calls, ","); got != want {
 		t.Fatalf("commands: %s", got)
 	}
+
+	// With needrestart installed, services are restarted (-r a, not batch -b).
+	statFunc = func(string) (os.FileInfo, error) { return nil, nil }
+	calls, upgrades = nil, 1
+	var args []string
+	inner := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		if name == "needrestart" {
+			args = arg
+		}
+		return inner(ctx, name, arg...)
+	}
+	if _, err := (&AptManager{}).ApplyUpdates(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(args, " ") != "-r a" {
+		t.Fatalf("needrestart args: %v", args)
+	}
 	if !strings.Contains(live.String(), "dpkg was interrupted") {
 		t.Fatalf("output not streamed: %q", live.String())
 	}
