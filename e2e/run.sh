@@ -26,6 +26,7 @@ trap cleanup EXIT
 
 api() { curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# JSON can hold backslash escapes, which dash's echo would expand.
 # wait_for <seconds> <description> <command...>
 wait_for() {
   t=$1; what=$2; shift 2
@@ -48,12 +49,12 @@ finished() {
   t=600
   while :; do
     j=$(api "$B/api/v1/jobs/$1")
-    case $(echo "$j" | jq -r .state) in ok | failed) echo "$j"; return ;; esac
+    case $(printf '%s\n' "$j" | jq -r .state) in ok | failed) printf '%s\n' "$j"; return ;; esac
     t=$((t - 2)); [ $t -gt 0 ] || fail "job $1 did not finish"
     sleep 2
   done
 }
-expect_ok() { [ "$(echo "$2" | jq -r .state)" = ok ] || fail "$1: $(echo "$2" | jq -c '{state,error}')"; echo "ok: $1"; }
+expect_ok() { [ "$(printf '%s\n' "$2" | jq -r .state)" = ok ] || fail "$1: $(printf '%s\n' "$2" | jq -c '{state,error}')"; echo "ok: $1"; }
 
 echo "== start stack"
 docker compose up -d --build --wait postgres server
@@ -81,7 +82,7 @@ docker compose exec -T -d agent python3 -c 'import fcntl,time;f=open("/var/lib/d
 sleep 1
 j=$(job apply_updates)
 expect_ok "patch with a busy lock" "$j"
-echo "$j" | jq -r .output | grep -q "Waiting for cache lock" || fail "apt did not wait for the lock"
+printf '%s\n' "$j" | jq -r .output | grep -q "Waiting for cache lock" || fail "apt did not wait for the lock"
 
 echo "== control-plane restart during a job"
 docker compose exec -T -d agent python3 -c 'import fcntl,time;f=open("/var/lib/dpkg/lock-frontend","w");fcntl.lockf(f,fcntl.LOCK_EX);time.sleep(15)'
@@ -105,11 +106,11 @@ api -X POST "$B/api/v1/window/run" >/dev/null
 t=600
 while :; do
   sched=$(api "$B/api/v1/jobs?limit=20" | jq '[.[] | select(.trigger == "schedule")]')
-  if [ "$(echo "$sched" | jq length)" -gt 0 ] && [ "$(api $B/api/v1/window | jq .running)" = false ]; then break; fi
+  if [ "$(printf '%s\n' "$sched" | jq length)" -gt 0 ] && [ "$(api $B/api/v1/window | jq .running)" = false ]; then break; fi
   t=$((t - 5)); [ $t -gt 0 ] || fail "window did not finish"
   sleep 5
 done
-[ "$(echo "$sched" | jq -r '.[0].state')" = ok ] || fail "window job: $(echo "$sched" | jq -c '.[0]')"
+[ "$(printf '%s\n' "$sched" | jq -r '.[0].state')" = ok ] || fail "window job: $(printf '%s\n' "$sched" | jq -c '.[0]')"
 echo "ok: window"
 
 echo "== all end-to-end checks passed"
