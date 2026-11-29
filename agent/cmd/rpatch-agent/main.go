@@ -319,9 +319,10 @@ var (
 	maxBackoff = 30 * time.Second
 )
 
-// jitter spreads reconnects of many agents over [d, 1.5d].
+// jitter spreads reconnects of many agents over [d/2, d], so a wait never
+// exceeds the backoff cap.
 func jitter(d time.Duration) time.Duration {
-	return d + time.Duration(rand.Int64N(int64(d)/2+1)) // #nosec G404 -- jitter, not security.
+	return d/2 + time.Duration(rand.Int64N(int64(d)/2+1)) // #nosec G404 -- jitter, not security.
 }
 
 var (

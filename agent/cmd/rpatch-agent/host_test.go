@@ -143,7 +143,7 @@ func TestRunWatchdogPings(t *testing.T) {
 
 func TestJitter(t *testing.T) {
 	for range 100 {
-		if d := jitter(2 * time.Second); d < 2*time.Second || d > 3*time.Second {
+		if d := jitter(2 * time.Second); d < time.Second || d > 2*time.Second {
 			t.Fatalf("jitter %v out of range", d)
 		}
 	}

@@ -57,7 +57,7 @@ finished() {
 expect_ok() { [ "$(printf '%s\n' "$2" | jq -r .state)" = ok ] || fail "$1: $(printf '%s\n' "$2" | jq -c '{state,error}')"; echo "ok: $1"; }
 
 echo "== start stack"
-docker compose up -d --build --wait postgres server
+docker compose up -d --build --wait net postgres server
 docker compose up -d agent
 docker compose exec -T agent sh -c 'apt-get update -qq && apt-get install -y -qq curl python3-minimal >/dev/null'
 

@@ -2,6 +2,15 @@
 # PostgreSQL, and a Debian host that runs the real installer and agent.
 name: rpatch-e2e
 services:
+  # Owns the network namespace that server and agent share, so the agent
+  # reaches the server on loopback (plain HTTP is only allowed there) and the
+  # namespace survives a server restart.
+  net:
+    image: alpine:3.22
+    command: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:8080:8080"
+
   postgres:
     image: postgres:17-alpine
     environment:
@@ -26,9 +35,10 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?}
       COMMAND_SIGNING_KEY: ${COMMAND_SIGNING_KEY:?}
       BASE_URL: http://localhost:8080
-    ports:
-      - "127.0.0.1:8080:8080"
+    network_mode: "service:net"
     depends_on:
+      net:
+        condition: service_started
       postgres:
         condition: service_healthy
     healthcheck:
@@ -36,11 +46,9 @@ services:
       interval: 2s
       retries: 30
 
-  # Shares the server's network namespace, so the agent reaches it on
-  # loopback (plain HTTP is only allowed there).
   agent:
     image: debian:bookworm
-    network_mode: "service:server"
+    network_mode: "service:net"
     command: ["sleep", "infinity"]
     depends_on:
       - server
