@@ -52,7 +52,7 @@ func StartAgentUpdate(ctx context.Context) error {
 		return errors.New("this server has no release version to roll out")
 	}
 	rolloutMu.Lock()
-	if rollout.Running || Default.Status().Running {
+	if rollout.Running || Default.isRunning() {
 		rolloutMu.Unlock()
 		return ErrRolloutBusy
 	}

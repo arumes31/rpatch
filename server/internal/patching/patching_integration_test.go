@@ -459,3 +459,29 @@ func TestFailedRetryDoesNotStopTheControlHost(t *testing.T) {
 		t.Fatalf("summary: %q", msg)
 	}
 }
+
+func TestWindowWaitsForAgentRollout(t *testing.T) {
+	testDB(t)
+	f := &fakeFleet{online: map[string]bool{}}
+	installFake(t, f)
+	rolloutMu.Lock()
+	rollout.Running = true
+	rolloutMu.Unlock()
+	finished := make(chan bool, 1)
+	go func() { finished <- Default.run(context.Background(), true) }()
+	time.Sleep(100 * time.Millisecond)
+	if Default.isRunning() {
+		t.Fatal("window started during an agent rollout")
+	}
+	if err := StartAgentUpdate(context.Background()); err == nil {
+		t.Fatal("second rollout started")
+	}
+	rolloutMu.Lock()
+	rollout.Running = false
+	rolloutMu.Unlock()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("window did not start after the rollout")
+	}
+}

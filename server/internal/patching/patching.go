@@ -433,6 +433,32 @@ func (s *Scheduler) waitWhilePaused(ctx context.Context, end time.Time) bool {
 	}
 }
 
+// reserve marks the window as running once no agent rollout runs. Both
+// sides check and reserve under rolloutMu, so a window and a rollout never
+// overlap; the window waits for a running rollout.
+func (s *Scheduler) reserve(ctx context.Context) bool {
+	for {
+		rolloutMu.Lock()
+		if !rollout.Running {
+			s.setCurrent(true, "")
+			rolloutMu.Unlock()
+			return true
+		}
+		rolloutMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (s *Scheduler) isRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
 func (s *Scheduler) setCurrent(running bool, host string) {
 	s.mu.Lock()
 	s.running, s.current = running, host
@@ -443,7 +469,9 @@ func (s *Scheduler) setCurrent(running bool, host string) {
 // the window reached its end (all hosts handled, the window closed or the
 // failure limit stopped it).
 func (s *Scheduler) run(ctx context.Context, manual bool) bool {
-	s.setCurrent(true, "")
+	if !s.reserve(ctx) {
+		return false
+	}
 	defer s.setCurrent(false, "")
 
 	set, err := db.GetSettings()
