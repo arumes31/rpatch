@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/tls"
+	"errors"
 	"log"
 	"mime/quotedprintable"
 	"net"
@@ -35,19 +36,22 @@ func notifyMail(p WebhookPayload) {
 	if host == "" || from == "" || to == "" || !ok {
 		return
 	}
-	rcpts := strings.Split(to, ",")
-	for _, a := range append([]string{from}, rcpts...) {
-		if _, err := mail.ParseAddress(strings.TrimSpace(a)); err != nil || strings.ContainsAny(a, "\r\n") {
+	// The envelope takes the bare addresses; display names stay in the headers.
+	var envelope []string
+	for _, a := range append([]string{from}, strings.Split(to, ",")...) {
+		parsed, err := mail.ParseAddress(strings.TrimSpace(a))
+		if err != nil || strings.ContainsAny(a, "\r\n") {
 			log.Printf("Mail not sent: invalid address in MAIL_FROM/MAIL_TO")
 			return
 		}
+		envelope = append(envelope, parsed.Address)
 	}
 	var auth smtp.Auth
 	if user := os.Getenv("SMTP_USER"); user != "" {
 		auth = smtp.PlainAuth("", user, os.Getenv("SMTP_PASS"), host)
 	}
 	addr := net.JoinHostPort(host, cmp.Or(os.Getenv("SMTP_PORT"), "587"))
-	if err := sendMail(addr, auth, from, rcpts, buildMail(from, to, subject, p.Message)); err != nil {
+	if err := sendMail(addr, auth, envelope[0], envelope[1:], buildMail(from, to, subject, p.Message)); err != nil {
 		log.Printf("Mail delivery failed: %v", err)
 	}
 }
@@ -67,7 +71,8 @@ func buildMail(from, to, subject, message string) []byte {
 	qp := quotedprintable.NewWriter(&body)
 	_, _ = qp.Write([]byte(strings.ReplaceAll(text, "\n", "\r\n") + "\r\n"))
 	_ = qp.Close()
-	head := "From: " + from + "\r\nTo: " + to + "\r\nSubject: " + subject +
+	// One recipient per folded line keeps each header line under 998 bytes.
+	head := "From: " + from + "\r\nTo: " + strings.Join(strings.Split(to, ","), ",\r\n ") + "\r\nSubject: " + subject +
 		"\r\nDate: " + time.Now().Format(time.RFC1123Z) +
 		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n"
 	return append([]byte(head), body.Bytes()...)
@@ -98,6 +103,10 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 		}
 	}
 	if auth != nil {
+		// PlainAuth allows plaintext to localhost; never send credentials without TLS.
+		if _, isTLS := c.TLSConnectionState(); !isTLS {
+			return errors.New("SMTP server offers no STARTTLS; not sending credentials")
+		}
 		if err := c.Auth(auth); err != nil {
 			return err
 		}

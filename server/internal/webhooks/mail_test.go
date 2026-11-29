@@ -22,14 +22,15 @@ func TestNotifyMail(t *testing.T) {
 	}
 	t.Setenv("SMTP_HOST", "mail.example.test")
 	t.Setenv("MAIL_FROM", "rpatch@example.test")
-	t.Setenv("MAIL_TO", "ops@example.test")
+	t.Setenv("MAIL_TO", "Ops <ops@example.test>")
+	t.Setenv("SMTP_PORT", "")
 
 	notifyMail(WebhookPayload{Event: "job_failed", Message: "not mailed"})
 	if calls != 0 {
 		t.Fatal("job_failed must not be mailed")
 	}
 	notifyMail(WebhookPayload{Event: "window_summary", Message: "Patch window done: 1 ok. Skipped: evil\r\nBcc: x@y."})
-	if calls != 1 || gotAddr != "mail.example.test:587" || len(gotTo) != 1 {
+	if calls != 1 || gotAddr != "mail.example.test:587" || len(gotTo) != 1 || gotTo[0] != "ops@example.test" {
 		t.Fatalf("send: %d %s %v", calls, gotAddr, gotTo)
 	}
 	head, body, _ := strings.Cut(gotMsg, "\r\n\r\n")
@@ -149,6 +150,11 @@ func TestSendMailDelivers(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no message received")
+	}
+	// PlainAuth would allow plaintext to localhost; credentials need TLS anyway.
+	addr2, _ := fakeSMTP(t)
+	if err := sendMailTimeout(addr2, smtp.PlainAuth("", "u", "p", "127.0.0.1"), "a@b", []string{"c@d"}, msg); err == nil || !strings.Contains(err.Error(), "STARTTLS") {
+		t.Fatalf("credentials sent without TLS: %v", err)
 	}
 	if err := sendMailTimeout("no-port", nil, "a", []string{"b"}, msg); err == nil {
 		t.Fatal("invalid address accepted")
