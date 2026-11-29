@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Window summaries and stops are also mailed when SMTP_HOST, MAIL_FROM and
@@ -26,9 +27,14 @@ func notifyMail(p WebhookPayload) {
 	if host == "" || from == "" || to == "" || !ok {
 		return
 	}
-	// The body holds host names reported by agents: CR/LF cannot reach the
-	// headers, and SendMail dot-stuffs the body.
-	body := strings.ReplaceAll(p.Message, "\r", "")
+	// The body holds host names reported by agents: only printable text is
+	// kept, it never reaches the headers, and SendMail dot-stuffs it.
+	body := strings.Map(func(r rune) rune {
+		if r == '\n' || unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, p.Message)
 	body = strings.ReplaceAll(body, ". ", ".\n")
 	msg := "From: " + from + "\r\nTo: " + to + "\r\nSubject: " + subject +
 		"\r\nDate: " + time.Now().Format(time.RFC1123Z) +
