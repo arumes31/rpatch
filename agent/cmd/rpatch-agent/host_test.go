@@ -78,6 +78,10 @@ func TestDisableUnattendedUpgrades(t *testing.T) {
 	if autoUpdatesEnabled() {
 		t.Error("disabled unattended-upgrades reported as enabled")
 	}
+	aptConfigFunc = func() ([]byte, error) { return []byte(`APT::Periodic::Unattended-Upgrade "always";`), nil }
+	if !autoUpdatesEnabled() {
+		t.Error("\"always\" not reported as enabled")
+	}
 }
 
 func TestJobProgress(t *testing.T) {
@@ -134,7 +138,13 @@ func TestRunWatchdogPings(t *testing.T) {
 	pings := make(chan string, 10)
 	old := sdNotify
 	t.Cleanup(func() { sdNotify = old })
-	sdNotify = func(_ bool, state string) (bool, error) { pings <- state; return true, nil }
+	sdNotify = func(_ bool, state string) (bool, error) {
+		select { // never block the watchdog goroutine
+		case pings <- state:
+		default:
+		}
+		return true, nil
+	}
 	jobRunning.Store(true) // healthy regardless of scheduling delays
 	defer jobRunning.Store(false)
 	ctx, cancel := context.WithCancel(context.Background())

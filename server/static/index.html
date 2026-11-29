@@ -241,7 +241,10 @@ function nameCell(n) {
   };
   const edit = () => {
     const input = el('input', { class: 'name-edit', value: n.display_name || '', placeholder: n.hostname, maxlength: '100', 'aria-label': `Display name of ${n.hostname}` });
+    let finished = false;
     const done = (saveIt) => {
+      if (finished) return; // Escape/Enter remove the input, which also fires blur
+      finished = true;
       if (saveIt && input.value.trim() !== (n.display_name || '')) {
         savePolicy(n, { display_name: input.value.trim() }); // name only: keeps the current policy
       }
@@ -522,9 +525,10 @@ for (const b of document.querySelectorAll('[data-bulk]')) {
   b.addEventListener('click', async () => {
     const action = b.dataset.bulk;
     const targets = nodes.filter((n) => selected.has(n.id));
-    const results = await Promise.all(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) })));
-    const started = results.filter((r) => r.ok).length;
-    toast(`${ACTION[action]} started on ${started} of ${targets.length} host${targets.length === 1 ? '' : 's'}${started < targets.length ? ' (others offline or busy)' : ''}`);
+    const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) })));
+    const started = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+    const unknown = results.filter((r) => r.status === 'rejected').length;
+    toast(`${ACTION[action]} started on ${started} of ${targets.length} host${targets.length === 1 ? '' : 's'}${unknown ? ` (${unknown} unreachable, state unknown)` : started < targets.length ? ' (others offline or busy)' : ''}`);
     refresh();
   });
 }

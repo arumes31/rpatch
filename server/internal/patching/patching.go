@@ -479,6 +479,12 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 		log.Printf("Window: cannot read settings: %v", err)
 		return false
 	}
+	// A scheduled window may have waited for an agent rollout: it only runs
+	// if the schedule still allows it (enabled, no blackout date).
+	if _, ok := due(set, now()); !manual && !ok {
+		log.Print("Window: no longer due after waiting; not started")
+		return false
+	}
 	start, end, err := window(set, now())
 	if manual || err != nil {
 		start, end = now(), now().Add(3*time.Hour)

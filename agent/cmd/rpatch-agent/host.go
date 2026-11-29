@@ -143,7 +143,13 @@ func autoUpdatesEnabled() bool {
 		return false
 	}
 	out, err := aptConfigFunc()
-	return err == nil && strings.Contains(string(out), `"1"`)
+	if err != nil {
+		return false
+	}
+	// APT::Periodic::Unattended-Upgrade "N"; any value but 0 (days, "always") enables it.
+	_, v, ok := strings.Cut(string(out), `"`)
+	v, _, _ = strings.Cut(v, `"`)
+	return ok && v != "" && v != "0"
 }
 
 // agentEnabledFunc reports an error unless the agent starts at boot; a host

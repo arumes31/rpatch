@@ -205,17 +205,23 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	if err := queueResult(r); err != nil {
 		// Keep the running marker: the next start reports the job as interrupted.
 		log.Printf("Cannot store result for job %q: %v", cmd.ID, err)
+		if cmd.Action == "update_agent" && r.Success {
+			afterDelivery("Restarting the updated agent", restartFunc) // the new binary is installed
+		}
 		return
 	}
 	if cmd.Action == "apply_updates" {
 		_ = clearStateFunc()
 	}
 
+	// Synchronous: jobMu stays held until the reboot or restart starts, so
+	// no new job can begin in between. executeCommand runs in its own
+	// goroutine, so the session writer keeps delivering the result.
 	if cmd.Action == "reboot" && r.Success {
-		go afterDelivery("Rebooting the host as requested by the controller", rebootFunc)
+		afterDelivery("Rebooting the host as requested by the controller", rebootFunc)
 	}
 	if cmd.Action == "update_agent" && r.Success {
-		go afterDelivery("Restarting the updated agent", restartFunc)
+		afterDelivery("Restarting the updated agent", restartFunc)
 	}
 }
 
