@@ -87,7 +87,10 @@ func (m *AptManager) ApplyUpdates(ctx context.Context, packages []string) (Updat
 			// batch mode only lists them). Its config keeps docker,
 			// systemd-logind and similar services out.
 			_, _ = fmt.Fprintln(w, "rpatch: needrestart")
-			_ = run(env, "needrestart", "-r", "a")
+			// The upgrade itself succeeded; a restart failure is reported, not fatal.
+			if nerr := run(env, "needrestart", "-r", "a"); nerr != nil {
+				_, _ = fmt.Fprintf(w, "rpatch: needrestart failed, some services may still run old libraries: %v\n", nerr)
+			}
 		}
 	}
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
