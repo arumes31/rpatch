@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"runtime"
 	"testing"
 )
 
@@ -57,34 +56,6 @@ func TestAptManagerFull(t *testing.T) {
 		}
 		if err := m.PreFlightCheck(ctx); err != nil {
 			t.Errorf("PreFlightCheck failed: %v", err)
-		}
-	})
-
-	t.Run("PreFlightCheck_Locked", func(t *testing.T) {
-		statFunc = func(name string) (os.FileInfo, error) {
-			if name == "/var/lib/dpkg/lock-frontend" {
-				return nil, nil
-			}
-			return nil, os.ErrNotExist
-		}
-		execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-			if name == "pgrep" {
-				// pgrep returns 0 when process is found (locked)
-				if runtime.GOOS == "windows" {
-					return exec.CommandContext(ctx, "cmd.exe", "/c", "exit 0")
-				}
-				return exec.CommandContext(ctx, "true")
-			}
-			if runtime.GOOS == "windows" {
-				return exec.CommandContext(ctx, "cmd.exe", "/c", "exit 0")
-			}
-			return exec.CommandContext(ctx, "true")
-		}
-		err := m.PreFlightCheck(ctx)
-		if err == nil {
-			t.Errorf("Expected locked error, got nil. statFunc was mocked for lock file.")
-		} else if err.Error() != "package manager is currently locked or in use" {
-			t.Errorf("Expected locked error, got %v", err)
 		}
 	})
 

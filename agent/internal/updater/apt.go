@@ -3,7 +3,6 @@ package updater
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 
 	"strings"
@@ -102,15 +101,7 @@ func (m *AptManager) PreFlightCheck(ctx context.Context) error {
 		return err
 	}
 
-	// 2. Process lock detection
-	if _, err := statFunc("/var/lib/dpkg/lock-frontend"); err == nil {
-		if err := execCommandContext(ctx, "pgrep", "-x", "apt-get").Run(); err == nil {
-			return fmt.Errorf("package manager is currently locked or in use")
-		}
-		if err := execCommandContext(ctx, "pgrep", "-x", "dpkg").Run(); err == nil {
-			return fmt.Errorf("package manager is currently locked or in use")
-		}
-	}
+	// A busy dpkg lock is not an error: apt waits for it (lockWait).
 	return nil
 }
 
