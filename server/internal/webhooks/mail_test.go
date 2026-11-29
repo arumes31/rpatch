@@ -46,6 +46,12 @@ func TestNotifyMail(t *testing.T) {
 		}
 	}
 
+	t.Setenv("MAIL_TO", "ops@example.test\r\nRCPT TO:<x@y>")
+	notifyMail(WebhookPayload{Event: "window_summary", Message: "x"})
+	if calls != 1 {
+		t.Fatal("mailed to an invalid MAIL_TO")
+	}
+
 	t.Setenv("MAIL_TO", "")
 	notifyMail(WebhookPayload{Event: "window_summary", Message: "x"})
 	if calls != 1 {

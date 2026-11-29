@@ -7,6 +7,7 @@ import (
 	"log"
 	"mime/quotedprintable"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"os"
 	"strings"
@@ -34,12 +35,19 @@ func notifyMail(p WebhookPayload) {
 	if host == "" || from == "" || to == "" || !ok {
 		return
 	}
+	rcpts := strings.Split(to, ",")
+	for _, a := range append([]string{from}, rcpts...) {
+		if _, err := mail.ParseAddress(strings.TrimSpace(a)); err != nil || strings.ContainsAny(a, "\r\n") {
+			log.Printf("Mail not sent: invalid address in MAIL_FROM/MAIL_TO")
+			return
+		}
+	}
 	var auth smtp.Auth
 	if user := os.Getenv("SMTP_USER"); user != "" {
 		auth = smtp.PlainAuth("", user, os.Getenv("SMTP_PASS"), host)
 	}
 	addr := net.JoinHostPort(host, cmp.Or(os.Getenv("SMTP_PORT"), "587"))
-	if err := sendMail(addr, auth, from, strings.Split(to, ","), buildMail(from, to, subject, p.Message)); err != nil {
+	if err := sendMail(addr, auth, from, rcpts, buildMail(from, to, subject, p.Message)); err != nil {
 		log.Printf("Mail delivery failed: %v", err)
 	}
 }
@@ -71,7 +79,7 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 	if err != nil {
 		return err
 	}
-	conn, err := net.DialTimeout("tcp", addr, 30*time.Second)
+	conn, err := net.DialTimeout("tcp", addr, 30*time.Second) // #nosec G704 -- addr is SMTP_HOST/SMTP_PORT from the operator env.
 	if err != nil {
 		return err
 	}
@@ -94,11 +102,11 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 			return err
 		}
 	}
-	if err := c.Mail(from); err != nil {
+	if err := c.Mail(from); err != nil { // #nosec G707 -- operator env, validated in notifyMail; net/smtp rejects CR/LF.
 		return err
 	}
 	for _, rcpt := range to {
-		if err := c.Rcpt(strings.TrimSpace(rcpt)); err != nil {
+		if err := c.Rcpt(strings.TrimSpace(rcpt)); err != nil { // #nosec G707 -- operator env, validated in notifyMail; net/smtp rejects CR/LF.
 			return err
 		}
 	}
