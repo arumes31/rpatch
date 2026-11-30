@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -70,6 +72,39 @@ func GenerateRegistrationSignature(group, timestamp, nonce string) string {
 	h := hmac.New(sha256.New, registrationSecret)
 	_, _ = fmt.Fprintf(h, "%s:%s:%s", group, timestamp, nonce) // hash.Hash.Write never returns an error.
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// SetupTokenTTL is how long an install command from the Add host page works.
+const SetupTokenTTL = time.Hour
+
+// NewSetupToken returns a one-time install token "<unix expiry>.<nonce>.<sig>"
+// for group. Its nonce becomes the enrollment nonce, so a token enrolls
+// exactly one agent and the host never needs the admin token.
+func NewSetupToken(group string, now time.Time) string {
+	exp := strconv.FormatInt(now.Add(SetupTokenTTL).Unix(), 10)
+	nonce := NewRegistrationNonce()
+	return exp + "." + nonce + "." + setupSignature(group, exp, nonce)
+}
+
+func setupSignature(group, exp, nonce string) string {
+	h := hmac.New(sha256.New, registrationSecret)
+	_, _ = fmt.Fprintf(h, "setup|%s|%s|%s", group, exp, nonce) // hash.Hash.Write never returns an error.
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ValidateSetupToken returns the token's nonce when it is unexpired and was
+// issued for group.
+func ValidateSetupToken(group, token string, now time.Time) (string, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return "", false
+	}
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
+	sigOK := hmac.Equal([]byte(parts[2]), []byte(setupSignature(group, parts[0], parts[1])))
+	if err != nil || !sigOK || now.Unix() > exp {
+		return "", false
+	}
+	return parts[1], true
 }
 
 // NewRegistrationNonce returns a random single-use registration nonce.

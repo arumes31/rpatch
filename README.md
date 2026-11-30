@@ -180,13 +180,21 @@ docker-compose up -d
 Navigate to `http://localhost:8080/` and log in.
 
 ### 3. Add hosts
-Open **Add host**, set `RPATCH_ADMIN_TOKEN` on the host and run the shown
-command as root:
+Open **Add host** and run the shown command as root. The page creates a
+one-time install token for each host (valid for 1 hour); the admin token never
+goes to the host. Click **New command** for the next host:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsS -H "Authorization: Bearer $RPATCH_ADMIN_TOKEN" \
+curl --proto '=https' --tlsv1.2 -fsS -H "X-Setup-Token: <token from the page>" \
   "https://patch.example.com/api/v1/setup?group=default&os=linux" | sudo sh
 ```
+
+The token's nonce is the enrollment nonce, so a token enrolls exactly one agent.
+After enrolling, each agent authenticates with its own token pair
+(`/etc/rpatch/tokens.json`, rotated on refresh). Scripts can still fetch the
+installer with `Authorization: Bearer $ADMIN_TOKEN` or create tokens with
+`POST /api/v1/setup/token?group=<group>`. Behind an auth proxy, `/api/v1/setup`
+must be reachable without SSO, like `/ws` and `/download`.
 
 The installer is a POSIX `sh` script for Debian, Ubuntu and Alpine (systemd
 or OpenRC, amd64 or arm64). It downloads the agent binary from the server

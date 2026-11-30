@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -147,5 +148,31 @@ func TestLegacyUntypedTokens(t *testing.T) {
 	}
 	if _, err := ValidateRefreshToken(legacy); err != nil {
 		t.Fatalf("legacy refresh token rejected: %v", err)
+	}
+}
+
+func TestSetupToken(t *testing.T) {
+	now := time.Now()
+	tok := NewSetupToken("web", now)
+	nonce, ok := ValidateSetupToken("web", tok, now)
+	if !ok || nonce == "" || !strings.Contains(tok, nonce) {
+		t.Fatalf("fresh token rejected: %q %v", nonce, ok)
+	}
+	if NewSetupToken("web", now) == tok {
+		t.Fatal("two tokens are identical; each host needs its own")
+	}
+	for name, c := range map[string]struct {
+		group, token string
+		at           time.Time
+	}{
+		"other group": {"db", tok, now},
+		"expired":     {"web", tok, now.Add(SetupTokenTTL + time.Second)},
+		"tampered":    {"web", tok[:len(tok)-1] + "0", now},
+		"garbage":     {"web", "a.b", now},
+		"empty nonce": {"web", "1.." + tok[strings.LastIndex(tok, ".")+1:], now},
+	} {
+		if _, ok := ValidateSetupToken(c.group, c.token, c.at); ok {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
