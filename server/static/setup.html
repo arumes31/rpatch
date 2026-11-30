@@ -7,6 +7,7 @@
 <link rel="icon" type="image/png" href="/favicon.png">
 <link href="/assets/css/fonts.css" rel="stylesheet">
 <link href="/assets/css/app.css" rel="stylesheet">
+<script>document.documentElement.dataset.theme = localStorage.getItem('rpatch-theme') || 'dark';</script>
 </head>
 <body>
 <header>
@@ -26,7 +27,7 @@
         It contains a one-time install token for one host, valid for 1 hour; the admin token is not needed. After the host enrolls it uses its own agent token. Click <b>New command</b> for each further host.</p>
       <div class="field" style="max-width: 260px">
         <label for="group">Group</label>
-        <input id="group" value="default" pattern="[A-Za-z0-9._-]+">
+        <input id="group" value="default" pattern="[A-Za-z0-9._\-]+">
       </div>
       <code class="cmd" id="install-command">Creating an install token for {{.BaseURL}}…</code>
       <p class="muted" id="token-expiry" role="status"></p>
