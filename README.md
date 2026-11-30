@@ -494,7 +494,6 @@ docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.4 go test ./...
 ```
 
 `e2e/run.sh` installs a real agent in a container against a real server.
-`docs/PLAN.md` holds the rollout plan and the completeness check.
 
 ## License
 
