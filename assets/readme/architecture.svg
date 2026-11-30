@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-labelledby="title desc">
+  <title id="title">How rpatch is wired</title>
+  <desc id="desc">Agents on each Linux host open an outbound WebSocket to the reverse proxy, which forwards only the agent paths to the rpatch server. Admins reach the dashboard through the same proxy from the admin network or behind single sign-on. The rpatch server stores state in PostgreSQL.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c0c8d1"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="430" rx="20" fill="#3a4049"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+
+    <g id="hosts" transform="translate(40 40)">
+      <text x="0" y="0" font-size="20" font-weight="700" fill="#eef1f4">Linux hosts</text>
+      <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">
+        <rect y="20" width="250" height="78" rx="10" fill="#444b55" stroke="#5b636e"/>
+        <text x="18" y="52" fill="#eef1f4">rpatch-agent</text>
+        <text x="18" y="80" fill="#c0c8d1">apt / apk · docker</text>
+        <rect y="114" width="250" height="78" rx="10" fill="#444b55" stroke="#5b636e"/>
+        <text x="18" y="146" fill="#eef1f4">rpatch-agent</text>
+        <text x="18" y="174" fill="#c0c8d1">apt / apk · docker</text>
+        <rect y="208" width="250" height="78" rx="10" fill="#444b55" stroke="#5b636e"/>
+        <text x="18" y="240" fill="#eef1f4">rpatch-agent</text>
+        <text x="18" y="268" fill="#c0c8d1">apt / apk · docker</text>
+      </g>
+      <text x="0" y="326" font-size="18" fill="#c0c8d1">Outbound HTTPS only;</text>
+      <text x="0" y="350" font-size="18" fill="#c0c8d1">no inbound port on the hosts.</text>
+    </g>
+
+    <g id="admin" transform="translate(40 0)">
+    </g>
+
+    <g id="proxy" transform="translate(440 112)">
+      <rect width="300" height="206" rx="12" fill="#444b55" stroke="#2dd4bf" stroke-width="2"/>
+      <text x="22" y="40" font-size="22" font-weight="700" fill="#eef1f4">Reverse proxy (TLS)</text>
+      <text x="22" y="72" font-size="18" fill="#2dd4bf">public: agent paths</text>
+      <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#eef1f4">
+        <text x="22" y="100">/ws  /download/</text>
+        <text x="22" y="126">/api/v1/auth/*</text>
+        <text x="22" y="152">= /api/v1/setup</text>
+      </g>
+      <text x="22" y="186" font-size="18" fill="#fde047">rest: admin net or SSO</text>
+    </g>
+
+    <g id="server" transform="translate(860 112)">
+      <rect width="300" height="110" rx="12" fill="#444b55" stroke="#5b636e"/>
+      <text x="22" y="42" font-size="22" font-weight="700" fill="#eef1f4">rpatch server</text>
+      <text x="22" y="76" font-size="18" fill="#c0c8d1">scheduler · dashboard · API</text>
+      <rect y="150" width="300" height="72" rx="12" fill="#444b55" stroke="#5b636e"/>
+      <text x="22" y="194" font-size="20" font-weight="700" fill="#eef1f4">PostgreSQL</text>
+    </g>
+
+    <g id="browser" transform="translate(860 20)">
+      <text x="0" y="22" font-size="20" font-weight="700" fill="#eef1f4">Admin browser</text>
+    </g>
+
+    <g fill="none" stroke="#c0c8d1" stroke-width="2.5">
+      <path d="M290 99 C 360 99, 380 180, 436 190" marker-end="url(#arrow)"/>
+      <path d="M290 193 L 436 205" marker-end="url(#arrow)"/>
+      <path d="M290 287 C 360 287, 380 230, 436 220" marker-end="url(#arrow)"/>
+      <path d="M740 180 L 856 170" marker-end="url(#arrow)"/>
+      <path d="M1010 222 L 1010 258" marker-end="url(#arrow)"/>
+      <path d="M940 50 C 800 60, 640 70, 600 108" marker-end="url(#arrow)" stroke-dasharray="7 6"/>
+    </g>
+    <text x="300" y="84" font-size="18" fill="#c0c8d1">WebSocket</text>
+    <text x="760" y="160" font-size="18" fill="#c0c8d1">HTTP</text>
+    <text x="640" y="54" font-size="18" fill="#c0c8d1">HTTPS</text>
+
+    <g transform="translate(440 362)">
+      <text x="0" y="0" font-size="18" fill="#c0c8d1">Every job is signed (Ed25519) for one host and expires after 15 minutes.</text>
+      <text x="0" y="26" font-size="18" fill="#c0c8d1">Agents run fixed package-manager and Docker steps, never shell from the network.</text>
+    </g>
+  </g>
+</svg>

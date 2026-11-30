@@ -1,311 +1,501 @@
-# <img src="server/static/assets/img/logo.png" width="48" height="48" valign="middle"> rpatch
+<p align="center">
+  <img src="./assets/readme/hero.svg" width="100%" alt="rpatch: patch control for your Linux fleet. Packages and Docker containers, every night, one host at a time, rebooted only when needed.">
+</p>
 
-[![CI](https://github.com/arumes31/rpatch/actions/workflows/ci.yml/badge.svg)](https://github.com/arumes31/rpatch/actions/workflows/ci.yml)
-[![CD](https://github.com/arumes31/rpatch/actions/workflows/cd.yml/badge.svg)](https://github.com/arumes31/rpatch/actions/workflows/cd.yml)
-[![Go Report Card](https://goreportcard.com/badge/github.com/arumes31/rpatch)](https://goreportcard.com/report/github.com/arumes31/rpatch)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+<p align="center">
+  <a href="https://github.com/arumes31/rpatch/actions/workflows/ci.yml"><img src="https://github.com/arumes31/rpatch/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/arumes31/rpatch/actions/workflows/cd.yml"><img src="https://github.com/arumes31/rpatch/actions/workflows/cd.yml/badge.svg" alt="CD"></a>
+  <a href="https://goreportcard.com/report/github.com/arumes31/rpatch"><img src="https://goreportcard.com/badge/github.com/arumes31/rpatch" alt="Go Report Card"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
+</p>
 
-### Distributed Linux Patch Management & Fleet Monitoring System
+**rpatch** is a self-hosted patch manager for Linux servers. A small agent on
+each host keeps one outbound connection to the rpatch server. Every night
+rpatch upgrades the packages of one host after the other, reboots a host only
+when the update needs it, waits until it is back, and then updates its Docker
+containers. You watch it live in a web dashboard and get a summary by webhook
+or mail. It replaces unattended-upgrades and Watchtower with one schedule you
+control.
 
-rpatch is a high-performance, distributed Patch Management system designed to seamlessly orchestrate updates across massive fleets of Linux and Windows nodes. It provides a centralized Control Plane for monitoring, scheduling, and executing updates with a focus on reliability, security, and real-time observability.
+<p align="center">
+  <img src="./assets/readme/fleet.png" width="100%" alt="The rpatch Fleet page: health tiles, tonight's patch order per schedule, and the host table with status, updates, resources and policy (sample hosts).">
+</p>
 
-> **Status:** renamed from patchli. Not production-ready yet: see [docs/PLAN.md](docs/PLAN.md) for the completeness check, UI concept and roadmap.
+## Contents
 
----
+- [Key features](#key-features)
+- [How it works](#how-it-works)
+- [Set up the server (GHCR image)](#set-up-the-server-ghcr-image)
+- [Reverse proxy](#reverse-proxy)
+- [Add hosts](#add-hosts)
+- [Daily use](#daily-use)
+- [Configuration reference](#configuration-reference)
+- [Operations](#operations)
+- [Admin API](#admin-api)
+- [Security model](#security-model)
+- [Development](#development)
 
-## 🏗️ Architecture
+## Key features
 
-rpatch follows a robust client-server architecture. The **Control Plane** manages the fleet state and orchestrates jobs, while lightweight **Agents** execute tasks locally on each node.
+- **Nightly patch windows.** Hosts belong to patch schedules (window, timezone,
+  blackout dates). New hosts join the *Default* schedule (03:00–05:30
+  Europe/Vienna). Within a schedule hosts are patched one at a time in the
+  order you set, and windows of different schedules never overlap.
+- **Reboots only when needed.** A host reboots after patching only if the
+  update requires it (`/var/run/reboot-required`, a replaced Alpine kernel) and
+  its auto-reboot policy is on. rpatch waits for it to come back with a new
+  boot ID before it moves on. The host running rpatch itself goes last.
+- **Docker container updates (replaces Watchtower).** Right after a host is
+  patched, rpatch pulls newer images and recreates the containers that changed,
+  keeping their configuration, networks and volumes. A container that does not
+  start or turns unhealthy is rolled back. Hosts can instead use their own
+  container schedule, only check, or opt out; Watchtower's labels keep working.
+- **Safe by default.**
+  - A failed host gets one retry at the end of the window, and two failures in
+    a row stop the window.
+  - Pre-flight checks skip hosts with too little disk space.
+  - A busy dpkg lock is waited out, and an interrupted dpkg is repaired.
+  - unattended-upgrades is switched off on the hosts, so it cannot race the window.
+- **Live dashboard.** Fleet health, tonight's timeline, per-host disk, memory
+  and load, live job output, 180 days of job history, light and dark theme.
+- **One-line host install.** The Add host page shows a command with a one-time
+  install token. The host never sees the admin token, and each agent gets its own credentials.
+- **Signed everything.** Jobs are Ed25519-signed per host and expire after 15
+  minutes. Agent self-updates are signed by a key only CI holds, and agents run
+  fixed package-manager and Docker steps, never shell code from the network.
+- **Notifications.** Window summaries, stops, missed windows, failed and slow
+  jobs to Discord, Slack, Teams and mail.
 
-```mermaid
-graph TD
-    subgraph "Control Plane (Server)"
-        API[API Gateway / HTTP Server]
-        WP[Worker Pool]
-        DB[(PostgreSQL)]
-        Cache[(Redis)]
-        WS[WebSocket Manager]
-    end
+Supported hosts: Debian, Ubuntu and Alpine (apt, apk), systemd or OpenRC,
+amd64 and arm64.
 
-    subgraph "Managed Fleet (Agents)"
-        Agent1[rpatch Agent 1]
-        Agent2[rpatch Agent 2]
-        AgentN[rpatch Agent N]
-    end
+## How it works
 
-    Agent1 <--> WS
-    Agent2 <--> WS
-    AgentN <--> WS
-    
-    API <--> DB
-    API <--> Cache
-    WP <--> DB
-    WP <--> Cache
-    WS <--> WP
+<p align="center">
+  <img src="./assets/readme/architecture.svg" width="100%" alt="Agents on the Linux hosts connect outbound over a WebSocket to a TLS reverse proxy, which forwards only the agent paths (/ws, /download/, /api/v1/auth/*, /api/v1/setup) to the rpatch server. Admins reach the dashboard from the admin network or behind SSO. The server stores its state in PostgreSQL.">
+</p>
+
+- The **server** (one container) runs the scheduler, the dashboard and the API.
+  It keeps its state in PostgreSQL and serves the agent binaries, which are
+  built into the same image.
+- The **agent** (`rpatch-agent`, a static binary) runs as a systemd or OpenRC
+  service on each host. It connects to the server over HTTPS/WSS. Hosts need no
+  inbound port.
+- A **patch window** runs `apply_updates` on a host, then `reboot` if required,
+  then `update_containers`, then moves to the next host.
+
+## Set up the server (GHCR image)
+
+You need a Linux host with Docker and Docker Compose, and a DNS name (here
+`patch.example.com`) that points at your reverse proxy.
+
+**1. Get the compose file.** The image `ghcr.io/arumes31/rpatch/server:main` is
+public and multi-arch (amd64, arm64).
+
+```bash
+mkdir -p /opt/rpatch && cd /opt/rpatch
+curl -fsSLO https://raw.githubusercontent.com/arumes31/rpatch/main/docker-compose.yml
 ```
 
----
+**2. Create the secrets** in `/opt/rpatch/.env`:
 
-## 🔐 Zero-Touch Registration
-
-Agents register themselves securely using an HMAC-signed setup script. Once registered, they receive a persistent JWT for all future communications.
-
-- Each setup script carries a server-generated nonce that can be redeemed **once**, within 5 minutes. Generate a new script per node.
-- Enrollment claims the node ID. Tokens are never issued again for a claimed node ID, including while its refresh token is being rotated or after reuse revocation. The claim is extended on every refresh and expires 7 days after the last one. To re-enroll a reinstalled node, wait for the claim to expire or revoke it with the admin API:
-  ```bash
-  curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"mac":"<node-id>"}' https://patch.example.com/api/v1/nodes/revoke
-  ```
-- Revoking an enrollment also closes the node's live WebSocket, and `/ws` refuses nodes without a current enrollment, so a revoked node's still-unexpired access token cannot reconnect.
-- The WebSocket binds the node identity to the access token subject; heartbeats reporting a different node ID are rejected. Refresh tokens are single-use and reuse revokes all tokens of the node. Enrollment, rotation and revocation are serialized per node, so a replacement issued by a concurrent refresh cannot survive a reuse revocation.
-- The setup page and scripts require an HTTPS `BASE_URL` (plain HTTP only for `localhost`/loopback). The generated install commands pin HTTPS, fail on HTTP errors and do not follow redirects.
-
-```mermaid
-sequenceDiagram
-    participant A as rpatch Agent
-    participant S as Control Plane
-    participant DB as Database
-
-    A->>S: POST /api/v1/setup (HMAC Signature + UUID)
-    Note over S: Validate HMAC (REGISTRATION_SECRET)
-    S->>DB: Store Node Identity
-    S-->>A: HTTP 201 + JWT Agent Token
-    A->>S: WebSocket Connection (JWT Auth)
-    S-->>A: Connected (Real-time Link)
+```bash
+umask 077
+cat > .env <<EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+JWT_SECRET=$(openssl rand -hex 32)
+REGISTRATION_SECRET=$(openssl rand -hex 32)
+ADMIN_TOKEN=$(openssl rand -hex 32)
+BASE_URL=https://patch.example.com
+EOF
 ```
 
----
+`ADMIN_TOKEN` is your dashboard login and the bearer token for the API. Keep it
+in your password manager.
 
-## ✨ Key Features
-
-- **🚀 Performance**: Go-based architecture with gRPC-ready design and non-blocking worker pools.
-- **🛡️ Resilience**: Agents reconnect on their own, keep job results until the controller received them, and report jobs interrupted by a restart.
-- **📦 Multi-OS Support**: Native support for **APT** (Debian/Ubuntu), **APK** (Alpine), **DNF/YUM** (RHEL/Rocky), **Pacman** (Arch), **Zypper** (SUSE), and **WUA** (Windows).
-- **🔒 Security**: HMAC-based zero-touch registration, JWT persistent authentication, and pre-patch lock checks.
-- **🛠️ Orchestration**: Daily patch window, one host at a time, reboot only when required. Agents only run fixed package-manager commands, never shell code from the network.
-- **📈 Observability**: Real-time log streaming via WebSockets and detailed fleet metrics.
-
----
-
-## ⚙️ Configuration Reference
-
-### Control Plane (Server)
-
-| Variable | Description | Default | Required |
-| :--- | :--- | :--- | :--- |
-| `DB_URL` | PostgreSQL connection string (`postgres://...`) | - | **Yes** |
-| `REDIS_URL` | Redis connection string; Docker Compose builds it from `REDIS_PASSWORD` | - | **Yes** |
-| `PORT` | Listening port for the API and Dashboard | `8080` | No |
-| `JWT_SECRET` | Secret key for signing Agent authentication tokens | - | **Yes** |
-| `REGISTRATION_SECRET` | Secret key for generating HMAC setup signatures | - | **Yes** |
-| `BASE_URL` | External URL of the server (e.g., `https://patch.example.com`). Always set it in production; without it the URL is derived from the request `Host` header. Must use HTTPS unless the host is loopback | `http://localhost:8080` | No |
-| `ADMIN_TOKEN` | High-entropy secret (e.g. `openssl rand -hex 32`). Scripts send it as `Authorization: Bearer` to the admin API; in the web UI you sign in with it once and get a 12-hour HttpOnly session cookie (login is limited to 5 attempts per minute). Admin API and UI are locked while unset | - | **Yes** |
-| `TLS_CERT_FILE` / `TLS_KEY_FILE` | PEM certificate and key; when both are set the server serves HTTPS (TLS 1.2+). Agents require HTTPS, so set these unless a TLS reverse proxy fronts the server | - | No |
-| `TRUSTED_PROXY` | IP of a reverse proxy whose `X-Forwarded-Proto` header is trusted | - | No |
-| `COMMAND_SIGNING_KEY` | Base64 Ed25519 private key (32-byte seed) used to sign agent commands | - | No |
-| `DISCORD_WEBHOOK_URL` | Discord webhook URL for fleet alerts and job notifications | - | No |
-| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for fleet alerts and job notifications | - | No |
-| `TEAMS_WEBHOOK_URL` | Microsoft Teams webhook URL for fleet alerts and job notifications | - | No |
-| `SMTP_HOST` / `SMTP_PORT` | Mail server for window summaries and stops (STARTTLS when offered, default port `587`) | - | No |
-| `SMTP_USER` / `SMTP_PASS` | Mailbox login (only sent over TLS) | - | No |
-| `MAIL_FROM` / `MAIL_TO` | Sender and comma-separated recipients; mail is off unless `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO` are set | - | No |
-| `RPATCH_CONTROL_HOST` | Hostname of the host that runs rpatch itself; it is patched (and its agent updated) after all other hosts | - | No |
-
-In Docker Compose, PostgreSQL and Redis are only published on `127.0.0.1`, and
-Redis requires `REDIS_PASSWORD`.
-
-### Intelligent Agent
-
-| Flag | Description |
-| :--- | :--- |
-| `--verify` | Performs self-diagnosis (identity, PM detection, network) and exits. |
-| `--enroll` | Redeems the installer's one-time registration grant (`RPATCH_GROUP`, `RPATCH_TIMESTAMP`, `RPATCH_NONCE`, `RPATCH_SIGNATURE`) and stores the tokens. Does nothing if the agent is already enrolled. |
-
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `SERVER_URL` | Control-plane URL, optionally including a path prefix. Requires HTTPS with a certificate trusted by the system | `localhost:8080` |
-| `ALLOW_INSECURE_LOOPBACK` | `true` permits an explicit `http://` loopback `SERVER_URL` for local development. Requires `COMMAND_PUB_KEY` | - |
-| `TRUSTED_PUB_KEY` | Ed25519 public key (Base64) that signs agent release manifests for self-update | - |
-| `COMMAND_PUB_KEY` | Ed25519 public key (Base64) matching the server's `COMMAND_SIGNING_KEY`. When set, the agent only executes commands signed for its own node ID that have not expired | - |
-
-Bare host names (including `localhost`) use HTTPS; the agent uses WSS for the
-corresponding WebSocket connection. Plain HTTP cannot prove that the listener
-is the controller, so any local process bound to the port would receive the
-agent's tokens. It is therefore refused unless the URL is an explicit
-`http://` loopback address, `ALLOW_INSECURE_LOOPBACK=true` is set and
-`COMMAND_PUB_KEY` is configured; the agent exits at startup otherwise.
-Deployments previously using plain HTTP must configure TLS before updating the
-agent. Redirects are rejected so credentials and update requests cannot be
-forwarded to another endpoint.
-
-#### Command signing
-
-Without `COMMAND_PUB_KEY`, the agent executes every command (including
-pre/post-patch scripts) that its TLS-authenticated control plane sends, as
-root/SYSTEM. To limit the impact of a compromised or impersonated control
-plane, generate a key pair, set `COMMAND_SIGNING_KEY` on the server and
-`COMMAND_PUB_KEY` on every agent:
+**3. Turn on command signing (recommended).** Agents then refuse any job the
+server did not sign for them:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out command-key.pem
-openssl pkey -in command-key.pem -outform DER | tail -c 32 | base64          # COMMAND_SIGNING_KEY
-openssl pkey -in command-key.pem -pubout -outform DER | tail -c 32 | base64  # COMMAND_PUB_KEY
+echo "COMMAND_SIGNING_KEY=$(openssl pkey -in command-key.pem -outform DER | tail -c 32 | base64)" >> .env
 ```
 
-Keep `command-key.pem` and `COMMAND_SIGNING_KEY` secret. Commands are bound to the target node and
-expire after 15 minutes. The installer copies the public key from the server automatically.
+The installer copies the matching public key to every host.
 
-#### Self-update
-
-The agent downloads `/download/agent.manifest`, a JSON document
-`{"version","os","arch","sha256","size"}`, and its Base64 Ed25519 signature
-`/download/agent.manifest.sig` (made with the key matching `TRUSTED_PUB_KEY`).
-It then downloads `/download/agent`, reading at most `size` bytes, and checks the
-SHA-256. Updates to a version that is not newer than the running agent are
-refused. Build agents with `-ldflags "-X main.Version=<version>"` (the agent
-Dockerfile accepts `--build-arg VERSION=<version>`); development builds report
-`dev` and accept any signed version.
-
----
-
-## 🚀 Getting Started
-
-### 1. Deploy the Control Plane
-The easiest way to start is using Docker Compose:
+**4. Start it:**
 
 ```bash
-docker-compose up -d
+docker compose up -d
+docker compose logs -f server   # "Server listening on port 8080"
 ```
 
-### 2. Access the Dashboard
-Navigate to `http://localhost:8080/` and log in.
+The server listens on `127.0.0.1:8080`. Set `RPATCH_BIND` in `.env` to bind
+another address, for example a VPN address that your proxy reaches. PostgreSQL
+is not published. Database migrations run automatically on start.
 
-### 3. Add hosts
-Open **Add host** and run the shown command as root. The page creates a
-one-time install token for each host (valid for 1 hour); the admin token never
-goes to the host. Click **New command** for the next host:
+**5. Set up the [reverse proxy](#reverse-proxy)**, open
+`https://patch.example.com` and sign in with `ADMIN_TOKEN`. The login is limited to
+5 attempts per minute and gives you a 12-hour session cookie.
+
+If rpatch runs on one of the hosts it patches, set `RPATCH_CONTROL_HOST` to
+that host's hostname, so it is patched (and rebooted) after all others.
+
+## Reverse proxy
+
+Agents need a few endpoints from wherever they are. Everything else, the
+dashboard and the admin API, can stay on your admin network or behind single
+sign-on.
+
+| Path | Who | Purpose |
+| :--- | :--- | :--- |
+| `/ws` | agents | WebSocket: heartbeats, jobs, results |
+| `/api/v1/auth/login`, `/api/v1/auth/refresh` | agents | enrollment, token rotation |
+| `= /api/v1/setup` (exact match) | new hosts | installer, protected by the install token |
+| `/download/` | agents | agent binaries and the signed update manifest |
+| `/health` | agents | `rpatch-agent --verify` |
+| everything else | admins | dashboard, `/setup` page, admin API |
+
+Match `/api/v1/setup` exactly. A prefix match would also expose
+`/api/v1/setup/token`, which mints install tokens (it still needs the admin
+login, but there is no reason to publish it).
+
+### nginx
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream rpatch {
+    server 127.0.0.1:8080;
+}
+
+server {
+    listen 443 ssl;
+    server_name patch.example.com;
+    ssl_certificate     /etc/letsencrypt/live/patch.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/patch.example.com/privkey.pem;
+
+    # rpatch checks Origin against Host and trusts X-Forwarded-* only from
+    # TRUSTED_PROXY: pass the original Host and the client address.
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_http_version 1.1;
+
+    # Public: what agents and new hosts need
+    location = /ws {
+        proxy_pass http://rpatch;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;   # agents ping every 30 s
+        proxy_send_timeout 3600s;
+    }
+    location = /api/v1/auth/login   { proxy_pass http://rpatch; }
+    location = /api/v1/auth/refresh { proxy_pass http://rpatch; }
+    location = /api/v1/setup        { proxy_pass http://rpatch; }
+    location ^~ /download/          { proxy_pass http://rpatch; }
+    location = /health              { proxy_pass http://rpatch; }
+
+    # Admin: dashboard and admin API, only from your networks
+    location / {
+        allow 192.168.0.0/16;   # LAN
+        allow 100.64.0.0/10;    # e.g. Tailscale
+        deny  all;
+        proxy_pass http://rpatch;
+    }
+}
+```
+
+This configuration was tested against a running server. From outside the
+admin network the agent paths reach rpatch, and every other path returns
+`403`.
+
+Then set **`TRUSTED_PROXY`** in `.env` to the proxy's IP address *as the rpatch
+container sees it*. With the default port mapping that is usually the Docker
+bridge gateway, for example `172.17.0.1`; check `docker compose logs server` for
+the remote address. With it, rpatch takes the scheme (for HTTPS install
+commands) and the client IP (for login rate limits) from the proxy headers.
+
+### Single sign-on instead of IP rules
+
+With an auth proxy (Authelia, Authentik, RAuth, oauth2-proxy, NPM access
+lists, …), protect the whole host and add bypass rules for exactly the public
+paths in the table above. Agents cannot log in to an SSO page, so `/ws`,
+`/download/`, `/api/v1/auth/*`, `= /api/v1/setup` and `/health` must be
+reachable without SSO. The dashboard still asks for `ADMIN_TOKEN` behind the SSO.
+
+## Add hosts
+
+1. Open **Add host** in the dashboard, pick a group and copy the command.
+2. Run it as root on the new host:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -fsS -H "X-Setup-Token: <token from the page>" \
+     "https://patch.example.com/api/v1/setup?group=default&os=linux" | sh
+   ```
+
+3. Click **Wait for the host**. It appears on the Fleet page within seconds.
+
+Each command contains a one-time install token: valid for 1 hour, for one host.
+Click **New command** for the next host. The installer:
+
+- downloads the agent for the host's architecture from your server;
+- writes `/etc/rpatch/agent.env` (server URL and command public key, mode 0600);
+- enrolls the agent, which then authenticates with its own token pair
+  (`/etc/rpatch/tokens.json`, rotated on every refresh);
+- installs and starts the `rpatch-agent` service (systemd or OpenRC);
+- installs `rpatch-uninstall` and runs a self-check (`rpatch-agent --verify`).
+
+Re-running the installer upgrades the agent and keeps the enrollment. Scripts
+can create install tokens with `POST /api/v1/setup/token?group=<group>` (admin
+login) or fetch the installer directly with `Authorization: Bearer $ADMIN_TOKEN`.
+
+**Remove a host:** run `sudo rpatch-uninstall` on it, then release its
+enrollment:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsS -H "X-Setup-Token: <token from the page>" \
-  "https://patch.example.com/api/v1/setup?group=default&os=linux" | sudo sh
+curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"mac":"<node id from /api/v1/nodes>"}' https://patch.example.com/api/v1/nodes/revoke
 ```
 
-The token's nonce is the enrollment nonce, so a token enrolls exactly one agent.
-After enrolling, each agent authenticates with its own token pair
-(`/etc/rpatch/tokens.json`, rotated on refresh). Scripts can still fetch the
-installer with `Authorization: Bearer $ADMIN_TOKEN` or create tokens with
-`POST /api/v1/setup/token?group=<group>`. Behind an auth proxy, `/api/v1/setup`
-must be reachable without SSO, like `/ws` and `/download`.
+A reinstalled host can only enroll again after its old enrollment was revoked,
+or 7 days after its last token refresh.
 
-The installer is a POSIX `sh` script for Debian, Ubuntu and Alpine (systemd
-or OpenRC, amd64 or arm64). It downloads the agent binary from the server
-(`/download/rpatch-agent-linux-<arch>`, built into the server image), writes
-`/etc/rpatch/agent.env`, enrolls with the one-time grant (valid for 5 minutes)
-and starts the `rpatch-agent` service. Re-running it upgrades the agent and
-keeps the enrollment. The host appears on the Fleet page within seconds.
+## Daily use
 
----
+### Schedules and patch order
 
-## 🗓️ Patch window & reboots
+- **Settings → Patch schedules**: edit the Default schedule or add others, each
+  with its own window, timezone, blackout dates and on/off switch.
+- **Fleet page**: pick each host's schedule in its row.
+- **Settings → Patch order**: move hosts up and down within a schedule. The
+  first host is patched first.
 
-- Hosts belong to **patch schedules** (Settings): each has its own daily
-  window, timezone and blackout dates. New hosts join the **Default** schedule
-  (03:00–05:30 Europe/Vienna); pick another one per host on the Fleet page.
-  Within a schedule hosts are patched **one at a time** in the order set under
-  Settings → Patch order. Windows of different schedules never overlap: a
-  window due while another runs waits, and a `window_missed` notification is
-  sent if it closes meanwhile.
-- A host is rebooted after patching only when the update requires it
-  (`/var/run/reboot-required` on Debian/Ubuntu, a replaced kernel on Alpine)
-  and its **auto-reboot** policy is on. The reboot counts as done when the
-  host reconnects with a new boot ID (timeout 15 minutes).
-- Excluded and offline hosts are skipped, and so are hosts whose agent refuses
-  the patch before changing anything (pre-flight: less than 1 GiB free in
-  `/var/cache/apt` or 150 MiB in `/boot`). No new host is started in the last
-  10 minutes of the window. A host whose patch fails gets **one retry** at the
-  end of the window. After two consecutive failures the window stops and a
-  `window_paused` notification is sent; every window ends with a
-  `window_summary` (Discord, Slack, Teams webhooks and mail).
-- **Pause** stops the window before the next host (the running host finishes);
-  the state survives restarts. **Blackout dates** skip the window on those days.
-- The host named in `RPATCH_CONTROL_HOST` is patched last, after the retries.
-  When it reboots itself, the window resumes after the restart: hosts already
-  patched in this window are counted as done, and the pending reboot is
-  confirmed when its agent returns.
+When a window is due while another one runs, it waits. If it closes in the
+meantime, you get a `window_missed` notification.
+
+### During a window
+
+- **Run window now** starts a window immediately, for all hosts or for one schedule.
+- **Pause window** stops before the next host; the running host finishes. It
+  applies to all schedules and survives restarts.
+- No new host starts in the last 10 minutes of a window.
 - The wait for a patch adapts to the host: three times its longest recent run
   plus 10 minutes, between 30 and 95 minutes.
-- Before a reboot the agent checks that its service starts at boot, so a host
-  never reboots into a state where it cannot report back.
-- Agents switch off unattended-upgrades on apt hosts (it would race the window
-  for the dpkg lock) and wait up to 15 minutes for a busy lock. An interrupted
-  dpkg is repaired with `dpkg --configure -a` and the upgrade retried once.
-  After an upgrade, `needrestart` restarts services that still use old
-  libraries.
-- Job output streams live to the job drawer while the job runs. Jobs are kept
-  for 180 days.
-- Apt runs `apt-get update` and `apt-get upgrade --with-new-pkgs` (new
-  kernels included, nothing removed) and keeps local config files. Upgrading
-  Docker restarts the host's containers regardless of the reboot policy.
+- Job output streams live: click a running job or the log icon of a host.
 
-## 🔄 Agent self-update
+### Host policy (Fleet page)
 
-The server image carries agent binaries built from the same commit, plus a
-release manifest (version, build time, SHA-256, size) signed with an Ed25519
-key that only CD holds (`AGENT_SIGNING_KEY` secret, public half in the
-`AGENT_PUBKEY` variable, compiled into the agents). **Update agents** on the
-Fleet page updates every outdated agent one at a time, control host last, and
-stops at the first host that does not come back with the new version. An agent
-only installs a build that verifies against its compiled-in key and is newer
-than itself, so neither a compromised server nor an old signed build can push
-code to the hosts. Images built without the secret serve no manifest and
-agents refuse to update from them.
+- **auto-reboot**: reboot after patching when the update requires it. With it
+  off, the host shows *reboot required* until you reboot it yourself.
+- **skip in windows**: windows leave the host alone. Manual Check, Patch and Reboot still work.
+- Row actions: **Check** (refresh the update count), **Patch** now, **Reboot**
+  (click twice to confirm), job history.
+- Bulk actions for selected hosts, and **Update agents**. The update goes one
+  host at a time, control host last, and stops at the first host that does not
+  come back with the new version.
 
-## 🔌 Admin API
+### Docker containers
 
-All endpoints accept the UI session cookie or `Authorization: Bearer $ADMIN_TOKEN`.
+The **Containers** tab lists every host whose agent reports Docker.
 
-| Method & path | Purpose |
+- **Mode per host**:
+  - *After host patch* (default): containers are updated right after the
+    host's packages and reboot.
+  - *Own schedule*: a container schedule you create on the same tab.
+  - *Check only*: report available updates, change nothing.
+  - *Off*.
+- **Check** and **Update now** per host.
+- **Update options** (the Watchtower flags): remove old images, update stopped
+  containers, start them afterwards, only opted-in containers, stop timeout.
+  The defaults match a typical Watchtower setup (`--cleanup
+  --stop-timeout 300s`, stopped containers included).
+- **Labels**: `com.centurylinklabs.watchtower.enable=false` excludes a container;
+  with *only opted-in* enabled, only `=true` containers are updated.
+  `com.centurylinklabs.watchtower.stop-signal` sets the stop signal.
+- **How an update works**:
+  1. The new container keeps the old one's settings, networks, aliases, static
+     IPs and volumes, including anonymous volumes.
+  2. Values that came from the old image (command, environment, labels) follow
+     the new image.
+  3. The old container is kept, renamed, until the new one runs, or turns
+     healthy if it has a health check. Otherwise it is restored.
+  4. Containers that share another container's network (`network_mode:
+     container:…`) are reattached to the new container.
+- **Skipped**: images pinned by digest, locally built images and swarm tasks.
+- **Failures**: a failed container update shows in the window summary. It never
+  stops a patch window.
+
+To replace Watchtower, remove its container (and its compose stack) from each
+host once rpatch has updated that host's containers.
+
+### Notifications
+
+Set any of `DISCORD_WEBHOOK_URL`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, and
+for mail `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO`.
+
+| Event | When | Mail |
+| :--- | :--- | :---: |
+| `window_summary` | every window: ok, rebooted, failed, skipped, containers updated | ✓ |
+| `window_paused` | two consecutive failures stopped a window | ✓ |
+| `window_missed` | a window could not start before it closed | ✓ |
+| `job_failed` | any job failed | |
+| `job_slow` | a patch takes much longer than usual for that host | |
+
+## Configuration reference
+
+### Server (environment, `.env`)
+
+| Variable | Required | Description |
+| :--- | :---: | :--- |
+| `DB_URL` | ✓ | PostgreSQL URL. The compose file builds it from `POSTGRES_PASSWORD`. |
+| `JWT_SECRET` | ✓ | Signs agent tokens and admin sessions. Random, 32+ bytes. |
+| `REGISTRATION_SECRET` | ✓ | Signs install tokens and enrollment grants. |
+| `ADMIN_TOKEN` | ✓ | Dashboard login and API bearer token. The UI and admin API are locked while it is unset. |
+| `BASE_URL` | ✓ | External URL, e.g. `https://patch.example.com`. Must be HTTPS except for loopback. Used in install commands. |
+| `COMMAND_SIGNING_KEY` | | Base64 Ed25519 seed (see setup step 3). Agents then only run jobs signed for them. |
+| `TRUSTED_PROXY` | | IP of the reverse proxy as the container sees it. Its `X-Forwarded-Proto`/`-For` are trusted. |
+| `RPATCH_CONTROL_HOST` | | Hostname of the host running rpatch; it is patched last. |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | | Serve HTTPS directly (TLS 1.2+) instead of behind a TLS proxy. Paths inside the container. |
+| `PORT` | | Listen port inside the container. Default `8080`. |
+| `DISCORD_WEBHOOK_URL` / `SLACK_WEBHOOK_URL` / `TEAMS_WEBHOOK_URL` | | Webhook notifications. |
+| `SMTP_HOST` / `SMTP_PORT` | | Mail server; STARTTLS when offered. Default port `587`. |
+| `SMTP_USER` / `SMTP_PASS` | | Mailbox login, only sent over TLS. |
+| `MAIL_FROM` / `MAIL_TO` | | Sender and comma-separated recipients. Mail is off unless `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO` are set. |
+
+Compose only: `POSTGRES_PASSWORD` (required), and `RPATCH_BIND` (address the
+server port binds to, default `127.0.0.1`).
+
+The schedules, host policies and container options live in the database and
+are edited in the dashboard or through the [API](#admin-api).
+
+### Agent (`/etc/rpatch/agent.env`, written by the installer)
+
+| Variable | Description |
 | :--- | :--- |
-| `GET /api/v1/nodes` | Hosts with status, pending updates, policy |
+| `SERVER_URL` | Server URL. HTTPS with a certificate the host trusts. Redirects are refused. |
+| `COMMAND_PUB_KEY` | Public half of `COMMAND_SIGNING_KEY`. When set, unsigned or foreign jobs are refused. |
+| `TRUSTED_PUB_KEY` | Overrides the self-update key compiled into the agent (rarely needed). |
+| `ALLOW_INSECURE_LOOPBACK` | `true` permits an `http://` loopback `SERVER_URL` for development (requires `COMMAND_PUB_KEY`). |
+
+Agent flags: `--verify` (self-check: identity, package manager, disk, server
+reachability) and `--enroll` (redeem the installer's grant; does nothing when
+already enrolled).
+
+Files on the host: `/usr/local/bin/rpatch-agent`, `/etc/rpatch/`
+(configuration, node ID, tokens), `/var/lib/rpatch/` (job state, results
+waiting for delivery), `/etc/apt/apt.conf.d/99rpatch-no-unattended`.
+
+## Operations
+
+**Upgrade the server** (outside a patch window):
+
+```bash
+cd /opt/rpatch && docker compose pull server && docker compose up -d server
+```
+
+Then click **Update agents** on the Fleet page. Agents only install builds that
+verify against their compiled-in key and are newer than themselves.
+
+**Back up** the database daily, for example from cron:
+
+```bash
+#!/bin/sh
+# /opt/rpatch/backup.sh: daily dump, 14 days kept
+set -eu
+cd /opt/rpatch && mkdir -p backups
+f=backups/rpatch-$(date +%F).sql.gz
+docker compose exec -T postgres pg_dump -U postgres rpatch | gzip > "$f.tmp" && mv "$f.tmp" "$f"
+find backups -name 'rpatch-*.sql.gz' -mtime +14 -delete
+```
+
+Also keep `.env` and `command-key.pem`. Without `JWT_SECRET` every agent has to
+be reinstalled.
+
+**Restore** into an empty database:
+
+```bash
+docker compose stop server
+docker compose exec -T postgres psql -U postgres -c 'DROP DATABASE rpatch' -c 'CREATE DATABASE rpatch'
+gunzip -c backups/rpatch-2026-12-01.sql.gz | docker compose exec -T postgres psql -U postgres rpatch
+docker compose start server
+```
+
+**Rotate secrets.** Edit `.env`, then run `docker compose up -d server`.
+
+| Secret | Effect of rotating it |
+| :--- | :--- |
+| `ADMIN_TOKEN` | Use the new token from now on. Existing browser sessions stay valid until they expire (12 h). |
+| `REGISTRATION_SECRET` | Unused install commands stop working. Nothing else changes. |
+| `JWT_SECRET` | Signs out all browsers, and **every agent must be reinstalled** (their tokens become invalid). |
+| `COMMAND_SIGNING_KEY` | Every agent keeps the old public key and refuses new jobs until you re-run the installer on it. The enrollment is kept. |
+| `POSTGRES_PASSWORD` | Change it in PostgreSQL first (`ALTER USER postgres PASSWORD '…'`), then in `.env`. |
+
+## Admin API
+
+Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN`.
+
+| Method and path | Purpose |
+| :--- | :--- |
+| `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics |
 | `GET /api/v1/stats` | Fleet totals |
-| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"}` |
-| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100,"display_name":"Mail","schedule_id":2}` (`display_name` and `schedule_id` optional; a body with only those keeps the policy) |
+| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"}` |
+| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; a body with only `display_name`, `schedule_id` or `container_mode` keeps the rest. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
+| `POST /api/v1/nodes/revoke` | `{"mac":"<node id>"}` releases a host's enrollment |
 | `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}` | Job history / one job with output |
-| `GET`/`PUT /api/v1/settings` (Default schedule) | `{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true,"blackout_dates":["2026-12-24"]}` |
-| `GET`/`POST /api/v1/schedules` | Schedules with next run and host count / create `{"name","window_start","window_end","timezone","enabled","blackout_dates"}` |
-| `PUT`/`DELETE /api/v1/schedules/{id}` | Update / delete (hosts move to Default; Default cannot be deleted) |
-| `PUT /api/v1/schedules/{id}/order` | `{"nodes":["<id>",...]}` patch order, first patched first |
-| `GET /api/v1/window` / `POST /api/v1/window/run[?schedule=<id>]` | Window status / start a window now (one schedule or all hosts) |
+| `GET`/`POST /api/v1/schedules` | Schedules with next run and host count / create `{"name","kind":"hosts"\|"containers","window_start","window_end","timezone","enabled","blackout_dates"}` |
+| `PUT`/`DELETE /api/v1/schedules/{id}` | Update / delete. Hosts move to Default (host schedules) or back to `after_host` (container schedules). Default cannot be deleted. |
+| `PUT /api/v1/schedules/{id}/order` | `{"nodes":["<id>",…]}` patch order, first patched first |
+| `GET`/`PUT /api/v1/settings` | The Default schedule plus `paused` |
+| `GET`/`PUT /api/v1/containers/settings` | `{"cleanup":true,"include_stopped":true,"revive_stopped":false,"label_enable":false,"stop_timeout":300}` |
+| `GET /api/v1/window` | Running window, current host, next run |
+| `POST /api/v1/window/run[?schedule=<id>]` | Start a window now (one schedule or all hosts) |
 | `POST /api/v1/window/pause` | `{"paused":true\|false}` |
-| `GET`/`POST /api/v1/agents/update` | Agent rollout status / update all outdated agents, one at a time |
-| `GET /api/v1/setup?os=linux&group=` | Installer with a fresh one-time grant |
-| `POST /api/v1/nodes/revoke` | `{"mac":"<node-id>"}` removes a host's enrollment |
+| `GET`/`POST /api/v1/agents/update` | Agent rollout status / update all outdated agents |
+| `POST /api/v1/setup/token?group=` | Create a one-time install token |
+| `GET /api/v1/setup?os=linux&group=` | Installer (install token in `X-Setup-Token`, or admin bearer) |
 
----
+## Security model
 
-## 🛠️ Development
+- **Enrollment.** An install token is HMAC-signed, valid for 1 hour and
+  enrolls exactly one agent. The agent then holds its own JWT pair:
+  - refresh tokens are single-use, and reusing one revokes all tokens of that host;
+  - a host ID is never handed out twice while it is enrolled.
+- **Agent connections.** The WebSocket binds the node identity to the token. A
+  revoked host is disconnected and cannot reconnect.
+- **Jobs.** With `COMMAND_SIGNING_KEY`, every job is signed for one host and
+  expires after 15 minutes, and replays are refused. Agents ignore shell
+  scripts in jobs; they only run their fixed package-manager, reboot and Docker
+  steps.
+- **Agent updates.** CD signs the release manifest with a key only it holds.
+  Agents verify it against a key compiled into them and accept only newer builds.
+- **Dashboard.** Login with `ADMIN_TOKEN` gives an HttpOnly, Secure,
+  SameSite=Strict cookie. State-changing requests must be same-origin, and the
+  login is rate limited.
+- **Transport.** Agents require HTTPS with a trusted certificate, refuse
+  redirects, and the installer pins HTTPS (`--proto '=https'`).
 
-### Local Setup
+## Development
+
 ```bash
-# Run server
-cd server && go run ./cmd/rpatch-server/main.go
+# Server tests, lint (in Docker, as CI does)
+docker run --rm -v "$PWD:/src" -w /src/server golang:1.27.4 go test ./...
+docker run --rm -v "$PWD:/src" -w /src/server golangci/golangci-lint:latest golangci-lint run
 
-# Run agent
-cd agent && go run ./cmd/rpatch-agent
+# Database integration tests need a disposable PostgreSQL
+RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:5432/rpatch?sslmode=disable \
+  go test -tags integration -p 1 ./...
+
+# Agent
+docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.4 go test ./...
 ```
 
-### Testing & Quality
-We maintain a strict quality standard with **80% code coverage** enforcement.
+`e2e/run.sh` installs a real agent in a container against a real server.
+`docs/PLAN.md` holds the rollout plan and the completeness check.
 
-```bash
-# Run all tests
-go test ./... -cover
+## License
 
-# Run security scan
-gosec ./...
-```
-
----
-
-## 📄 License
 rpatch is released under the [MIT License](LICENSE).
-
