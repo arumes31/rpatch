@@ -299,13 +299,13 @@ function renderNodes() {
     const auto = el('input', { type: 'checkbox', 'aria-label': `Auto-reboot ${n.hostname}` });
     auto.checked = n.auto_reboot;
 
-    const excl = el('input', { type: 'checkbox', 'aria-label': `Exclude ${n.hostname}` });
+    const excl = el('input', { type: 'checkbox', 'aria-label': `Skip ${n.hostname} in patch windows` });
     excl.checked = n.excluded;
 
-    const slot = el('input', { type: 'number', min: '0', max: '10000', value: String(n.slot), 'aria-label': `Patch order slot of ${n.hostname}` });
     // Always send the row's current values, so one save cannot undo another.
-    const save = () => savePolicy(n, { auto_reboot: auto.checked, excluded: excl.checked, slot: parseInt(slot.value, 10) || 0 });
-    for (const input of [auto, excl, slot]) input.addEventListener('change', save);
+    // The patch order (slot) is set under Settings; send it unchanged.
+    const save = () => savePolicy(n, { auto_reboot: auto.checked, excluded: excl.checked, slot: n.slot });
+    for (const input of [auto, excl]) input.addEventListener('change', save);
     const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}` },
       ...schedules.map((s) => el('option', { value: String(s.id) }, s.name)));
     sched.value = String(n.schedule_id);
@@ -324,8 +324,7 @@ function renderNodes() {
       el('td', {}, el('div', { class: 'policy' },
         sched,
         el('label', { class: 'check' }, auto, 'auto-reboot'),
-        el('label', { class: 'check' }, excl, 'exclude'),
-        el('label', { class: 'check' }, 'slot', slot))),
+        el('label', { class: 'check', title: 'Patch windows skip this host; manual Check, Patch and Reboot still work' }, excl, 'skip in windows'))),
       el('td', {}, el('div', { class: 'actions' },
         iconButton('check', `Check ${n.hostname} for updates`, (e) => runAction(n, 'check_updates', e.currentTarget), busy || !n.online),
         iconButton('patch', `Patch ${n.hostname} now`, (e) => runAction(n, 'apply_updates', e.currentTarget), busy || !n.online),
