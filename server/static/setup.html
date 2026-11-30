@@ -44,19 +44,33 @@ const baseURL = "{{.BaseURL}}";
 const commandEl = document.getElementById('install-command');
 // Each command carries its own one-time install token (one host each).
 let tokenTimer;
+let tokenRequest = 0; // only the newest request may write the command
 async function updateCommand() {
   const groupEl = document.getElementById('group');
+  const expiryEl = document.getElementById('token-expiry');
   const group = groupEl.value.trim() || 'default';
+  const id = ++tokenRequest;
+  // Never leave an old (possibly used) token on screen while a new one loads.
+  commandEl.textContent = 'Creating an install token…';
+  expiryEl.textContent = '';
   if (!groupEl.checkValidity()) { commandEl.textContent = 'Invalid group name'; return; }
-  const res = await fetch(`/api/v1/setup/token?group=${encodeURIComponent(group)}`, { method: 'POST' });
-  if (res.status === 401) { location.href = '/login'; return; }
-  if (!res.ok) { commandEl.textContent = 'Could not create an install token'; return; }
-  const { token, expires_in: ttl } = await res.json();
+  let token, ttl;
+  try {
+    const res = await fetch(`/api/v1/setup/token?group=${encodeURIComponent(group)}`, { method: 'POST' });
+    if (id !== tokenRequest) return;
+    if (res.status === 401) { location.href = '/login'; return; }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    ({ token, expires_in: ttl } = await res.json());
+  } catch (err) {
+    if (id === tokenRequest) commandEl.textContent = 'Could not create an install token. Click New command to retry.';
+    return;
+  }
+  if (id !== tokenRequest) return;
   const url = `${baseURL}/api/v1/setup?group=${encodeURIComponent(group)}&os=linux`;
   const curl = baseURL.startsWith('https://') ? "curl --proto '=https' --tlsv1.2 -fsS" : 'curl -fsS';
   commandEl.textContent = `${curl} -H "X-Setup-Token: ${token}" "${url}" | sh`;
   const until = new Date(Date.now() + ttl * 1000);
-  document.getElementById('token-expiry').textContent = `One host, valid until ${until.toLocaleTimeString()}.`;
+  expiryEl.textContent = `One host, valid until ${until.toLocaleTimeString()}.`;
 }
 document.getElementById('group').addEventListener('input', () => { clearTimeout(tokenTimer); tokenTimer = setTimeout(updateCommand, 400); });
 document.getElementById('new-token').addEventListener('click', updateCommand);
