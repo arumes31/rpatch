@@ -20,23 +20,30 @@
   src: url('../fonts/jetbrains-mono-700.ttf') format('truetype');
 }
 @font-face {
-  font-family: 'Quicksand';
-  font-style: normal;
-  font-weight: 300;
-  font-display: swap;
-  src: url('../fonts/quicksand-300.ttf') format('truetype');
-}
-@font-face {
-  font-family: 'Quicksand';
+  font-family: 'Barlow Semi Condensed';
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('../fonts/quicksand-400.ttf') format('truetype');
+  src: url('../fonts/barlow-semi-condensed-400.ttf') format('truetype');
 }
 @font-face {
-  font-family: 'Quicksand';
+  font-family: 'Barlow Semi Condensed';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('../fonts/barlow-semi-condensed-500.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow Semi Condensed';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('../fonts/barlow-semi-condensed-600.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow Semi Condensed';
   font-style: normal;
   font-weight: 700;
   font-display: swap;
-  src: url('../fonts/quicksand-700.ttf') format('truetype');
+  src: url('../fonts/barlow-semi-condensed-700.ttf') format('truetype');
 }
