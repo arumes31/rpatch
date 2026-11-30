@@ -3,6 +3,7 @@ package updater
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -138,5 +139,29 @@ func TestAptRecoversInterruptedDpkg(t *testing.T) {
 	}
 	if !strings.Contains(live.String(), "dpkg was interrupted") {
 		t.Fatalf("output not streamed: %q", live.String())
+	}
+}
+
+func TestAptPreFlightCleansCacheWhenLow(t *testing.T) {
+	oldExec, oldStat, oldDisk := execCommandContext, statFunc, checkDiskSpaceFunc
+	t.Cleanup(func() { execCommandContext, statFunc, checkDiskSpaceFunc = oldExec, oldStat, oldDisk })
+	statFunc = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	cleaned := false
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		cleaned = cleaned || (name == "apt-get" && arg[len(arg)-1] == "clean")
+		return exec.CommandContext(ctx, "true")
+	}
+	checkDiskSpaceFunc = func(string, uint64) error {
+		if !cleaned {
+			return errors.New("insufficient disk space")
+		}
+		return nil
+	}
+	if err := (&AptManager{}).PreFlightCheck(context.Background()); err != nil || !cleaned {
+		t.Fatalf("err=%v cleaned=%v", err, cleaned)
+	}
+	checkDiskSpaceFunc = func(string, uint64) error { return errors.New("insufficient disk space") }
+	if err := (&AptManager{}).PreFlightCheck(context.Background()); err == nil {
+		t.Fatal("still-full disk passed pre-flight")
 	}
 }
