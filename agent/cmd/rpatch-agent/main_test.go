@@ -158,6 +158,42 @@ func TestSessionRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSessionDetectsSilentController: a controller that stops answering
+// (rebooted host, connection never closed) must end the session.
+func TestSessionDetectsSilentController(t *testing.T) {
+	useTempResults(t)
+	old := readTimeout
+	t.Cleanup(func() { readTimeout = old })
+	readTimeout = 300 * time.Millisecond
+	release := make(chan struct{})
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		<-release // never reads, so never answers pings or sends anything
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	defer close(release)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	done := make(chan error, 1)
+	go func() { done <- runSession(context.Background(), conn, "node-1", &mockPM{}) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("session ended without an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("silent controller not detected")
+	}
+}
+
 func TestExecuteCommand(t *testing.T) {
 	// An earlier test's job may still run its deferred cleanup after its
 	// result was queued; wait for it, or these jobs are rejected as busy.
