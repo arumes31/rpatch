@@ -281,6 +281,7 @@ else
 fi
 
 echo "5. Installing rpatch-uninstall..."
+mkdir -p /usr/local/sbin
 cat > /usr/local/sbin/rpatch-uninstall <<'UNINSTALL'
 #!/bin/sh
 # Removes the rpatch agent from this host. Also remove the host in rpatch
