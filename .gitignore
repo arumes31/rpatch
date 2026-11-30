@@ -34,3 +34,6 @@ graphify-out/
 # Documentation (synced to DocDR, not tracked in git)
 docs/
 
+
+# Claude Code subagent worktrees
+.claude/worktrees/

@@ -36,7 +36,7 @@ func TestHandleSetup(t *testing.T) {
 		{
 			name:           "Defaults",
 			query:          "",
-			expectedInBody: []string{"RPATCH_GROUP='default'", "#!/bin/sh", "rpatch-agent --enroll", "systemctl enable", "rc-update add"},
+			expectedInBody: []string{"RPATCH_GROUP='default'", "#!/bin/sh", "rpatch-agent --enroll", "systemctl enable", "rc-update add", "rpatch-agent --verify", "/usr/local/sbin/rpatch-uninstall"},
 			expectedStatus: http.StatusOK,
 		},
 		{
@@ -54,8 +54,7 @@ func TestHandleSetup(t *testing.T) {
 		{
 			name:           "Windows",
 			query:          "group=win&os=windows",
-			expectedInBody: []string{"$Group = 'win'", "Windows"},
-			expectedStatus: http.StatusOK,
+			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:           "Invalid group name",
