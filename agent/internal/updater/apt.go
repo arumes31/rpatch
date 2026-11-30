@@ -120,7 +120,13 @@ func (m *AptManager) RebootRequired() bool {
 func (m *AptManager) PreFlightCheck(ctx context.Context) error {
 	// Downloads land in /var/cache/apt; a new kernel and initramfs in /boot.
 	if err := checkDiskSpaceFunc("/var/cache/apt", 1024*1024*1024); err != nil {
-		return fmt.Errorf("/var/cache/apt: %w", err)
+		// Old downloaded .debs often fill a small disk; drop them and retry.
+		if cerr := execCommandContext(ctx, "apt-get", append(lockWait, "clean")...).Run(); cerr != nil {
+			return fmt.Errorf("/var/cache/apt: %w (apt-get clean: %v)", err, cerr)
+		}
+		if err := checkDiskSpaceFunc("/var/cache/apt", 1024*1024*1024); err != nil {
+			return fmt.Errorf("/var/cache/apt: %w (after apt-get clean)", err)
+		}
 	}
 	if _, err := statFunc("/boot"); err == nil {
 		if err := checkDiskSpaceFunc("/boot", 150*1024*1024); err != nil {
