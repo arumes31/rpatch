@@ -337,6 +337,9 @@ var (
 // refresh token lifetime (7 days) would lose its enrollment.
 var sessionLifetime = 12 * time.Hour
 
+// readTimeout covers three 30s heartbeat pings without a pong.
+var readTimeout = 90 * time.Second
+
 func connectOnce(ctx context.Context, serverURL, nodeID string, pm updater.PackageManager) error {
 	tokens, err := loadTokensFunc()
 	if err != nil || tokens == nil {
@@ -380,6 +383,11 @@ func connectOnce(ctx context.Context, serverURL, nodeID string, pm updater.Packa
 // runSession reads commands in a goroutine and does all writes itself:
 // gorilla/websocket allows only one concurrent writer.
 func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm updater.PackageManager) error {
+	// A controller that vanished without closing (host reboot behind NAT)
+	// leaves writes succeeding for ~15 min; pings plus a read deadline
+	// notice it within readTimeout. The server answers pings automatically.
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(readTimeout)) })
 	readErr := make(chan error, 1)
 	go func() {
 		for {
@@ -388,6 +396,7 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 				readErr <- err
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 			if wsMsg.Type == MsgTypeAck {
 				var ack struct {
 					JobID string `json:"job_id"`
@@ -460,7 +469,9 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 			return errReconnect
 		case <-ticker.C:
 			markAlive()
-			err = sendHeartbeat()
+			if err = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err == nil {
+				err = sendHeartbeat()
+			}
 		case <-progressTicker.C:
 			if data, ok := progress.take(); ok {
 				if err = write(MsgTypeProgress, data); err != nil {
