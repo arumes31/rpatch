@@ -91,7 +91,13 @@ func TestNodePolicyScheduleOnly(t *testing.T) {
 		return db.Schedule{ID: 2}, nil
 	}
 	moved := 0
-	setNodeSchedule = func(_ string, id int) error { moved = id; return nil }
+	setNodeSchedule = func(_ string, id int) error {
+		if id != 2 {
+			return sql.ErrNoRows
+		}
+		moved = id
+		return nil
+	}
 	mux := scheduleMux()
 	do := func(body string) int {
 		rr := httptest.NewRecorder()

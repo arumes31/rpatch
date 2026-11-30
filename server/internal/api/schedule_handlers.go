@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/server/internal/db"
 	"github.com/arumes31/rpatch/server/internal/patching"
@@ -42,7 +43,7 @@ func validateSchedule(s *db.Schedule, needName bool) string {
 		return "window_start and window_end must be HH:MM with end after start, timezone an IANA name"
 	}
 	s.Name = strings.TrimSpace(s.Name)
-	if (needName && s.Name == "") || len(s.Name) > 64 || !validDisplayName(s.Name) {
+	if (needName && s.Name == "") || utf8.RuneCountInString(s.Name) > 64 || !validDisplayName(s.Name) {
 		return "name must be 1 to 64 printable characters"
 	}
 	if len(s.BlackoutDates) > 366 {

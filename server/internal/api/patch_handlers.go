@@ -174,9 +174,20 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
 	}
+	// The schedule move goes first: it checks the schedule inside the same
+	// UPDATE, so an unknown or just deleted schedule changes nothing.
 	if req.ScheduleID != nil {
-		if _, serr := getSchedule(*req.ScheduleID); serr != nil {
-			http.Error(w, "Unknown schedule", http.StatusBadRequest)
+		switch serr := setNodeSchedule(r.PathValue("id"), *req.ScheduleID); {
+		case errors.Is(serr, sql.ErrNoRows):
+			if _, gerr := getSchedule(*req.ScheduleID); errors.Is(gerr, sql.ErrNoRows) {
+				http.Error(w, "Unknown schedule", http.StatusBadRequest)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		case serr != nil:
+			log.Printf("Saving schedule failed: %v", serr)
+			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -189,9 +200,6 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil && req.DisplayName != nil {
 		err = setDisplayName(r.PathValue("id"), strings.TrimSpace(*req.DisplayName))
-	}
-	if err == nil && req.ScheduleID != nil {
-		err = setNodeSchedule(r.PathValue("id"), *req.ScheduleID)
 	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

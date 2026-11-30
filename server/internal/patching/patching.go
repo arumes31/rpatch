@@ -274,7 +274,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case id := <-s.runNow:
-				s.run(ctx, true, id)
+				s.run(ctx, true, id, "")
 			case <-ticker.C:
 				s.runDue(ctx)
 			}
@@ -304,9 +304,10 @@ func (s *Scheduler) runDue(ctx context.Context) {
 	}
 	for _, w := range list {
 		sch, date := w.sch, w.date
+		started := now()
 		// An aborted window (no schedule or node list) is retried on the
 		// next tick instead of being recorded as done.
-		if s.run(ctx, false, sch.ID) {
+		if s.run(ctx, false, sch.ID, date) {
 			if err := db.MarkScheduleDone(sch.ID, date); err != nil {
 				log.Printf("Recording window %s of %q failed: %v", date, sch.Name, err)
 			}
@@ -314,6 +315,42 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		s.reportOpenedAndClosed(started, now())
+	}
+}
+
+// reportOpenedAndClosed sends window_missed for windows that opened and
+// closed while another window ran from 'from' to 'to'. Windows still open
+// are picked up by the next tick.
+func (s *Scheduler) reportOpenedAndClosed(from, to time.Time) {
+	schedules, err := db.ListSchedules()
+	if err != nil {
+		return
+	}
+	nodes, err := db.ListNodes()
+	if err != nil {
+		return
+	}
+	used := map[int]bool{}
+	for _, n := range nodes {
+		used[n.ScheduleID] = true
+	}
+	for _, sch := range schedules {
+		if !sch.Enabled || !used[sch.ID] {
+			continue
+		}
+		// The window of the day it would have opened on.
+		start, end, err := window(sch, from)
+		if err == nil && start.Before(from) {
+			start, end, err = window(sch, from.AddDate(0, 0, 1))
+		}
+		date := start.Format("2006-01-02")
+		if err != nil || start.Before(from) || !start.Before(to) || end.After(to) ||
+			(sch.LastRunDate != nil && *sch.LastRunDate == date) || slices.Contains(sch.BlackoutDates, date) {
+			continue
+		}
+		log.Printf("Window %q (%s): opened and closed while another window ran", sch.Name, date)
+		notify(webhooks.WebhookPayload{Event: "window_missed", Message: fmt.Sprintf("Patch window %q of %s was not started: it opened and closed while another window ran.", sch.Name, date)})
 	}
 }
 
@@ -533,7 +570,7 @@ func (s *Scheduler) setCurrent(running bool, host string) {
 // scheduleID 0) in slot order, one at a time. It reports whether the window
 // reached its end (all hosts handled, the window closed or the failure limit
 // stopped it).
-func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int) bool {
+func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDate string) bool {
 	if !s.reserve(ctx) {
 		return false
 	}
@@ -568,7 +605,8 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int) bool {
 	// A scheduled window may have waited for an agent rollout or another
 	// schedule's window: it only runs if the schedule still allows it
 	// (inside the window, enabled, no blackout date).
-	if _, ok := due(set, now()); !manual && !ok {
+	// The window must still be the one collected (not the next day's).
+	if date, ok := due(set, now()); !manual && (!ok || date != wantDate) {
 		log.Printf("Window %q: no longer due after waiting; not started", set.Name)
 		notify(webhooks.WebhookPayload{Event: "window_missed", Message: fmt.Sprintf("Patch window %q was not started: it ended or was disabled while another window or agent update ran.", set.Name)})
 		return false

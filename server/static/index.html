@@ -563,13 +563,14 @@ function renderOrder() {
 }
 
 async function moveHost(members, i, dir) {
+  const sched = editSchedule; // the user may switch schedules while this saves
   const ids = members.map((n) => n.id);
   [ids[i], ids[i + dir]] = [ids[i + dir], ids[i]];
-  const res = await api(`/api/v1/schedules/${editSchedule}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
+  const res = await api(`/api/v1/schedules/${sched}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
   if (!res.ok) { toast(`Saving the order failed: ${(await res.text()).trim()}`); return; }
   // Show the new order at once; the next refresh confirms it.
   const order = new Map(ids.map((id, k) => [id, (k + 1) * 10]));
-  for (const n of nodes) if (order.has(n.id)) { n.slot = order.get(n.id); n.schedule_id = editSchedule; }
+  for (const n of nodes) if (order.has(n.id)) { n.slot = order.get(n.id); n.schedule_id = sched; }
   nodes.sort((a, b) => a.slot - b.slot || a.hostname.localeCompare(b.hostname));
   renderOrder();
   renderWindow();
