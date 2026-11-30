@@ -28,8 +28,27 @@ type Node struct {
 	BootID         string     `json:"-"`
 	DisplayName    string     `json:"display_name"`
 	ScheduleID     int        `json:"schedule_id"`
+	// Container updates: after_host (default), schedule, check or off.
+	ContainerMode       string     `json:"container_mode"`
+	ContainerScheduleID *int       `json:"container_schedule_id"`
+	ContainersPending   int        `json:"containers_pending"` // -1 unknown
+	ContainersCheckedAt *time.Time `json:"containers_checked_at"`
+	ContainersUpdatedAt *time.Time `json:"containers_updated_at"`
 	// Metrics is the agent's last host report (disks, memory, load), or null.
 	Metrics json.RawMessage `json:"metrics"`
+}
+
+// IsContainerAction reports whether action checks or updates containers.
+func IsContainerAction(action string) bool {
+	return action == "check_containers" || action == "update_containers"
+}
+
+// HasDocker reports whether the node's agent reported a Docker daemon.
+func (n Node) HasDocker() bool {
+	var m struct {
+		Docker *struct{} `json:"docker"`
+	}
+	return json.Unmarshal(n.Metrics, &m) == nil && m.Docker != nil
 }
 
 // Job is one command sent to an agent.
@@ -50,8 +69,10 @@ type Job struct {
 // Schedule is a daily patch window. Every node belongs to one schedule;
 // DefaultSchedule cannot be deleted and holds new nodes.
 type Schedule struct {
-	ID          int     `json:"id"`
-	Name        string  `json:"name"`
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+	// Kind is "hosts" (patch windows) or "containers" (container updates).
+	Kind        string  `json:"kind"`
 	WindowStart string  `json:"window_start"` // HH:MM
 	WindowEnd   string  `json:"window_end"`   // HH:MM
 	Timezone    string  `json:"timezone"`
@@ -72,14 +93,16 @@ type Settings struct {
 
 const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_version,''), COALESCE(kernel_version,''),
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
-	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null'), schedule_id`
+	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null'), schedule_id,
+	container_mode, container_schedule_id, containers_pending, containers_checked_at, containers_updated_at`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
 	var metrics string
 	err := row.Scan(&n.ID, &n.Hostname, &n.OS, &n.OSVersion, &n.Kernel, &n.AgentVersion, &n.LastHeartbeat,
 		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID,
-		&n.DisplayName, &metrics, &n.ScheduleID)
+		&n.DisplayName, &metrics, &n.ScheduleID,
+		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt)
 	n.Metrics = json.RawMessage(metrics)
 	return n, err
 }
@@ -243,7 +266,7 @@ func FailJob(id, reason string) error {
 // RecordResult stores an agent's result for one of its own jobs and updates
 // the node. A successful reboot result only moves the job to "rebooting";
 // the job completes when the node returns with a new boot ID.
-func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending int) error {
+func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending, containersPending int) error {
 	if DB == nil {
 		return errNoDB
 	}
@@ -268,6 +291,17 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
+	}
+	if IsContainerAction(action) {
+		// Container jobs say nothing about packages or reboots.
+		if _, err := tx.Exec(`UPDATE nodes SET
+				containers_pending = CASE WHEN $2::int >= 0 THEN $2::int ELSE containers_pending END,
+				containers_checked_at = CASE WHEN $3::bool THEN CURRENT_TIMESTAMP ELSE containers_checked_at END,
+				containers_updated_at = CASE WHEN $3::bool AND $4::text = 'update_containers' THEN CURRENT_TIMESTAMP ELSE containers_updated_at END
+			WHERE mac_address = $1`, nodeID, containersPending, success, action); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if _, err := tx.Exec(`UPDATE nodes SET reboot_required = $2::bool,
 			pending_updates = CASE WHEN $3::int >= 0 THEN $3::int ELSE pending_updates END,
@@ -356,4 +390,3 @@ func ExpireJobs() error {
 		   OR (state = 'sent' AND created_at < CURRENT_TIMESTAMP - INTERVAL '2 hours')`)
 	return err
 }
-

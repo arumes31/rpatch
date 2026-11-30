@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,8 +210,6 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 	}
 	return rep, nil
 }
-
-var anonVolume = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // recreate replaces ct with a container from its image reference, keeping
 // its configuration, networks and volumes. The old container is renamed and

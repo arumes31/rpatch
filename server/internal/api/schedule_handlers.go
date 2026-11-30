@@ -17,13 +17,16 @@ import (
 
 // Test seams.
 var (
-	listSchedules    = db.ListSchedules
-	getSchedule      = db.GetSchedule
-	createSchedule   = db.CreateSchedule
-	saveSchedule     = db.SaveSchedule
-	deleteSchedule   = db.DeleteSchedule
-	setNodeSchedule  = db.SetNodeSchedule
-	setScheduleOrder = db.SetScheduleOrder
+	listSchedules         = db.ListSchedules
+	getSchedule           = db.GetSchedule
+	createSchedule        = db.CreateSchedule
+	saveSchedule          = db.SaveSchedule
+	deleteSchedule        = db.DeleteSchedule
+	setNodeSchedule       = db.SetNodeSchedule
+	setScheduleOrder      = db.SetScheduleOrder
+	setContainerPolicy    = db.SetContainerPolicy
+	getContainerSettings  = db.GetContainerSettings
+	saveContainerSettings = db.SaveContainerSettings
 )
 
 // ScheduleView is a schedule with its next start and host count.
@@ -93,6 +96,13 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, msg, http.StatusBadRequest)
 			return
 		}
+		if s.Kind == "" {
+			s.Kind = db.KindHosts
+		}
+		if s.Kind != db.KindHosts && s.Kind != db.KindContainers {
+			http.Error(w, "kind must be hosts or containers", http.StatusBadRequest)
+			return
+		}
 		id, err := createSchedule(s)
 		if err != nil {
 			scheduleSaveError(w, r, err)
@@ -114,6 +124,9 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 	hosts := map[int]int{}
 	for _, n := range nodes {
 		hosts[n.ScheduleID]++
+		if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
+			hosts[*n.ContainerScheduleID]++
+		}
 	}
 	out := make([]ScheduleView, 0, len(schedules))
 	for _, s := range schedules {
@@ -189,6 +202,32 @@ func HandleScheduleOrder(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("Saving patch order failed: %v", err)
 		http.Error(w, "Failed to save the order", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleContainerSettings reads (GET) or stores (PUT) the container update
+// options: cleanup, include_stopped, revive_stopped, label_enable and
+// stop_timeout (seconds, 1-3600).
+func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		c, err := getContainerSettings()
+		if err != nil {
+			http.Error(w, "Failed to read settings", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, c)
+		return
+	}
+	var c db.ContainerSettings
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&c); err != nil || c.StopTimeout < 1 || c.StopTimeout > 3600 {
+		http.Error(w, "stop_timeout must be 1 to 3600 seconds", http.StatusBadRequest)
+		return
+	}
+	if err := saveContainerSettings(c); err != nil {
+		log.Printf("Saving container settings failed: %v", err)
+		http.Error(w, "Failed to save settings", http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

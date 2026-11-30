@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,11 +23,15 @@ import (
 )
 
 // Actions an operator or the scheduler may start.
-var Actions = map[string]bool{"check_updates": true, "apply_updates": true, "reboot": true, "update_agent": true}
+var Actions = map[string]bool{"check_updates": true, "apply_updates": true, "reboot": true, "update_agent": true,
+	"check_containers": true, "update_containers": true}
 
 var (
 	ErrOffline = errors.New("node is offline")
 	ErrBusy    = errors.New("node already has a running job")
+	// ErrNoDocker: container jobs go only to agents that report Docker
+	// (older agents would fail the unknown action).
+	ErrNoDocker = errors.New("node has no Docker (or its agent is too old)")
 )
 
 // ControlHost is the hostname of the node that runs rpatch itself
@@ -88,11 +94,21 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	cmd := models.CommandPayload{Action: action}
+	if db.IsContainerAction(action) {
+		if !node.HasDocker() {
+			return "", ErrNoDocker
+		}
+		if cmd.Packages, err = containerOptions(); err != nil {
+			return "", err
+		}
+	}
 	id, err := db.CreateJob(nodeID, action, trigger, node.BootID)
 	if err != nil {
 		return "", err
 	}
-	if err := sendCommand(nodeID, models.CommandPayload{ID: id, Action: action}); err != nil {
+	cmd.ID = id
+	if err := sendCommand(nodeID, cmd); err != nil {
 		_ = db.FailJob(id, "could not send to agent: "+err.Error())
 		return id, err
 	}
@@ -131,6 +147,9 @@ type Result struct {
 	Error        string `json:"error"`
 	RebootNeeded bool   `json:"reboot_needed"`
 	Pending      int    `json:"pending"`
+	// Container jobs (absent from older agents).
+	ContainersPending int `json:"containers_pending"`
+	ContainersUpdated int `json:"containers_updated"`
 }
 
 // HandleResult stores a result reported by nodeID and reports whether the
@@ -147,7 +166,7 @@ func HandleResult(nodeID string, r Result) bool {
 		log.Printf("Loading job %q failed: %v", r.JobID, err) // #nosec G706 -- %q escapes control characters.
 		return false
 	}
-	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, r.Output, r.RebootNeeded, r.Pending); err != nil {
+	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, r.Output, r.RebootNeeded, r.Pending, containersPending(r)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return true // already completed
 		}
@@ -158,6 +177,91 @@ func HandleResult(nodeID string, r Result) bool {
 		notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: %s", job.Action, job.Hostname, r.Error), JobID: r.JobID, NodeMac: nodeID})
 	}
 	return true
+}
+
+func containersPending(r Result) int {
+	if r.Success && db.IsContainerAction(r.Action) {
+		return r.ContainersPending
+	}
+	return -1
+}
+
+// containerOptions encodes the container settings as "key=value" entries
+// for the signed Packages field of a container command (see the agent's
+// containers.ParseOptions).
+func containerOptions() ([]string, error) {
+	c, err := db.GetContainerSettings()
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"cleanup=" + strconv.FormatBool(c.Cleanup),
+		"include_stopped=" + strconv.FormatBool(c.IncludeStopped),
+		"revive_stopped=" + strconv.FormatBool(c.ReviveStopped),
+		"label_enable=" + strconv.FormatBool(c.LabelEnable),
+		"stop_timeout=" + strconv.Itoa(c.StopTimeout),
+	}, nil
+}
+
+const (
+	containerTimeout = 95 * time.Minute
+	containerCheck   = 35 * time.Minute
+	// After a container step changed something (it may have restarted the
+	// reverse proxy agents connect through), an offline host gets this long
+	// to come back before the window skips it.
+	containerReconnect = 3 * time.Minute
+)
+
+// dockerStartWait is how long to wait before retrying a container job that
+// found no Docker daemon yet (right after a reboot).
+var dockerStartWait = time.Minute
+
+var updatedRe = regexp.MustCompile(`(\d+) updated, (\d+) failed`)
+
+// containerStep runs a container job on n and waits for it. It returns the
+// number of updated containers and an error text for the summary; err is
+// set only when ctx ended. Container failures never count toward the
+// window's failure stop or retry.
+func containerStep(ctx context.Context, n db.Node, action string) (int, string, error) {
+	timeout := containerTimeout
+	if action == "check_containers" {
+		timeout = containerCheck
+	}
+	job, err := waitForJob(ctx, n, action, timeout)
+	if err != nil {
+		return 0, "", err
+	}
+	if job.State != "ok" && strings.Contains(job.Error+job.Output, "listing containers") {
+		log.Printf("Window: Docker on %s not ready; retrying %s once", n.Hostname, action)
+		select {
+		case <-ctx.Done():
+			return 0, "", ctx.Err()
+		case <-time.After(dockerStartWait):
+		}
+		if job, err = waitForJob(ctx, n, action, timeout); err != nil {
+			return 0, "", err
+		}
+	}
+	updated := 0
+	if m := updatedRe.FindStringSubmatch(job.Output); m != nil {
+		updated, _ = strconv.Atoi(m[1])
+	}
+	if job.State != "ok" {
+		return updated, job.Error, nil
+	}
+	return updated, "", nil
+}
+
+// awaitReconnect waits up to containerReconnect for n to come back online.
+func awaitReconnect(ctx context.Context, n db.Node) {
+	deadline := now().Add(containerReconnect)
+	for !isOnline(n.ID) && now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 // HandleHeartbeat completes pending reboots of a node that came back.
@@ -220,6 +324,9 @@ func (s *Scheduler) Status() Status {
 	if nodes, err := db.ListNodes(); err == nil {
 		for _, n := range nodes {
 			used[n.ScheduleID] = true
+			if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
+				used[*n.ContainerScheduleID] = true
+			}
 		}
 	}
 	var first time.Time
@@ -334,6 +441,9 @@ func (s *Scheduler) reportOpenedAndClosed(from, to time.Time) {
 	used := map[int]bool{}
 	for _, n := range nodes {
 		used[n.ScheduleID] = true
+		if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
+			used[*n.ContainerScheduleID] = true
+		}
 	}
 	for _, sch := range schedules {
 		if !sch.Enabled || !used[sch.ID] {
@@ -594,7 +704,12 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	}
 	var nodes []db.Node
 	for _, n := range all {
-		if scheduleID == 0 || n.ScheduleID == scheduleID {
+		switch {
+		case set.Kind == db.KindContainers:
+			if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil && *n.ContainerScheduleID == scheduleID {
+				nodes = append(nodes, n)
+			}
+		case scheduleID == 0 || n.ScheduleID == scheduleID:
 			nodes = append(nodes, n)
 		}
 	}
@@ -624,6 +739,9 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		}
 	}
 	log.Printf("Window %q started (manual=%v) for %d nodes", set.Name, manual, len(nodes))
+	if set.Kind == db.KindContainers {
+		return s.runContainerWindow(ctx, set, nodes, end)
+	}
 
 	// The control host goes last; failed hosts get one retry before it.
 	var first []db.Node
@@ -641,6 +759,9 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	firstErr := map[string]string{}
 	var retry []db.Node
 	consecutiveFailures, stopReason := 0, ""
+	containerUpdates := map[string]int{}
+	var containerFailed []string
+	var lastContainerChange time.Time
 	record := func(n db.Node, kind, msg string, canRetry bool) {
 		name := n.Hostname
 		if firstErr[n.ID] != "" && (kind == "ok" || kind == "rebooted") {
@@ -693,12 +814,39 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				stopReason = "window ended"
 				return true
 			}
+			if !isOnline(n.ID) && now().Sub(lastContainerChange) < containerReconnect {
+				awaitReconnect(ctx, n)
+			}
 			s.setCurrent(true, n.Hostname)
 			kind, msg, err := patchNode(ctx, n, start)
 			if err != nil {
 				return false
 			}
 			record(n, kind, msg, canRetry)
+			if (kind != "ok" && kind != "rebooted") || !now().Before(end) {
+				continue
+			}
+			// Containers follow the host patch (and its reboot) by default.
+			fresh, gerr := db.GetNode(n.ID)
+			if gerr != nil || (fresh.ContainerMode != "after_host" && fresh.ContainerMode != "check") || (!fresh.HasDocker() && !n.HasDocker()) {
+				continue
+			}
+			action := "update_containers"
+			if fresh.ContainerMode == "check" {
+				action = "check_containers"
+			}
+			s.setCurrent(true, n.Hostname+" (containers)")
+			updated, cmsg, err := containerStep(ctx, fresh, action)
+			if err != nil {
+				return false
+			}
+			if updated > 0 {
+				containerUpdates[n.Hostname] = updated
+				lastContainerChange = now()
+			}
+			if cmsg != "" {
+				containerFailed = append(containerFailed, n.Hostname+": "+cmsg)
+			}
 		}
 		return true
 	}
@@ -744,6 +892,81 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	}
 	if len(recovered) > 0 {
 		msg += " Recovered on retry: " + strings.Join(recovered, ", ") + "."
+	}
+	msg += containerSummary(containerUpdates, containerFailed)
+	log.Print(msg)
+	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
+	return true
+}
+
+// containerSummary is the container part of a window summary.
+func containerSummary(updates map[string]int, failed []string) string {
+	out := ""
+	if len(updates) > 0 {
+		total := 0
+		var hosts []string
+		for h, n := range updates {
+			total += n
+			hosts = append(hosts, fmt.Sprintf("%s (%d)", h, n))
+		}
+		slices.Sort(hosts)
+		out += fmt.Sprintf(" Containers: %d updated on %s.", total, strings.Join(hosts, ", "))
+	}
+	if len(failed) > 0 {
+		out += " Container failures: " + strings.Join(failed, "; ") + "."
+	}
+	return out
+}
+
+// runContainerWindow updates the containers of the hosts on a container
+// schedule, one host at a time. Container failures never stop the window.
+func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nodes []db.Node, end time.Time) bool {
+	updates := map[string]int{}
+	var failed, skipped []string
+	stop := ""
+	var lastChange time.Time
+	for _, n := range nodes {
+		if stop == "" && (!s.waitWhilePaused(ctx, end) || now().After(end.Add(-10*time.Minute))) {
+			if ctx.Err() != nil {
+				return false
+			}
+			stop = "window ended"
+		}
+		if stop != "" {
+			skipped = append(skipped, n.Hostname+" ("+stop+")")
+			continue
+		}
+		if !isOnline(n.ID) && now().Sub(lastChange) < containerReconnect {
+			awaitReconnect(ctx, n)
+		}
+		switch {
+		case !isOnline(n.ID):
+			skipped = append(skipped, n.Hostname+" (offline)")
+			continue
+		case !n.HasDocker():
+			skipped = append(skipped, n.Hostname+" (no Docker)")
+			continue
+		}
+		s.setCurrent(true, n.Hostname+" (containers)")
+		updated, msg, err := containerStep(ctx, n, "update_containers")
+		if err != nil {
+			return false
+		}
+		if updated > 0 {
+			updates[n.Hostname] = updated
+			lastChange = now()
+		}
+		if msg != "" {
+			failed = append(failed, n.Hostname+": "+msg)
+		}
+	}
+	msg := fmt.Sprintf("Container window %q done: %d host(s).", set.Name, len(nodes)-len(skipped))
+	if len(updates) == 0 && len(failed) == 0 {
+		msg += " No container updates."
+	}
+	msg += containerSummary(updates, failed)
+	if len(skipped) > 0 {
+		msg += " Skipped: " + strings.Join(skipped, ", ") + "."
 	}
 	log.Print(msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})

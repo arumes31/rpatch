@@ -1,7 +1,6 @@
 package websocket
 
 import (
-	"unicode/utf8"
 	"encoding/json"
 	"errors"
 	"log"
@@ -9,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/server/internal/auth"
 	"github.com/arumes31/rpatch/server/internal/db"
@@ -21,7 +21,6 @@ import (
 )
 
 var jwtSecret []byte
-
 
 // maxProgressOutput caps the live output stored for a running job.
 const maxProgressOutput = 16 << 10
