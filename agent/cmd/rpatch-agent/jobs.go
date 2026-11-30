@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arumes31/rpatch/agent/internal/containers"
 	"github.com/arumes31/rpatch/agent/internal/state"
 	"github.com/arumes31/rpatch/agent/internal/updater"
 )
@@ -29,6 +30,10 @@ type ResultPayload struct {
 	RebootNeeded bool   `json:"reboot_needed"`
 	// Pending is the number of upgradable packages after the job, -1 if unknown.
 	Pending int `json:"pending"`
+	// Container jobs: containers with a newer image after the job (-1 if
+	// unknown) and containers updated.
+	ContainersPending int `json:"containers_pending,omitempty"`
+	ContainersUpdated int `json:"containers_updated,omitempty"`
 }
 
 const (
@@ -56,6 +61,10 @@ func actionTimeout(action string) time.Duration {
 		return 90 * time.Minute
 	case "check_updates", "cleanup": // longer than apt's 15-minute lock wait
 		return 20 * time.Minute
+	case "update_containers": // one stop timeout per container plus pulls
+		return 90 * time.Minute
+	case "check_containers":
+		return 30 * time.Minute
 	default:
 		return 10 * time.Minute
 	}
@@ -180,6 +189,14 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 		ctx = updater.WithProgress(ctx, &progress)
 	}
 
+	if cmd.Action == "check_containers" || cmd.Action == "update_containers" {
+		r := containerJob(ctx, cmd)
+		log.Printf("Job %q (%s) finished. Success: %v. Error: %q", cmd.ID, cmd.Action, r.Success, r.Error)
+		if err := queueResult(r); err != nil {
+			log.Printf("Cannot store result for job %q: %v", cmd.ID, err)
+		}
+		return
+	}
 	res, err := runAction(ctx, pm, cmd)
 	if cmd.Action == "chaos_restart" {
 		return
@@ -223,6 +240,32 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	if cmd.Action == "update_agent" && r.Success {
 		afterDelivery("Restarting the updated agent", restartFunc)
 	}
+}
+
+// containerRunFunc is the container engine (a seam for tests).
+var containerRunFunc = containers.Run
+
+// containerJob checks or updates the host's Docker containers. Options come
+// from the signed command (see containers.ParseOptions).
+func containerJob(ctx context.Context, cmd CommandPayload) ResultPayload {
+	r := ResultPayload{JobID: cmd.ID, Action: cmd.Action, Pending: -1, ContainersPending: -1}
+	rep, err := containerRunFunc(ctx, containers.ParseOptions(cmd.Packages, cmd.Action == "check_containers"))
+	if rep != nil {
+		r.Output = rep.String()
+		r.ContainersUpdated = rep.Updated
+		if err == nil {
+			r.ContainersPending = rep.Stale - rep.Updated
+		}
+	}
+	switch {
+	case err != nil:
+		r.Error = err.Error()
+	case rep.Failed > 0:
+		r.Error = fmt.Sprintf("%d container step(s) failed", rep.Failed)
+	default:
+		r.Success = true
+	}
+	return r
 }
 
 var restartFunc = func() error {
