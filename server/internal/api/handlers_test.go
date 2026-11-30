@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -326,5 +327,51 @@ func TestHandlersDisconnectedClient(t *testing.T) {
 				t.Fatal("handler did not attempt response")
 			}
 		})
+	}
+}
+
+// TestSetupInstallToken: the Add host page issues a one-time token, and a
+// host fetches the installer with it instead of the admin token.
+func TestSetupInstallToken(t *testing.T) {
+	setupHandlers(t)
+	t.Setenv("ADMIN_TOKEN", "admin-secret")
+	t.Setenv("BASE_URL", "https://patch.example.com")
+
+	rr := httptest.NewRecorder()
+	HandleSetupToken(rr, httptest.NewRequest(http.MethodPost, "/api/v1/setup/token?group=web", nil))
+	var got struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&got); rr.Code != http.StatusOK || err != nil || got.Token == "" {
+		t.Fatalf("issue token: %d %v", rr.Code, err)
+	}
+	nonce := strings.Split(got.Token, ".")[1]
+
+	fetch := func(group, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/setup?group="+group, nil)
+		if token != "" {
+			req.Header.Set(SetupTokenHeader, token)
+		}
+		rr := httptest.NewRecorder()
+		HandleSetupRoute(rr, req)
+		return rr
+	}
+	if rr := fetch("web", got.Token); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "RPATCH_NONCE='"+nonce+"'") {
+		t.Fatalf("installer with token: %d, nonce in script: %v", rr.Code, strings.Contains(rr.Body.String(), nonce))
+	}
+	if rr := fetch("db", got.Token); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("token for another group: %d", rr.Code)
+	}
+	if rr := fetch("web", "1.2.3"); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("forged token: %d", rr.Code)
+	}
+	if rr := fetch("web", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("no token, no admin auth: %d", rr.Code)
+	}
+	if rr := httptest.NewRecorder(); true {
+		HandleSetupToken(rr, httptest.NewRequest(http.MethodPost, "/api/v1/setup/token?group=bad%20group", nil))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("invalid group: %d", rr.Code)
+		}
 	}
 }

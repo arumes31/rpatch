@@ -175,7 +175,8 @@ func newMux() *http.ServeMux {
 	// API v1
 	mux.HandleFunc("/api/v1/nodes", api.AuthMiddleware(api.HandleNodes))
 	mux.HandleFunc("/api/v1/stats", api.AuthMiddleware(api.HandleStats))
-	mux.HandleFunc("/api/v1/setup", api.AuthMiddleware(api.HandleSetup))
+	mux.HandleFunc("/api/v1/setup", api.HandleSetupRoute)
+	mux.HandleFunc("/api/v1/setup/token", api.AuthMiddleware(api.HandleSetupToken))
 	mux.HandleFunc("/api/v1/nodes/revoke", api.AuthMiddleware(api.HandleRevokeEnrollment))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/action", api.AuthMiddleware(api.HandleNodeAction))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", api.AuthMiddleware(api.HandleNodePolicy))

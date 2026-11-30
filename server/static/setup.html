@@ -22,15 +22,17 @@
   <div class="panel" style="max-width: 900px">
     <div class="panel-head"><h2>Add a Linux host</h2></div>
     <div style="padding: 1rem">
-      <p class="muted" style="margin-top: 0">Works on Debian, Ubuntu and Alpine (systemd or OpenRC, amd64 or arm64). On the host, set
-        <span class="mono">RPATCH_ADMIN_TOKEN</span> to the admin token and run the command below as root (for example after <span class="mono">sudo -i</span>). Each run fetches a fresh one-time enrollment grant that is valid for 5 minutes. Re-running it on an enrolled host upgrades the agent.</p>
+      <p class="muted" style="margin-top: 0">Works on Debian, Ubuntu and Alpine (systemd or OpenRC, amd64 or arm64). Run the command below as root on the host (for example after <span class="mono">sudo -i</span>).
+        It contains a one-time install token for one host, valid for 1 hour; the admin token is not needed. After the host enrolls it uses its own agent token. Click <b>New command</b> for each further host.</p>
       <div class="field" style="max-width: 260px">
         <label for="group">Group</label>
         <input id="group" value="default" pattern="[A-Za-z0-9._-]+">
       </div>
-      <code class="cmd" id="install-command">curl --proto '=https' --tlsv1.2 -fsS -H "Authorization: Bearer $RPATCH_ADMIN_TOKEN" "{{.BaseURL}}/api/v1/setup?group=default&amp;os=linux" | sh</code>
+      <code class="cmd" id="install-command">Creating an install token for {{.BaseURL}}…</code>
+      <p class="muted" id="token-expiry" role="status"></p>
       <p style="display: flex; gap: 0.75rem; align-items: center; margin-bottom: 0">
         <button id="copy" class="primary">Copy</button>
+        <button id="new-token">New command</button>
         <button id="verify">Wait for the host</button>
         <span class="muted" id="verify-text" role="status"></span>
       </p>
@@ -40,13 +42,38 @@
 <script>
 const baseURL = "{{.BaseURL}}";
 const commandEl = document.getElementById('install-command');
-function updateCommand() {
-  const group = document.getElementById('group').value.trim() || 'default';
+// Each command carries its own one-time install token (one host each).
+let tokenTimer;
+let tokenRequest = 0; // only the newest request may write the command
+async function updateCommand() {
+  const groupEl = document.getElementById('group');
+  const expiryEl = document.getElementById('token-expiry');
+  const group = groupEl.value.trim() || 'default';
+  const id = ++tokenRequest;
+  // Never leave an old (possibly used) token on screen while a new one loads.
+  commandEl.textContent = 'Creating an install token…';
+  expiryEl.textContent = '';
+  if (!groupEl.checkValidity()) { commandEl.textContent = 'Invalid group name'; return; }
+  let token, ttl;
+  try {
+    const res = await fetch(`/api/v1/setup/token?group=${encodeURIComponent(group)}`, { method: 'POST' });
+    if (id !== tokenRequest) return;
+    if (res.status === 401) { location.href = '/login'; return; }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    ({ token, expires_in: ttl } = await res.json());
+  } catch (err) {
+    if (id === tokenRequest) commandEl.textContent = 'Could not create an install token. Click New command to retry.';
+    return;
+  }
+  if (id !== tokenRequest) return;
   const url = `${baseURL}/api/v1/setup?group=${encodeURIComponent(group)}&os=linux`;
   const curl = baseURL.startsWith('https://') ? "curl --proto '=https' --tlsv1.2 -fsS" : 'curl -fsS';
-  commandEl.textContent = `${curl} -H "Authorization: Bearer $RPATCH_ADMIN_TOKEN" "${url}" | sh`;
+  commandEl.textContent = `${curl} -H "X-Setup-Token: ${token}" "${url}" | sh`;
+  const until = new Date(Date.now() + ttl * 1000);
+  expiryEl.textContent = `One host, valid until ${until.toLocaleTimeString()}.`;
 }
-document.getElementById('group').addEventListener('input', updateCommand);
+document.getElementById('group').addEventListener('input', () => { clearTimeout(tokenTimer); tokenTimer = setTimeout(updateCommand, 400); });
+document.getElementById('new-token').addEventListener('click', updateCommand);
 updateCommand();
 
 document.getElementById('copy').addEventListener('click', async (e) => {
@@ -72,6 +99,7 @@ document.getElementById('verify').addEventListener('click', async (e) => {
     const fresh = (await list()).find((n) => n.online && !known.has(n.id));
     if (fresh) {
       text.textContent = `${fresh.hostname} is enrolled and online.`;
+      updateCommand(); // that token is used up
       btn.disabled = false;
       return;
     }

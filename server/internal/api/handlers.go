@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -77,6 +79,54 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// SetupTokenHeader carries a one-time install token from the Add host page.
+const SetupTokenHeader = "X-Setup-Token" // #nosec G101 -- a header name, not a credential.
+
+type setupNonceKey struct{}
+
+func groupParam(r *http.Request) string {
+	if g := r.URL.Query().Get("group"); g != "" {
+		return g
+	}
+	return "default"
+}
+
+// HandleSetupRoute serves the installer to the admin (Bearer token or UI
+// session) or to a host holding a one-time install token. The token's nonce
+// becomes the enrollment nonce, so each token enrolls one agent.
+func HandleSetupRoute(w http.ResponseWriter, r *http.Request) {
+	token := r.Header.Get(SetupTokenHeader)
+	if token == "" {
+		AuthMiddleware(HandleSetup)(w, r)
+		return
+	}
+	nonce, ok := auth.ValidateSetupToken(groupParam(r), token, time.Now())
+	if !ok {
+		http.Error(w, "Invalid or expired install token", http.StatusUnauthorized)
+		return
+	}
+	HandleSetup(w, r.WithContext(context.WithValue(r.Context(), setupNonceKey{}, nonce)))
+}
+
+// HandleSetupToken issues a one-time install token for the Add host page.
+func HandleSetupToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	group := groupParam(r)
+	if !isValidGroupName(group) {
+		http.Error(w, "Invalid group name", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"token":      auth.NewSetupToken(group, time.Now()),
+		"expires_in": int(auth.SetupTokenTTL.Seconds()),
+	})
+}
+
 func HandleSetup(w http.ResponseWriter, r *http.Request) {
 	group := r.URL.Query().Get("group")
 	if group == "" {
@@ -99,7 +149,10 @@ func HandleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	timestamp := time.Now().Format(time.RFC3339)
-	nonce := auth.NewRegistrationNonce()
+	nonce, _ := r.Context().Value(setupNonceKey{}).(string)
+	if nonce == "" {
+		nonce = auth.NewRegistrationNonce()
+	}
 	signature := auth.GenerateRegistrationSignature(group, timestamp, nonce)
 
 	var script string

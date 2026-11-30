@@ -75,7 +75,9 @@ func HandleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	// could take over an existing node. A reinstalled node must wait for the
 	// old enrollment to expire or have it revoked by an operator.
 	expiresAt := time.Now().Add(auth.RefreshTokenDuration)
-	switch err := db.EnrollNode(req.MAC, req.Nonce, t.Add(10*time.Minute), pair.RefreshToken, expiresAt); {
+	// The used nonce is kept past the install token lifetime: an install token
+	// can fetch fresh grants with the same nonce until it expires.
+	switch err := db.EnrollNode(req.MAC, req.Nonce, t.Add(auth.SetupTokenTTL+10*time.Minute), pair.RefreshToken, expiresAt); {
 	case errors.Is(err, db.ErrAlreadyEnrolled):
 		http.Error(w, "Node is already enrolled", http.StatusConflict)
 		return
