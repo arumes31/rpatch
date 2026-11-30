@@ -80,7 +80,7 @@ func isLoopbackHost(host string) bool {
 }
 
 // SetupTokenHeader carries a one-time install token from the Add host page.
-const SetupTokenHeader = "X-Setup-Token"
+const SetupTokenHeader = "X-Setup-Token" // #nosec G101 -- a header name, not a credential.
 
 type setupNonceKey struct{}
 

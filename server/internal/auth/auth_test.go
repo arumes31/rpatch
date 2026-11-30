@@ -161,13 +161,14 @@ func TestSetupToken(t *testing.T) {
 	if NewSetupToken("web", now) == tok {
 		t.Fatal("two tokens are identical; each host needs its own")
 	}
+	tampered := tok[:len(tok)-1] + map[bool]string{true: "1", false: "0"}[tok[len(tok)-1] == '0']
 	for name, c := range map[string]struct {
 		group, token string
 		at           time.Time
 	}{
 		"other group": {"db", tok, now},
 		"expired":     {"web", tok, now.Add(SetupTokenTTL + time.Second)},
-		"tampered":    {"web", tok[:len(tok)-1] + "0", now},
+		"tampered":    {"web", tampered, now},
 		"garbage":     {"web", "a.b", now},
 		"empty nonce": {"web", "1.." + tok[strings.LastIndex(tok, ".")+1:], now},
 	} {
