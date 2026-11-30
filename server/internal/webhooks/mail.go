@@ -22,6 +22,7 @@ import (
 var mailSubjects = map[string]string{
 	"window_summary": "rpatch: patch window summary",
 	"window_paused":  "rpatch: patch window stopped",
+	"window_missed":  "rpatch: patch window missed",
 }
 
 // mailTimeout bounds the whole SMTP exchange, so an unresponsive server

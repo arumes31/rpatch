@@ -21,11 +21,11 @@ func vienna(t *testing.T, s string) time.Time {
 }
 
 func TestDue(t *testing.T) {
-	set := db.Settings{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}
+	set := db.Schedule{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}
 	done := "2026-11-28"
 	cases := []struct {
 		name string
-		set  func(db.Settings) db.Settings
+		set  func(db.Schedule) db.Schedule
 		at   string
 		want bool
 	}{
@@ -33,9 +33,9 @@ func TestDue(t *testing.T) {
 		{"window start", nil, "2026-11-28 03:00", true},
 		{"inside", nil, "2026-11-28 05:29", true},
 		{"window end", nil, "2026-11-28 05:30", false},
-		{"already ran today", func(s db.Settings) db.Settings { s.LastRunDate = &done; return s }, "2026-11-28 04:00", false},
-		{"disabled", func(s db.Settings) db.Settings { s.Enabled = false; return s }, "2026-11-28 04:00", false},
-		{"bad timezone", func(s db.Settings) db.Settings { s.Timezone = "Mars/Base"; return s }, "2026-11-28 04:00", false},
+		{"already ran today", func(s db.Schedule) db.Schedule { s.LastRunDate = &done; return s }, "2026-11-28 04:00", false},
+		{"disabled", func(s db.Schedule) db.Schedule { s.Enabled = false; return s }, "2026-11-28 04:00", false},
+		{"bad timezone", func(s db.Schedule) db.Schedule { s.Timezone = "Mars/Base"; return s }, "2026-11-28 04:00", false},
 		// 03:30 Vienna is 02:30 UTC: the window must use local time.
 		{"utc clock", nil, "2026-11-28 03:30", true},
 	}
@@ -59,7 +59,7 @@ func TestDue(t *testing.T) {
 }
 
 func TestNextStart(t *testing.T) {
-	set := db.Settings{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}
+	set := db.Schedule{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}
 	for at, want := range map[string]string{
 		"2026-11-28 01:00": "2026-11-28 03:00",
 		"2026-11-28 04:00": "2026-11-28 03:00", // running now
@@ -109,7 +109,7 @@ func TestDispatchRejectsUnknownAndOffline(t *testing.T) {
 }
 
 func TestBlackoutDates(t *testing.T) {
-	set := db.Settings{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "UTC", Enabled: true, BlackoutDates: []string{"2026-12-24", "2026-12-25"}}
+	set := db.Schedule{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "UTC", Enabled: true, BlackoutDates: []string{"2026-12-24", "2026-12-25"}}
 	at := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
 	if _, ok := due(set, at); ok {
 		t.Fatal("window due on a blackout date")

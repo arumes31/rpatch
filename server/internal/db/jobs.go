@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 )
 
@@ -28,6 +27,7 @@ type Node struct {
 	Slot           int        `json:"slot"`
 	BootID         string     `json:"-"`
 	DisplayName    string     `json:"display_name"`
+	ScheduleID     int        `json:"schedule_id"`
 	// Metrics is the agent's last host report (disks, memory, load), or null.
 	Metrics json.RawMessage `json:"metrics"`
 }
@@ -47,8 +47,11 @@ type Job struct {
 	FinishedAt   *time.Time `json:"finished_at"`
 }
 
-// Settings holds the daily patch window.
-type Settings struct {
+// Schedule is a daily patch window. Every node belongs to one schedule;
+// DefaultSchedule cannot be deleted and holds new nodes.
+type Schedule struct {
+	ID          int     `json:"id"`
+	Name        string  `json:"name"`
 	WindowStart string  `json:"window_start"` // HH:MM
 	WindowEnd   string  `json:"window_end"`   // HH:MM
 	Timezone    string  `json:"timezone"`
@@ -56,19 +59,27 @@ type Settings struct {
 	LastRunDate *string `json:"last_run_date"`
 	// BlackoutDates are local dates (YYYY-MM-DD) without a window.
 	BlackoutDates []string `json:"blackout_dates"`
-	Paused        bool     `json:"paused"`
+}
+
+// DefaultSchedule is the schedule of new nodes.
+const DefaultSchedule = 1
+
+// Settings is the default schedule plus the global pause switch.
+type Settings struct {
+	Schedule
+	Paused bool `json:"paused"`
 }
 
 const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_version,''), COALESCE(kernel_version,''),
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
-	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null')`
+	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null'), schedule_id`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
 	var metrics string
 	err := row.Scan(&n.ID, &n.Hostname, &n.OS, &n.OSVersion, &n.Kernel, &n.AgentVersion, &n.LastHeartbeat,
 		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID,
-		&n.DisplayName, &metrics)
+		&n.DisplayName, &metrics, &n.ScheduleID)
 	n.Metrics = json.RawMessage(metrics)
 	return n, err
 }
@@ -346,38 +357,3 @@ func ExpireJobs() error {
 	return err
 }
 
-// GetSettings returns the patch window settings.
-func GetSettings() (Settings, error) {
-	if DB == nil {
-		return Settings{}, errNoDB
-	}
-	var s Settings
-	var blackout string
-	err := DB.QueryRow(`SELECT to_char(window_start,'HH24:MI'), to_char(window_end,'HH24:MI'), timezone, enabled,
-		to_char(last_run_date,'YYYY-MM-DD'), blackout_dates, paused FROM settings WHERE id = 1`).
-		Scan(&s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate, &blackout, &s.Paused)
-	s.BlackoutDates = []string{}
-	if blackout != "" {
-		s.BlackoutDates = strings.Split(blackout, ",")
-	}
-	return s, err
-}
-
-// SaveSettings stores the patch window settings (not last_run_date or paused).
-func SaveSettings(s Settings) error {
-	if DB == nil {
-		return errNoDB
-	}
-	_, err := DB.Exec(`UPDATE settings SET window_start = $1::time, window_end = $2::time, timezone = $3, enabled = $4,
-		blackout_dates = $5 WHERE id = 1`, s.WindowStart, s.WindowEnd, s.Timezone, s.Enabled, strings.Join(s.BlackoutDates, ","))
-	return err
-}
-
-// MarkWindowDone records that the window of the given local date completed.
-func MarkWindowDone(date string) error {
-	if DB == nil {
-		return errNoDB
-	}
-	_, err := DB.Exec(`UPDATE settings SET last_run_date = $1::date WHERE id = 1`, date)
-	return err
-}

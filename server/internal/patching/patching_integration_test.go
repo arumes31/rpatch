@@ -131,7 +131,7 @@ func TestWindowPatchesRebootsAndSkips(t *testing.T) {
 	}
 	installFake(t, f)
 
-	if !Default.run(context.Background(), true) {
+	if !Default.run(context.Background(), true, 0) {
 		t.Fatal("window did not complete")
 	}
 
@@ -152,13 +152,13 @@ func TestWindowPatchesRebootsAndSkips(t *testing.T) {
 
 	// The same window again (e.g. after the control plane rebooted itself):
 	// nothing is re-patched, the hosts count as done.
-	if err := db.SaveSettings(db.Settings{WindowStart: "00:00", WindowEnd: "23:59", Timezone: "UTC", Enabled: true}); err != nil {
+	if err := db.SaveSettings(db.Settings{Schedule: db.Schedule{WindowStart: "00:00", WindowEnd: "23:59", Timezone: "UTC", Enabled: true}}); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	f.sent = nil
 	f.mu.Unlock()
-	Default.run(context.Background(), false)
+	Default.run(context.Background(), false, db.DefaultSchedule)
 	if len(f.sent) != 0 {
 		t.Fatalf("resumed window re-sent commands: %v", f.sent)
 	}
@@ -175,7 +175,7 @@ func TestWindowStopsAfterTwoFailures(t *testing.T) {
 	}
 	installFake(t, f)
 
-	Default.run(context.Background(), true)
+	Default.run(context.Background(), true, 0)
 
 	if len(f.sent) != 2 {
 		t.Fatalf("window continued after two failures: %v", f.sent)
@@ -216,13 +216,14 @@ func TestDispatchBusyAndWaitTimeout(t *testing.T) {
 
 func TestSchedulerRunNow(t *testing.T) {
 	testDB(t)
+	enroll(t, "n1", "host", "boot", 1) // offline: skipped
 	f := &fakeFleet{online: map[string]bool{}}
 	installFake(t, f)
-	s := &Scheduler{runNow: make(chan struct{}, 1)}
+	s := &Scheduler{runNow: make(chan int, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.Start(ctx)
 	t.Cleanup(func() { cancel(); <-s.Done() })
-	if !s.RunNow() {
+	if !s.RunNow(0) {
 		t.Fatal("RunNow refused")
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -251,7 +252,7 @@ func TestRebootFailuresCountTowardsTheLimit(t *testing.T) {
 		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Error: "shutdown refused", Pending: -1})
 	}
 	installFake(t, f)
-	Default.run(context.Background(), true)
+	Default.run(context.Background(), true, 0)
 	if got := strings.Join(f.sent, ","); got != "r1:apply_updates,r1:reboot,r2:apply_updates,r2:reboot" {
 		t.Fatalf("window must stop after two failed reboots: %s", got)
 	}
@@ -312,7 +313,7 @@ func TestRetryPreflightSkipAndControlHostLast(t *testing.T) {
 		}
 	}
 	installFake(t, f)
-	if !Default.run(context.Background(), true) {
+	if !Default.run(context.Background(), true, 0) {
 		t.Fatal("window did not complete")
 	}
 	want := "a:apply_updates,b:apply_updates,c:apply_updates,a:apply_updates,ctl:apply_updates,ctl:apply_updates"
@@ -340,7 +341,7 @@ func TestPausedWindowWaits(t *testing.T) {
 		t.Fatalf("status: %+v", st)
 	}
 	finished := make(chan bool, 1)
-	go func() { finished <- Default.run(context.Background(), true) }()
+	go func() { finished <- Default.run(context.Background(), true, 0) }()
 	time.Sleep(150 * time.Millisecond)
 	f.mu.Lock()
 	sent := len(f.sent)
@@ -448,7 +449,7 @@ func TestFailedRetryDoesNotStopTheControlHost(t *testing.T) {
 		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
 	}
 	installFake(t, f)
-	Default.run(context.Background(), true)
+	Default.run(context.Background(), true, 0)
 	if got := strings.Join(f.sent, ","); got != "ok1:apply_updates,bad:apply_updates,bad:apply_updates,ctl:apply_updates" {
 		t.Fatalf("order: %s", got)
 	}
@@ -468,7 +469,7 @@ func TestWindowWaitsForAgentRollout(t *testing.T) {
 	rollout.Running = true
 	rolloutMu.Unlock()
 	finished := make(chan bool, 1)
-	go func() { finished <- Default.run(context.Background(), true) }()
+	go func() { finished <- Default.run(context.Background(), true, 0) }()
 	time.Sleep(100 * time.Millisecond)
 	if Default.isRunning() {
 		t.Fatal("window started during an agent rollout")
@@ -483,5 +484,77 @@ func TestWindowWaitsForAgentRollout(t *testing.T) {
 	case <-finished:
 	case <-time.After(5 * time.Second):
 		t.Fatal("window did not start after the rollout")
+	}
+}
+
+func TestSchedulesRunInTurnAndReportMissedWindow(t *testing.T) {
+	testDB(t)
+	for _, id := range []string{"n1", "n2", "n3"} {
+		enroll(t, id, "host-"+id, "boot", 10)
+	}
+	f := &fakeFleet{online: map[string]bool{"n1": true, "n2": true, "n3": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: 0})
+	}
+	installFake(t, f)
+
+	base := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	var clock sync.Mutex
+	offset := time.Duration(0)
+	oldNow, oldStarted, oldNotify := now, startedAt, notify
+	t.Cleanup(func() { now, startedAt, notify = oldNow, oldStarted, oldNotify })
+	now = func() time.Time { clock.Lock(); defer clock.Unlock(); return base.Add(offset) }
+	startedAt = base.Add(-time.Hour)
+	// The default window takes 45 minutes: "Short" closes meanwhile.
+	notify = func(p webhooks.WebhookPayload) {
+		if p.Event == "window_summary" && strings.Contains(p.Message, `"Default"`) {
+			clock.Lock()
+			offset = 45 * time.Minute
+			clock.Unlock()
+		}
+		oldNotify(p)
+	}
+
+	if err := db.SaveSettings(db.Settings{Schedule: db.Schedule{WindowStart: "00:00", WindowEnd: "23:59", Timezone: "UTC", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]int{}
+	for _, sch := range []db.Schedule{
+		{Name: "Late", WindowStart: "11:00", WindowEnd: "13:00", Timezone: "UTC", Enabled: true},
+		{Name: "Short", WindowStart: "11:30", WindowEnd: "12:30", Timezone: "UTC", Enabled: true},
+	} {
+		id, err := db.CreateSchedule(sch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[sch.Name] = id
+	}
+	if err := db.SetNodeSchedule("n2", ids["Late"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetNodeSchedule("n3", ids["Short"]); err != nil {
+		t.Fatal(err)
+	}
+
+	Default.runDue(context.Background())
+
+	if got := strings.Join(f.sent, ","); got != "n1:apply_updates,n2:apply_updates" {
+		t.Fatalf("commands sent: %s", got)
+	}
+	if msg := lastNote(f, "window_missed"); !strings.Contains(msg, `"Short"`) {
+		t.Fatalf("missed window not reported: %q", msg)
+	}
+	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, `"Late" done: 1 ok`) {
+		t.Fatalf("summary: %q", msg)
+	}
+	date := base.Format("2006-01-02")
+	for name, wantDone := range map[string]bool{"Late": true, "Short": false} {
+		s, _ := db.GetSchedule(ids[name])
+		if done := s.LastRunDate != nil && *s.LastRunDate == date; done != wantDone {
+			t.Errorf("%s done=%v, want %v", name, done, wantDone)
+		}
+	}
+	if s, _ := db.GetSettings(); s.LastRunDate == nil || *s.LastRunDate != date {
+		t.Errorf("default schedule not marked done: %+v", s)
 	}
 }

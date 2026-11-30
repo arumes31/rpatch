@@ -36,6 +36,7 @@
         <h2>Patch order</h2>
         <span class="muted" id="window-state"></span>
         <button id="pause-window">Pause window</button>
+        <select id="run-schedule" aria-label="Hosts for Run window now"><option value="">All hosts</option></select>
         <button id="run-window" class="primary">Run window now</button>
       </div>
       <div class="timeline" id="timeline"></div>
@@ -73,17 +74,25 @@
 
   <section id="tab-settings" class="hidden">
     <div class="panel">
-      <div class="panel-head"><h2>Daily patch window</h2></div>
+      <div class="panel-head">
+        <h2>Patch schedules</h2>
+        <label class="muted" for="s-schedule">Schedule</label>
+        <select id="s-schedule"></select>
+        <button id="s-new">New schedule</button>
+      </div>
       <form id="settings-form" class="form">
+        <label for="s-name">Name</label><input id="s-name" required maxlength="64">
         <label for="s-enabled">Enabled</label><input type="checkbox" id="s-enabled">
         <label for="s-start">Start</label><input type="time" id="s-start" required>
         <label for="s-end">End</label><input type="time" id="s-end" required>
         <label for="s-tz">Timezone</label><input id="s-tz" required placeholder="Europe/Vienna">
         <label for="s-blackout">Blackout dates</label><textarea id="s-blackout" rows="4" placeholder="2026-12-24&#10;2026-12-31" aria-describedby="blackout-help"></textarea>
         <span></span><span class="muted" id="blackout-help">One date (YYYY-MM-DD) per line; no window runs on these days.</span>
-        <span></span><button class="primary" type="submit">Save</button>
+        <span></span><span style="display: flex; gap: 0.5rem"><button class="primary" type="submit">Save</button><button type="button" id="s-delete">Delete schedule</button></span>
       </form>
-      <p class="muted" style="padding: 0 1rem 1rem; margin: 0">Hosts are patched one at a time in the order shown on the Fleet page (lower slot first). A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of the window. A host whose patch fails gets one retry at the end; the host running rpatch itself is always patched last.</p>
+      <div class="panel-head"><h2>Patch order</h2><span class="muted" id="order-help">First host is patched first. Move hosts to another schedule on the Fleet page.</span></div>
+      <ol class="order" id="s-order"></ol>
+      <p class="muted" style="padding: 0 1rem 1rem; margin: 0">Every host belongs to one schedule; new hosts join the default schedule. Windows of different schedules never run at the same time: a window that is due while another runs waits, and is reported as missed if it closes meanwhile. A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of a window. A host whose patch fails gets one retry at the end; the host running rpatch itself is patched last within its schedule. Pause applies to all schedules.</p>
     </div>
   </section>
 </main>
@@ -101,6 +110,8 @@ const ICONS = {
   patch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v3h16v-3"/></svg>',
   reboot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>',
   logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>',
+  up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 15 6-6 6 6"/></svg>',
+  down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>',
   rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13 7 4 4"/></svg>',
   sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
   moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>',
@@ -111,7 +122,10 @@ const STATUS = {
 };
 const JOBSTATE = { ok: 's-ok', failed: 's-bad', sent: 's-info s-run', rebooting: 's-info s-run' };
 const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update' };
-let nodes = [], windowInfo = {}, settings = null, stats = {};
+let nodes = [], windowInfo = {}, schedules = [], stats = {};
+let editSchedule = 1; // schedule shown in Settings; 0 = a new one
+const scheduleOf = (n) => schedules.find((s) => s.id === n.schedule_id);
+const windowText = (s) => `${s.window_start}–${s.window_end} ${s.timezone}`;
 const selected = new Set();
 const nameOf = (n) => n.display_name || n.hostname;
 
@@ -189,7 +203,9 @@ function iconButton(icon, label, onclick, disabled) {
 
 async function savePolicy(node, body) {
   const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
-  toast(res.ok ? `Saved ${body.display_name !== undefined ? 'name' : 'policy'} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
+  const what = body.display_name !== undefined ? 'name' : body.schedule_id !== undefined ? 'schedule' : 'policy';
+  toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
+  if (res.ok && what === 'schedule') loadSchedules();
   refresh();
 }
 
@@ -290,6 +306,10 @@ function renderNodes() {
     // Always send the row's current values, so one save cannot undo another.
     const save = () => savePolicy(n, { auto_reboot: auto.checked, excluded: excl.checked, slot: parseInt(slot.value, 10) || 0 });
     for (const input of [auto, excl, slot]) input.addEventListener('change', save);
+    const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}` },
+      ...schedules.map((s) => el('option', { value: String(s.id) }, s.name)));
+    sched.value = String(n.schedule_id);
+    sched.addEventListener('change', () => savePolicy(n, { schedule_id: parseInt(sched.value, 10) }));
 
     const logs = iconButton('logs', 'Job history', () => showLatestJob(n));
     tbody.append(el('tr', {},
@@ -302,6 +322,7 @@ function renderNodes() {
       el('td', { class: 'muted', title: fmtTime(n.last_heartbeat) }, ago(n.last_heartbeat)),
       el('td', { class: 'muted', title: fmtTime(n.last_patch_at) }, ago(n.last_patch_at)),
       el('td', {}, el('div', { class: 'policy' },
+        sched,
         el('label', { class: 'check' }, auto, 'auto-reboot'),
         el('label', { class: 'check' }, excl, 'exclude'),
         el('label', { class: 'check' }, 'slot', slot))),
@@ -338,17 +359,31 @@ function renderWindow() {
   } else if (windowInfo.running) {
     v.textContent = 'running';
     sub.textContent = windowInfo.current ? `now: ${windowInfo.current}` : 'starting';
-    state.textContent = windowInfo.current ? `Patching ${windowInfo.current}…` : 'Window starting…';
+    const where = windowInfo.schedule ? ` (${windowInfo.schedule})` : '';
+    state.textContent = (windowInfo.current ? `Patching ${windowInfo.current}…` : 'Window starting…') + where;
   } else if (windowInfo.next_run) {
     tickCountdown();
-    sub.textContent = 'next: ' + fmtTime(windowInfo.next_run);
-    state.textContent = settings ? `Daily ${settings.window_start}–${settings.window_end} ${settings.timezone}` : '';
+    sub.textContent = `next: ${windowInfo.next_schedule} · ${fmtTime(windowInfo.next_run)}`;
+    state.textContent = '';
   } else {
-    v.textContent = 'off'; sub.textContent = 'schedule disabled'; state.textContent = '';
+    v.textContent = 'off'; sub.textContent = 'no enabled schedule with hosts'; state.textContent = '';
   }
   const tl = document.getElementById('timeline');
   tl.replaceChildren();
-  for (const n of nodes) {
+  // One row per schedule that has hosts, in patch order.
+  for (const s of schedules) {
+    const members = nodes.filter((n) => n.schedule_id === s.id);
+    if (!members.length) continue;
+    const next = s.enabled ? (s.next_run ? 'next ' + fmtTime(s.next_run) : '') : 'disabled';
+    tl.append(el('div', { class: 'tl-head' }, el('b', {}, s.name), el('span', { class: 'muted' }, `${windowText(s)}${next ? ' · ' + next : ''}`)));
+    const row = el('div', { class: 'tl-row' });
+    tl.append(row);
+    renderSegments(row, members);
+  }
+}
+
+function renderSegments(tl, members) {
+  for (const n of members) {
     let color = 'var(--off)', note = 'waiting';
     if (n.excluded) { note = 'excluded'; }
     else if (!n.online && n.status !== 'rebooting') { note = 'offline'; color = 'var(--bad)'; }
@@ -383,11 +418,14 @@ async function refreshRollout() {
 
 async function refresh() {
   try {
-    const [nr, sr, wr] = await Promise.all([api('/api/v1/nodes'), api('/api/v1/stats'), api('/api/v1/window')]);
-    if (!nr.ok || !sr.ok || !wr.ok) throw new Error('API error');
+    const [nr, sr, wr, cr] = await Promise.all([api('/api/v1/nodes'), api('/api/v1/stats'), api('/api/v1/window'), api('/api/v1/schedules')]);
+    if (!nr.ok || !sr.ok || !wr.ok || !cr.ok) throw new Error('API error');
     nodes = await nr.json();
     windowInfo = await wr.json();
     stats = await sr.json();
+    schedules = await cr.json();
+    renderRunSchedules();
+    if (location.hash === '#settings') renderOrder();
     renderTiles();
     refreshRollout();
     renderNodes();
@@ -458,15 +496,83 @@ async function showLatestJob(node) {
   if (jobs.length) openJob(jobs[0].id); else toast(`No jobs for ${nameOf(node)} yet`);
 }
 
-async function loadSettings() {
-  const res = await api('/api/v1/settings');
+function renderRunSchedules() {
+  const sel = document.getElementById('run-schedule');
+  if (document.activeElement === sel) return;
+  const keep = sel.value;
+  sel.replaceChildren(el('option', { value: '' }, 'All hosts'),
+    ...schedules.filter((s) => s.hosts > 0).map((s) => el('option', { value: String(s.id) }, s.name)));
+  sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
+}
+
+async function loadSchedules() {
+  const res = await api('/api/v1/schedules');
   if (!res.ok) return;
-  settings = await res.json();
-  document.getElementById('s-enabled').checked = settings.enabled;
-  document.getElementById('s-start').value = settings.window_start;
-  document.getElementById('s-end').value = settings.window_end;
-  document.getElementById('s-tz').value = settings.timezone;
-  document.getElementById('s-blackout').value = (settings.blackout_dates || []).join('\n');
+  schedules = await res.json();
+  renderRunSchedules();
+  if (location.hash === '#settings') renderScheduleForm();
+}
+
+// renderScheduleForm fills Settings with the schedule being edited.
+function renderScheduleForm() {
+  if (editSchedule && !schedules.some((s) => s.id === editSchedule)) editSchedule = 1;
+  const sel = document.getElementById('s-schedule');
+  sel.replaceChildren(...schedules.map((s) => el('option', { value: String(s.id) }, `${s.name} (${s.hosts} host${s.hosts === 1 ? '' : 's'})`)));
+  if (!editSchedule) sel.append(el('option', { value: '0' }, 'New schedule'));
+  sel.value = String(editSchedule);
+  const s = schedules.find((x) => x.id === editSchedule) ||
+    { name: '', enabled: true, window_start: '22:00', window_end: '23:30', timezone: (schedules[0] || {}).timezone || 'Europe/Vienna', blackout_dates: [] };
+  document.getElementById('s-name').value = s.name;
+  document.getElementById('s-enabled').checked = s.enabled;
+  document.getElementById('s-start').value = s.window_start;
+  document.getElementById('s-end').value = s.window_end;
+  document.getElementById('s-tz').value = s.timezone;
+  document.getElementById('s-blackout').value = (s.blackout_dates || []).join('\n');
+  const del = document.getElementById('s-delete');
+  del.disabled = editSchedule === 1;
+  del.title = editSchedule === 1 ? 'The default schedule cannot be deleted' : '';
+  renderOrder();
+}
+
+// renderOrder lists the hosts of the edited schedule with move buttons.
+let orderKey = '';
+function renderOrder() {
+  const list = document.getElementById('s-order');
+  const members = nodes.filter((n) => n.schedule_id === editSchedule);
+  // Rebuild only on a change, so the periodic refresh never swaps a button
+  // out from under the pointer.
+  const key = editSchedule + '|' + members.map((n) => n.id + '=' + nameOf(n)).join(',');
+  if (key === orderKey) return;
+  orderKey = key;
+  const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.focus : null;
+  list.replaceChildren();
+  members.forEach((n, i) => {
+    const up = iconButton('up', `Move ${nameOf(n)} up`, () => moveHost(members, i, -1), i === 0);
+    const down = iconButton('down', `Move ${nameOf(n)} down`, () => moveHost(members, i, 1), i === members.length - 1);
+    up.dataset.focus = n.id + ':up'; down.dataset.focus = n.id + ':down';
+    list.append(el('li', {}, el('span', { class: 'mono muted' }, String(i + 1)), el('b', {}, nameOf(n)),
+      el('span', { class: 'muted' }, n.hostname !== nameOf(n) ? n.hostname : ''), el('span', { class: 'actions' }, up, down)));
+  });
+  if (!members.length) list.append(el('li', { class: 'muted' }, editSchedule ? 'No hosts on this schedule.' : 'Save the schedule, then assign hosts on the Fleet page.'));
+  if (focusedId) {
+    // Keep the keyboard on the moved host; at the top or bottom use its other button.
+    const [id, dir] = focusedId.split(/:(?=up$|down$)/);
+    const b = [dir, dir === 'up' ? 'down' : 'up'].map((d) => list.querySelector(`[data-focus="${CSS.escape(id + ':' + d)}"]`)).find((x) => x && !x.disabled);
+    if (b) b.focus();
+  }
+}
+
+async function moveHost(members, i, dir) {
+  const ids = members.map((n) => n.id);
+  [ids[i], ids[i + dir]] = [ids[i + dir], ids[i]];
+  const res = await api(`/api/v1/schedules/${editSchedule}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
+  if (!res.ok) { toast(`Saving the order failed: ${(await res.text()).trim()}`); return; }
+  // Show the new order at once; the next refresh confirms it.
+  const order = new Map(ids.map((id, k) => [id, (k + 1) * 10]));
+  for (const n of nodes) if (order.has(n.id)) { n.slot = order.get(n.id); n.schedule_id = editSchedule; }
+  nodes.sort((a, b) => a.slot - b.slot || a.hostname.localeCompare(b.hostname));
+  renderOrder();
+  renderWindow();
 }
 
 function showTab() {
@@ -477,7 +583,7 @@ function showTab() {
     if (t === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
   if (tab === 'jobs') loadJobs();
-  if (tab === 'settings') loadSettings();
+  if (tab === 'settings') loadSchedules();
 }
 
 document.getElementById('drawer-close').addEventListener('click', () => {
@@ -539,27 +645,51 @@ document.getElementById('logout').addEventListener('click', async () => {
 });
 document.getElementById('run-window').addEventListener('click', async (e) => {
   e.currentTarget.disabled = true;
-  const res = await api('/api/v1/window/run', { method: 'POST' });
+  const id = document.getElementById('run-schedule').value;
+  const res = await api('/api/v1/window/run' + (id ? `?schedule=${encodeURIComponent(id)}` : ''), { method: 'POST' });
   toast(res.ok ? 'Patch window started' : (await res.text()).trim());
   refresh();
+});
+document.getElementById('s-schedule').addEventListener('change', (e) => {
+  editSchedule = parseInt(e.target.value, 10);
+  renderScheduleForm();
+});
+document.getElementById('s-new').addEventListener('click', () => {
+  editSchedule = 0;
+  renderScheduleForm();
+  document.getElementById('s-name').focus();
+});
+document.getElementById('s-delete').addEventListener('click', async () => {
+  const s = schedules.find((x) => x.id === editSchedule);
+  if (!s || s.id === 1) return;
+  if (!confirm(`Delete schedule "${s.name}"? Its ${s.hosts} host(s) move to the default schedule.`)) return;
+  const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
+  toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
+  if (res.ok) { editSchedule = 1; await loadSchedules(); refresh(); }
 });
 document.getElementById('settings-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = {
+    name: document.getElementById('s-name').value.trim(),
     enabled: document.getElementById('s-enabled').checked,
     window_start: document.getElementById('s-start').value,
     window_end: document.getElementById('s-end').value,
     timezone: document.getElementById('s-tz').value.trim(),
     blackout_dates: document.getElementById('s-blackout').value.split(/[\s,]+/).filter(Boolean),
   };
-  const res = await api('/api/v1/settings', { method: 'PUT', body: JSON.stringify(body) });
-  toast(res.ok ? 'Settings saved' : (await res.text()).trim());
-  if (res.ok) { loadSettings(); refresh(); }
+  const res = editSchedule
+    ? await api(`/api/v1/schedules/${editSchedule}`, { method: 'PUT', body: JSON.stringify(body) })
+    : await api('/api/v1/schedules', { method: 'POST', body: JSON.stringify(body) });
+  toast(res.ok ? `Saved ${body.name}` : (await res.text()).trim());
+  if (!res.ok) return;
+  if (!editSchedule) editSchedule = (await res.json()).id;
+  await loadSchedules();
+  refresh();
 });
 window.addEventListener('hashchange', showTab);
 
 showTab();
-loadSettings().then(refresh);
+refresh();
 setInterval(refresh, 5000);
 setInterval(tickCountdown, 1000);
 </script>

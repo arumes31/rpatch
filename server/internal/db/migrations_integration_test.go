@@ -210,3 +210,41 @@ func TestMigrationsIncompatibleHistoricalRowFailsWithoutDataLoss(t *testing.T) {
 		t.Fatalf("version=%d dirty=%t err=%v", version, dirty, err)
 	}
 }
+
+func TestMigrationSchedulesKeepsWindowAndDefaults(t *testing.T) {
+	conn, m := migrationDatabase(t)
+	if err := m.Migrate(9); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`UPDATE settings SET window_start = '02:15', last_run_date = '2026-11-28', blackout_dates = '2026-12-24' WHERE id = 1;
+INSERT INTO nodes (hostname, mac_address) VALUES ('old-node', 'old-node')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	var start, last, blackout string
+	if err := conn.QueryRow(`SELECT to_char(window_start,'HH24:MI'), to_char(last_run_date,'YYYY-MM-DD'), blackout_dates FROM patch_schedules WHERE id = 1`).
+		Scan(&start, &last, &blackout); err != nil || start != "02:15" || last != "2026-11-28" || blackout != "2026-12-24" {
+		t.Fatalf("default schedule %s %s %s err=%v", start, last, blackout, err)
+	}
+	var id, sched int
+	if err := conn.QueryRow(`INSERT INTO patch_schedules (name) VALUES ('second') RETURNING id`).Scan(&id); err != nil || id != 2 {
+		t.Fatalf("new schedule id %d err=%v", id, err)
+	}
+	if _, err := conn.Exec(`UPDATE nodes SET schedule_id = $1 WHERE mac_address = 'old-node'`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`DELETE FROM patch_schedules WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(`SELECT schedule_id FROM nodes WHERE mac_address = 'old-node'`).Scan(&sched); err != nil || sched != 1 {
+		t.Fatalf("node falls back to schedule %d err=%v", sched, err)
+	}
+	if err := m.Migrate(9); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(`SELECT to_char(window_start,'HH24:MI') FROM settings WHERE id = 1`).Scan(&start); err != nil || start != "02:15" {
+		t.Fatalf("rollback window %s err=%v", start, err)
+	}
+}

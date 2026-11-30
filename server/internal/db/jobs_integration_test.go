@@ -118,7 +118,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if err := SaveSettings(s); err != nil {
 		t.Fatal(err)
 	}
-	if err := MarkWindowDone("2026-11-28"); err != nil {
+	if err := MarkScheduleDone(DefaultSchedule, "2026-11-28"); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ = GetSettings(); s.WindowStart != "02:15" || s.LastRunDate == nil || *s.LastRunDate != "2026-11-28" {

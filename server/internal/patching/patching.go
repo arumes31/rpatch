@@ -172,41 +172,78 @@ type Status struct {
 	Running bool   `json:"running"`
 	Paused  bool   `json:"paused"`
 	Current string `json:"current"`
-	NextRun string `json:"next_run"`
+	// Schedule names the running window ("" when idle).
+	Schedule string `json:"schedule"`
+	NextRun  string `json:"next_run"`
+	// NextSchedule names the schedule that starts at NextRun.
+	NextSchedule string `json:"next_schedule"`
 }
 
-// Scheduler runs the daily window.
+// Scheduler runs the daily windows of all schedules, one window and one
+// host at a time.
 type Scheduler struct {
-	mu      sync.Mutex
-	running bool
-	current string
-	runNow  chan struct{}
-	done    chan struct{}
+	mu       sync.Mutex
+	running  bool
+	current  string
+	schedule string
+	runNow   chan int // schedule ID, or 0 for all hosts
+	done     chan struct{}
 }
 
 // Default is the process-wide scheduler.
-var Default = &Scheduler{runNow: make(chan struct{}, 1)}
+var Default = &Scheduler{runNow: make(chan int, 1)}
 
-// Status reports whether a window is running and the next scheduled start.
+// NextRun returns the next start of an enabled schedule, or "".
+func NextRun(sch db.Schedule) string {
+	if !sch.Enabled {
+		return ""
+	}
+	next, err := nextStart(sch, now())
+	if err != nil {
+		return ""
+	}
+	return next.Format(time.RFC3339)
+}
+
+// Status reports whether a window is running and the next scheduled start
+// of any schedule that has hosts.
 func (s *Scheduler) Status() Status {
 	s.mu.Lock()
-	st := Status{Running: s.running, Current: s.current}
+	st := Status{Running: s.running, Current: s.current, Schedule: s.schedule}
 	s.mu.Unlock()
-	if set, err := db.GetSettings(); err == nil {
-		st.Paused = set.Paused
-		if set.Enabled {
-			if next, err := nextStart(set, now()); err == nil {
-				st.NextRun = next.Format(time.RFC3339)
-			}
+	st.Paused, _ = db.IsPaused()
+	schedules, err := db.ListSchedules()
+	if err != nil {
+		return st
+	}
+	used := map[int]bool{}
+	if nodes, err := db.ListNodes(); err == nil {
+		for _, n := range nodes {
+			used[n.ScheduleID] = true
+		}
+	}
+	var first time.Time
+	for _, sch := range schedules {
+		if !sch.Enabled || !used[sch.ID] {
+			continue
+		}
+		next, err := nextStart(sch, now())
+		if err != nil {
+			continue
+		}
+		if first.IsZero() || next.Before(first) {
+			first = next
+			st.NextRun, st.NextSchedule = next.Format(time.RFC3339), sch.Name
 		}
 	}
 	return st
 }
 
-// RunNow starts a window immediately (outside the schedule).
-func (s *Scheduler) RunNow() bool {
+// RunNow starts a window immediately (outside the schedule) for the hosts
+// of one schedule, or for all hosts when scheduleID is 0.
+func (s *Scheduler) RunNow(scheduleID int) bool {
 	select {
-	case s.runNow <- struct{}{}:
+	case s.runNow <- scheduleID:
 		return true
 	default:
 		return false
@@ -236,31 +273,55 @@ func (s *Scheduler) Start(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-s.runNow:
-				s.run(ctx, true)
+			case id := <-s.runNow:
+				s.run(ctx, true, id)
 			case <-ticker.C:
-				set, err := db.GetSettings()
-				if err != nil {
-					log.Printf("Reading settings failed: %v", err)
-					continue
-				}
-				// An aborted window (no settings or node list) is retried
-				// on the next tick instead of being recorded as done.
-				if date, ok := due(set, now()); ok && s.run(ctx, false) {
-					if err := db.MarkWindowDone(date); err != nil {
-						log.Printf("Recording window %s failed: %v", date, err)
-					}
-				}
+				s.runDue(ctx)
 			}
 		}
 	}()
+}
+
+// runDue runs the windows that are due now, one after the other. A window
+// that closes while another one runs is missed (and reported by run).
+func (s *Scheduler) runDue(ctx context.Context) {
+	schedules, err := db.ListSchedules()
+	if err != nil {
+		log.Printf("Reading schedules failed: %v", err)
+		return
+	}
+	// Collect first: a window that closes while an earlier one runs must be
+	// reported as missed by run, not silently skipped.
+	type dueWindow struct {
+		sch  db.Schedule
+		date string
+	}
+	var list []dueWindow
+	for _, sch := range schedules {
+		if date, ok := due(sch, now()); ok {
+			list = append(list, dueWindow{sch, date})
+		}
+	}
+	for _, w := range list {
+		sch, date := w.sch, w.date
+		// An aborted window (no schedule or node list) is retried on the
+		// next tick instead of being recorded as done.
+		if s.run(ctx, false, sch.ID) {
+			if err := db.MarkScheduleDone(sch.ID, date); err != nil {
+				log.Printf("Recording window %s of %q failed: %v", date, sch.Name, err)
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
 }
 
 // Done is closed when the goroutine started by Start has exited.
 func (s *Scheduler) Done() <-chan struct{} { return s.done }
 
 // window returns today's window [start, end) in the configured timezone.
-func window(set db.Settings, t time.Time) (start, end time.Time, err error) {
+func window(set db.Schedule, t time.Time) (start, end time.Time, err error) {
 	loc, err := time.LoadLocation(set.Timezone)
 	if err != nil {
 		return start, end, err
@@ -286,7 +347,7 @@ func window(set db.Settings, t time.Time) (start, end time.Time, err error) {
 }
 
 // due reports whether today's window should run now, and its date.
-func due(set db.Settings, t time.Time) (string, bool) {
+func due(set db.Schedule, t time.Time) (string, bool) {
 	start, end, err := window(set, t)
 	if err != nil || !set.Enabled {
 		return "", false
@@ -299,7 +360,7 @@ func due(set db.Settings, t time.Time) (string, bool) {
 }
 
 // nextStart returns the start of the next window, skipping blackout dates.
-func nextStart(set db.Settings, t time.Time) (time.Time, error) {
+func nextStart(set db.Schedule, t time.Time) (time.Time, error) {
 	loc, err := time.LoadLocation(set.Timezone)
 	if err != nil {
 		return time.Time{}, err
@@ -411,8 +472,8 @@ func patchNode(ctx context.Context, n db.Node, start time.Time) (kind, msg strin
 func (s *Scheduler) waitWhilePaused(ctx context.Context, end time.Time) bool {
 	logged := false
 	for {
-		set, err := db.GetSettings()
-		if err == nil && !set.Paused {
+		paused, err := db.IsPaused()
+		if err == nil && !paused {
 			return true
 		}
 		// A failed read keeps waiting: the window may be paused.
@@ -462,27 +523,54 @@ func (s *Scheduler) isRunning() bool {
 func (s *Scheduler) setCurrent(running bool, host string) {
 	s.mu.Lock()
 	s.running, s.current = running, host
+	if !running {
+		s.schedule = ""
+	}
 	s.mu.Unlock()
 }
 
-// run patches every node in slot order, one at a time. It reports whether
-// the window reached its end (all hosts handled, the window closed or the
-// failure limit stopped it).
-func (s *Scheduler) run(ctx context.Context, manual bool) bool {
+// run patches the nodes of a schedule (all nodes for a manual window with
+// scheduleID 0) in slot order, one at a time. It reports whether the window
+// reached its end (all hosts handled, the window closed or the failure limit
+// stopped it).
+func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int) bool {
 	if !s.reserve(ctx) {
 		return false
 	}
 	defer s.setCurrent(false, "")
 
-	set, err := db.GetSettings()
+	set := db.Schedule{Name: "all hosts"}
+	if scheduleID != 0 {
+		var err error
+		if set, err = db.GetSchedule(scheduleID); err != nil {
+			log.Printf("Window: cannot read schedule %d: %v", scheduleID, err)
+			return false
+		}
+	}
+	s.mu.Lock()
+	s.schedule = set.Name
+	s.mu.Unlock()
+	all, err := db.ListNodes()
 	if err != nil {
-		log.Printf("Window: cannot read settings: %v", err)
+		log.Printf("Window: cannot list nodes: %v", err)
 		return false
 	}
-	// A scheduled window may have waited for an agent rollout: it only runs
-	// if the schedule still allows it (enabled, no blackout date).
+	var nodes []db.Node
+	for _, n := range all {
+		if scheduleID == 0 || n.ScheduleID == scheduleID {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) == 0 {
+		log.Printf("Window %q: no hosts on this schedule", set.Name)
+		return true
+	}
+	// A scheduled window may have waited for an agent rollout or another
+	// schedule's window: it only runs if the schedule still allows it
+	// (inside the window, enabled, no blackout date).
 	if _, ok := due(set, now()); !manual && !ok {
-		log.Print("Window: no longer due after waiting; not started")
+		log.Printf("Window %q: no longer due after waiting; not started", set.Name)
+		notify(webhooks.WebhookPayload{Event: "window_missed", Message: fmt.Sprintf("Patch window %q was not started: it ended or was disabled while another window or agent update ran.", set.Name)})
 		return false
 	}
 	start, end, err := window(set, now())
@@ -497,12 +585,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 		case <-time.After(wait):
 		}
 	}
-	nodes, err := db.ListNodes()
-	if err != nil {
-		log.Printf("Window: cannot list nodes: %v", err)
-		return false
-	}
-	log.Printf("Window started (manual=%v) for %d nodes", manual, len(nodes))
+	log.Printf("Window %q started (manual=%v) for %d nodes", set.Name, manual, len(nodes))
 
 	// The control host goes last; failed hosts get one retry before it.
 	var first []db.Node
@@ -614,7 +697,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool) bool {
 		}
 	}
 
-	msg := fmt.Sprintf("Patch window done: %d ok, %d rebooted, %d failed, %d skipped.", len(ok), len(rebooted), len(failed), len(skipped))
+	msg := fmt.Sprintf("Patch window %q done: %d ok, %d rebooted, %d failed, %d skipped.", set.Name, len(ok), len(rebooted), len(failed), len(skipped))
 	if len(failed) > 0 {
 		msg += " Failed: " + strings.Join(failed, "; ") + "."
 	}

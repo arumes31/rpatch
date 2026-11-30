@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -165,15 +164,23 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 		Excluded    *bool   `json:"excluded"`
 		Slot        *int    `json:"slot"`
 		DisplayName *string `json:"display_name"`
+		ScheduleID  *int    `json:"schedule_id"`
 	}
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req)
-	nameOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && req.DisplayName != nil
+	// A body with only display_name and/or schedule_id keeps the policy.
+	extrasOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && (req.DisplayName != nil || req.ScheduleID != nil)
 	if err != nil || (req.Slot != nil && (*req.Slot < 0 || *req.Slot > 10000)) ||
-		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) {
+		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) || (req.ScheduleID != nil && *req.ScheduleID < 1) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
 	}
-	if !nameOnly {
+	if req.ScheduleID != nil {
+		if _, serr := getSchedule(*req.ScheduleID); serr != nil {
+			http.Error(w, "Unknown schedule", http.StatusBadRequest)
+			return
+		}
+	}
+	if !extrasOnly {
 		slot := 0
 		if req.Slot != nil {
 			slot = *req.Slot
@@ -182,6 +189,9 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil && req.DisplayName != nil {
 		err = setDisplayName(r.PathValue("id"), strings.TrimSpace(*req.DisplayName))
+	}
+	if err == nil && req.ScheduleID != nil {
+		err = setNodeSchedule(r.PathValue("id"), *req.ScheduleID)
 	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -238,28 +248,12 @@ func HandleSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid settings", http.StatusBadRequest)
 		return
 	}
-	start, err1 := time.Parse("15:04", s.WindowStart)
-	end, err2 := time.Parse("15:04", s.WindowEnd)
-	_, err3 := time.LoadLocation(s.Timezone)
-	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || !end.After(start) {
-		http.Error(w, "window_start and window_end must be HH:MM with end after start, timezone an IANA name", http.StatusBadRequest)
+	if msg := validateSchedule(&s.Schedule, false); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
 		return
-	}
-	if len(s.BlackoutDates) > 366 {
-		http.Error(w, "at most 366 blackout dates", http.StatusBadRequest)
-		return
-	}
-	for _, d := range s.BlackoutDates {
-		if _, err := time.Parse("2006-01-02", d); err != nil {
-			http.Error(w, "blackout_dates must be YYYY-MM-DD", http.StatusBadRequest)
-			return
-		}
-	}
-	if s.BlackoutDates == nil {
-		s.BlackoutDates = []string{}
 	}
 	if err := saveSettings(s); err != nil {
-		http.Error(w, "Failed to save settings", http.StatusInternalServerError)
+		scheduleSaveError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -270,9 +264,22 @@ func HandleWindowStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, patching.Default.Status())
 }
 
-// HandleWindowRun starts a patch window now.
+// HandleWindowRun starts a patch window now: for the hosts of one schedule
+// (?schedule=<id>) or for all hosts.
 func HandleWindowRun(w http.ResponseWriter, r *http.Request) {
-	if !patching.Default.RunNow() {
+	id := 0
+	if q := r.URL.Query().Get("schedule"); q != "" {
+		var err error
+		if id, err = strconv.Atoi(q); err != nil || id < 1 {
+			http.Error(w, "schedule must be a schedule id", http.StatusBadRequest)
+			return
+		}
+		if _, err := getSchedule(id); err != nil {
+			http.Error(w, "Unknown schedule", http.StatusNotFound)
+			return
+		}
+	}
+	if !patching.Default.RunNow(id) {
 		http.Error(w, "A window is already queued", http.StatusConflict)
 		return
 	}

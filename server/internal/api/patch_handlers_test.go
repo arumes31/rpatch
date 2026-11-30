@@ -183,7 +183,7 @@ func TestHandleSettingsGetAndWindow(t *testing.T) {
 	old := getSettings
 	t.Cleanup(func() { getSettings = old })
 	getSettings = func() (db.Settings, error) {
-		return db.Settings{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}, nil
+		return db.Settings{Schedule: db.Schedule{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}}, nil
 	}
 	rr := httptest.NewRecorder()
 	HandleSettings(rr, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
