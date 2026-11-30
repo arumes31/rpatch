@@ -63,7 +63,7 @@ label.check { display: inline-flex; gap: var(--s1); align-items: center; cursor:
 .tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: var(--s3) var(--s4); min-width: 0; }
 .tile .label { color: var(--muted); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; }
 .tile .value { font-family: var(--mono); font-size: var(--fs-2xl); line-height: 1.2; margin-top: var(--s1); }
-.tile .sub { color: var(--muted); font-size: var(--fs-sm); margin-top: var(--s1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .sub { color: var(--muted); font-size: var(--fs-sm); margin-top: var(--s1); }
 
 /* Panels */
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); margin-bottom: var(--s4); }
