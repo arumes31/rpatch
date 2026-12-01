@@ -854,7 +854,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				return false
 			}
 			record(n, kind, msg, canRetry)
-			if (kind != "ok" && kind != "rebooted") || !now().Before(end) {
+			if (kind != "ok" && kind != "rebooted") || now().After(end.Add(-10*time.Minute)) {
 				continue
 			}
 			// Containers follow the host patch (and its reboot) by default.

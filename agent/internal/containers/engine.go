@@ -2,6 +2,7 @@ package containers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -106,6 +107,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 	for _, it := range list {
 		ct, err := c.inspect(ctx, it.ID)
 		if err != nil {
+			rep.Failed++
 			rep.logf("inspect %.12s failed: %v", it.ID, err)
 			continue
 		}
@@ -160,11 +162,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		return rep, ctx.Err()
 	}
 
-	// Containers that share another container's network namespace are
-	// recreated after it, pointed at the new container.
-	sort.SliceStable(stale, func(i, j int) bool {
-		return !strings.HasPrefix(stale[i].networkMode(), "container:") && strings.HasPrefix(stale[j].networkMode(), "container:")
-	})
+	stale = parentsFirst(stale)
 	pending := map[string]bool{}
 	for _, ct := range stale {
 		pending[ct.ID] = true
@@ -175,19 +173,30 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
 		}
+		children := dependants(ct, all)
+		// A dependant that may not be recreated (opted out, auto-remove, ...)
+		// would be left on the old, removed namespace: keep the parent.
+		if blocked := blockedDependant(children, pending, o); blocked != "" {
+			rep.Failed++
+			rep.logf("update %s skipped: %s shares its network and cannot be recreated", ct.name(), blocked)
+			continue
+		}
 		newID, err := c.recreate(ctx, ct, o, parentOf[ct.ID])
-		if err != nil {
+		var cleanup *cleanupError
+		switch {
+		case errors.As(err, &cleanup):
+			rep.Failed++
+			rep.logf("updated %s (%s), but %v", ct.name(), ct.ref(), err)
+		case err != nil:
 			rep.Failed++
 			rep.logf("update %s failed: %v", ct.name(), err)
 			continue
+		default:
+			rep.logf("updated %s (%s)", ct.name(), ct.ref())
 		}
 		rep.Updated++
-		rep.logf("updated %s (%s)", ct.name(), ct.ref())
 		oldImages = append(oldImages, ct.Image)
-		for _, child := range all {
-			if m := child.networkMode(); m != "container:"+ct.ID && m != "container:"+ct.name() {
-				continue
-			}
+		for _, child := range children {
 			if pending[child.ID] {
 				parentOf[child.ID] = "container:" + newID
 				continue
@@ -211,6 +220,77 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		}
 	}
 	return rep, nil
+}
+
+// dependants returns the containers that share ct's network namespace.
+func dependants(ct container, all []container) []container {
+	var out []container
+	for _, child := range all {
+		if m := child.networkMode(); m == "container:"+ct.ID || m == "container:"+ct.name() {
+			out = append(out, child)
+		}
+	}
+	return out
+}
+
+// blockedDependant names a dependant that is not itself being updated and
+// may not be recreated, or returns "".
+func blockedDependant(children []container, pending map[string]bool, o Options) string {
+	for _, child := range children {
+		if pending[child.ID] {
+			continue
+		}
+		// Stopped containers can be recreated (they stay stopped).
+		if r := skipReason(child, Options{IncludeStopped: true, LabelEnable: o.LabelEnable}); r != "" {
+			return child.name() + " (" + r + ")"
+		}
+	}
+	return ""
+}
+
+// parentsFirst orders containers so a network namespace owner comes before
+// every container that joins it, also across chains (C joins B joins A).
+func parentsFirst(list []container) []container {
+	byRef := map[string]int{}
+	for i, ct := range list {
+		byRef["container:"+ct.ID] = i
+		byRef["container:"+ct.name()] = i
+	}
+	depth := func(i int) int {
+		d := 0
+		for seen := map[int]bool{i: true}; ; d++ {
+			p, ok := byRef[list[i].networkMode()]
+			if !ok || seen[p] {
+				return d
+			}
+			seen[p], i = true, p
+		}
+	}
+	d := make([]int, len(list))
+	for i := range list {
+		d[i] = depth(i)
+	}
+	idx := make([]int, len(list))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return d[idx[a]] < d[idx[b]] })
+	out := make([]container, len(list))
+	for i, j := range idx {
+		out[i] = list[j]
+	}
+	return out
+}
+
+// cleanupError: the replacement runs, only removing the old container failed.
+type cleanupError struct{ err error }
+
+func (e *cleanupError) Error() string { return "removing the old container failed: " + e.err.Error() }
+
+// recovery bounds requests that put the old container back, even after the
+// job was cancelled.
+func recovery() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 2*time.Minute)
 }
 
 // recreate replaces ct with a container from its image reference, keeping
@@ -237,27 +317,42 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 	cfg["HostConfig"] = hc
 
 	wasRunning := ct.State.Running
+	startOld := func() error {
+		if !wasRunning {
+			return nil
+		}
+		bg, cancel := recovery()
+		defer cancel()
+		return c.do(bg, http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil)
+	}
+	// restore renames the old container back and starts it again.
+	restore := func() error {
+		bg, cancel := recovery()
+		defer cancel()
+		if err := c.do(bg, http.MethodPost, "/containers/"+ct.ID+"/rename?name="+url.QueryEscape(ct.name()), nil, nil); err != nil {
+			return fmt.Errorf("renaming the old container back failed: %w", err)
+		}
+		if err := startOld(); err != nil {
+			return fmt.Errorf("restarting the old container failed: %w", err)
+		}
+		return nil
+	}
 	if wasRunning {
 		q := "?t=" + strconv.Itoa(int(o.StopTimeout.Seconds()))
 		if sig := ct.labels()[labelStopSignal]; sig != "" {
 			q += "&signal=" + url.QueryEscape(sig)
 		}
 		if err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/stop"+q, nil, nil); err != nil {
+			// The stop may have happened although the request failed.
+			if rerr := startOld(); rerr != nil && !isStatus(rerr, http.StatusNotModified) {
+				return "", fmt.Errorf("stop: %w; restarting it failed: %v", err, rerr)
+			}
 			return "", fmt.Errorf("stop: %w", err)
 		}
 	}
-	restore := func() {
-		// Background context: a cancelled job must still put the old container back.
-		bg, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		_ = c.do(bg, http.MethodPost, "/containers/"+ct.ID+"/rename?name="+url.QueryEscape(ct.name()), nil, nil)
-		if wasRunning {
-			_ = c.do(bg, http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil)
-		}
-	}
 	if err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/rename?name="+url.QueryEscape(ct.name()+oldSuffix), nil, nil); err != nil {
-		if wasRunning {
-			_ = c.do(context.Background(), http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil)
+		if rerr := startOld(); rerr != nil {
+			return "", fmt.Errorf("rename: %w; restarting the old container failed: %v", err, rerr)
 		}
 		return "", fmt.Errorf("rename: %w", err)
 	}
@@ -265,15 +360,21 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		ID string `json:"Id"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(ct.name()), cfg, &created); err != nil {
-		restore()
-		return "", fmt.Errorf("create: %w", err)
+		if rerr := restore(); rerr != nil {
+			return "", fmt.Errorf("create: %w; %v", err, rerr)
+		}
+		return "", fmt.Errorf("create: %w; restored the old container", err)
 	}
 	discard := func(err error) (string, error) {
-		bg, cancel := context.WithTimeout(context.Background(), time.Minute)
+		bg, cancel := recovery()
 		defer cancel()
-		_ = c.do(bg, http.MethodDelete, "/containers/"+created.ID+"?force=1", nil, nil)
-		restore()
-		return "", err
+		if derr := c.do(bg, http.MethodDelete, "/containers/"+created.ID+"?force=1", nil, nil); derr != nil {
+			return "", fmt.Errorf("%w; removing the new container failed: %v; the old one is %s", err, derr, ct.name()+oldSuffix)
+		}
+		if rerr := restore(); rerr != nil {
+			return "", fmt.Errorf("%w; %v", err, rerr)
+		}
+		return "", fmt.Errorf("%w; restored the old container", err)
 	}
 	for _, name := range rest {
 		body := map[string]any{"Container": created.ID, "EndpointConfig": cleanEndpoint(ct.NetworkSettings.Networks[name], ct.ID)}
@@ -286,11 +387,13 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 			return discard(fmt.Errorf("start: %w", err))
 		}
 		if err := c.verify(ctx, created.ID); err != nil {
-			return discard(fmt.Errorf("%w; restored the old container", err))
+			return discard(err)
 		}
 	}
-	if err := c.do(ctx, http.MethodDelete, "/containers/"+ct.ID+"?force=1", nil, nil); err != nil {
-		return created.ID, fmt.Errorf("updated, but removing the old container failed: %w", err)
+	bg, cancel := recovery()
+	defer cancel()
+	if err := c.do(bg, http.MethodDelete, "/containers/"+ct.ID+"?force=1", nil, nil); err != nil {
+		return created.ID, &cleanupError{err}
 	}
 	return created.ID, nil
 }

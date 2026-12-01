@@ -323,3 +323,27 @@ func TestWithTag(t *testing.T) {
 		}
 	}
 }
+
+func TestOptedOutDependantKeepsParent(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:vpn1", "gluetun:latest", map[string]any{}, true)
+	f.addImage("sha256:app", "qbit:latest", map[string]any{}, true)
+	f.remote["gluetun:latest"] = "sha256:vpn2"
+	f.addContainer(hexID('a'), "vpn", "gluetun:latest", true, map[string]any{}, map[string]any{"NetworkMode": "bridge"}, map[string]map[string]any{"bridge": {}})
+	f.addContainer(hexID('b'), "torrent", "qbit:latest", true, map[string]any{"Labels": map[string]any{labelEnable: "false"}},
+		map[string]any{"NetworkMode": "container:" + hexID('a')}, nil)
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	if rep.Updated != 0 || rep.Failed != 1 || !strings.Contains(rep.String(), "torrent (opted out") || len(f.created) != 0 {
+		t.Fatalf("parent updated although its dependant may not be recreated: %s", rep)
+	}
+}
+
+func TestParentsFirstChains(t *testing.T) {
+	mk := func(id, name, mode string) container {
+		return container{ID: id, Name: "/" + name, HostConfig: map[string]any{"NetworkMode": mode}}
+	}
+	got := parentsFirst([]container{mk("a", "a", "bridge"), mk("c", "c", "container:b"), mk("b", "b", "container:a")})
+	if got[0].ID != "a" || got[1].ID != "b" || got[2].ID != "c" {
+		t.Fatalf("order: %s %s %s", got[0].ID, got[1].ID, got[2].ID)
+	}
+}

@@ -133,7 +133,13 @@ func TestContainerScheduleWindow(t *testing.T) {
 		t.Fatal("a container schedule was accepted as host schedule")
 	}
 	f := containerFleet(t, "d1", "d2")
-	if !Default.run(context.Background(), false, id, time.Now().UTC().Format("2006-01-02")) {
+	// A fixed midday: the real clock would end the window near midnight.
+	noon := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	oldNow, oldStart := now, startedAt
+	t.Cleanup(func() { now, startedAt = oldNow, oldStart })
+	now = func() time.Time { return noon }
+	startedAt = noon.Add(-time.Hour)
+	if !Default.run(context.Background(), false, id, noon.Format("2006-01-02")) {
 		t.Fatal("container window did not complete")
 	}
 	if got := strings.Join(f.sent, ","); got != "d2:update_containers" {
