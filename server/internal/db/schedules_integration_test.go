@@ -77,3 +77,96 @@ func TestMigrationsSchedules(t *testing.T) {
 		t.Fatalf("schedules: %+v", list)
 	}
 }
+
+func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
+	conn, m := migrationDatabase(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	previous := DB
+	DB = conn
+	t.Cleanup(func() { DB = previous })
+
+	if err := EnrollNode("node-a", "nonce-a", time.Now().Add(10*time.Minute), "tok-a", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateHeartbeat("node-a", "host-a", "linux", "Debian", "6.1", "boot", "v1", false); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := GetNode("node-a")
+	if n.HasDocker() || n.ContainerMode != "after_host" || n.ContainersPending != -1 {
+		t.Fatalf("defaults: %+v", n)
+	}
+	if err := SaveMetrics("node-a", []byte(`{"docker":{"containers":2,"running":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = GetNode("node-a"); !n.HasDocker() {
+		t.Fatal("docker metrics not detected")
+	}
+
+	cs, err := CreateSchedule(Schedule{Name: "C", Kind: KindContainers, WindowStart: "04:00", WindowEnd: "05:00", Timezone: "UTC", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetContainerPolicy("node-a", "schedule", nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("schedule mode without schedule: %v", err)
+	}
+	host := DefaultSchedule
+	if err := SetContainerPolicy("node-a", "schedule", &host); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("host schedule as container schedule: %v", err)
+	}
+	if err := SetContainerPolicy("node-a", "schedule", &cs); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = GetNode("node-a"); n.ContainerMode != "schedule" || n.ContainerScheduleID == nil || *n.ContainerScheduleID != cs {
+		t.Fatalf("policy: %+v", n)
+	}
+	if err := SetContainerPolicy("node-a", "check", &cs); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = GetNode("node-a"); n.ContainerMode != "check" || n.ContainerScheduleID != nil {
+		t.Fatalf("check mode keeps no schedule: %+v", n)
+	}
+	if err := SetContainerPolicy("missing", "off", nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unknown node: %v", err)
+	}
+
+	c, err := GetContainerSettings()
+	if err != nil || !c.Cleanup || !c.IncludeStopped || c.ReviveStopped || c.LabelEnable || c.StopTimeout != 300 {
+		t.Fatalf("container defaults: %+v %v", c, err)
+	}
+	c.LabelEnable, c.StopTimeout = true, 60
+	if err := SaveContainerSettings(c); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = GetContainerSettings(); !c.LabelEnable || c.StopTimeout != 60 {
+		t.Fatalf("saved: %+v", c)
+	}
+	if p, err := IsPaused(); err != nil || p {
+		t.Fatalf("paused default: %v %v", p, err)
+	}
+	if err := SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := IsPaused(); !p {
+		t.Fatal("pause not stored")
+	}
+
+	// Container results update container counts only.
+	id, err := CreateJob("node-a", "update_containers", "manual", "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordResult("node-a", id, "update_containers", true, "", "Containers: 2 scanned, 1 with updates, 1 updated, 0 failed", false, -1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = GetNode("node-a"); n.ContainersPending != 0 || n.ContainersUpdatedAt == nil || n.PendingUpdates != -1 {
+		t.Fatalf("after container update: %+v", n)
+	}
+	if d, err := LongestPatch("node-a"); err != nil || d != 0 {
+		t.Fatalf("longest patch without patches: %v %v", d, err)
+	}
+	if n, err := PurgeJobs(180); err != nil || n != 0 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+}

@@ -119,3 +119,31 @@ func TestBlackoutDates(t *testing.T) {
 		t.Fatalf("next start: %v %v", next, err)
 	}
 }
+
+func TestNextRunAndEffectiveMode(t *testing.T) {
+	if NextRun(db.Schedule{Enabled: false, WindowStart: "03:00", WindowEnd: "05:00", Timezone: "UTC"}) != "" {
+		t.Error("disabled schedule has a next run")
+	}
+	if NextRun(db.Schedule{Enabled: true, WindowStart: "03:00", WindowEnd: "05:00", Timezone: "Mars/Base"}) != "" {
+		t.Error("bad timezone has a next run")
+	}
+	if NextRun(db.Schedule{Enabled: true, WindowStart: "03:00", WindowEnd: "05:00", Timezone: "UTC"}) == "" {
+		t.Error("enabled schedule without next run")
+	}
+	id := 3
+	for _, tc := range []struct {
+		n    db.Node
+		want string
+	}{
+		{db.Node{ContainerMode: "schedule"}, "after_host"},
+		{db.Node{ContainerMode: "schedule", ContainerScheduleID: &id}, "schedule"},
+		{db.Node{ContainerMode: "off"}, "off"},
+	} {
+		if got := effectiveContainerMode(tc.n); got != tc.want {
+			t.Errorf("%+v: %s want %s", tc.n, got, tc.want)
+		}
+	}
+	if s := containerSummary(map[string]int{"b": 1, "a": 2}, []string{"c: boom"}); s != " Containers: 3 updated on a (2), b (1). Container failures: c: boom." {
+		t.Errorf("summary: %q", s)
+	}
+}
