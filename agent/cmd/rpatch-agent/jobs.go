@@ -34,6 +34,9 @@ type ResultPayload struct {
 	// unknown) and containers updated.
 	ContainersPending int `json:"containers_pending,omitempty"`
 	ContainersUpdated int `json:"containers_updated,omitempty"`
+	// Packages lists the pending upgrades after check_updates (empty after
+	// apply_updates); null for other jobs and unknown package managers.
+	Packages []updater.Package `json:"packages"`
 }
 
 const (
@@ -214,9 +217,11 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	}
 	if cmd.Action == "check_updates" && r.Success {
 		r.Pending = updater.CountPending(pm, res.Output)
+		r.Packages = updater.PendingPackages(pm, res.Output)
 	}
 	if cmd.Action == "apply_updates" && r.Success {
 		r.Pending = 0
+		r.Packages = []updater.Package{}
 	}
 	log.Printf("Job %q (%s) finished. Success: %v. Error: %q", cmd.ID, cmd.Action, r.Success, r.Error)
 	if err := queueResult(r); err != nil {

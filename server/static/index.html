@@ -297,6 +297,28 @@ function resources(n) {
   return box;
 }
 
+// openPackages keeps package lists open across the periodic re-render.
+const openPackages = new Set();
+const packageScroll = new Map();
+// updatesCell shows the pending count; with a package list from the last
+// check it expands to name, versions and a security flag.
+function updatesCell(n, pending) {
+  const list = Array.isArray(n.pending_packages) ? n.pending_packages.filter((p) => p && typeof p.name === 'string') : [];
+  if (!list.length) return pending;
+  const sec = list.filter((p) => p.security === true).length;
+  const summary = el('summary', { 'aria-label': `${list.length} updates for ${nameOf(n)}${sec ? ', ' + sec + ' security' : ''}` }, pending);
+  if (sec) summary.append(' ', pill(sec + ' security', 's-bad'));
+  const d = el('details', { class: 'pkgs' }, summary, el('ul', {}, ...list.map((p) => el('li', { class: p.security === true ? 'sec' : '' },
+    el('b', {}, String(p.name)), p.security === true ? el('span', { class: 'sec-tag' }, ' security') : '', ' ', el('span', { class: 'muted' }, `${p.from ? String(p.from) + ' → ' : ''}${String(p.to || '')}`)))));
+  d.open = openPackages.has(n.id);
+  d.addEventListener('toggle', () => { if (d.open) openPackages.add(n.id); else openPackages.delete(n.id); });
+  // Keep the scroll position of an open list across the periodic re-render.
+  const ul = d.querySelector('ul');
+  requestAnimationFrame(() => { ul.scrollTop = packageScroll.get(n.id) || 0; });
+  ul.addEventListener('scroll', () => packageScroll.set(n.id, ul.scrollTop));
+  return d;
+}
+
 function nameCell(n) {
   const cell = el('td', { class: 'host' });
   const show = () => {
@@ -368,7 +390,7 @@ function renderNodes() {
       el('td', {}, pick),
       nameCell(n),
       el('td', {}, pill(n.status, STATUS[n.status])),
-      el('td', { class: 'mono' }, pending),
+      el('td', { class: 'mono' }, updatesCell(n, pending)),
       el('td', {}, resources(n)),
       el('td', { class: 'mono muted' }, n.kernel),
       el('td', { class: 'muted', title: fmtTime(n.last_heartbeat) }, ago(n.last_heartbeat)),

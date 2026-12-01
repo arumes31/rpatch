@@ -38,31 +38,46 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if open, _ := OpenJob(node); open != id {
 		t.Fatalf("OpenJob = %q want %q", open, id)
 	}
-	if err := RecordResult(node, id, "check_updates", true, "", "Inst foo", false, 3, -1); err != nil {
+	if err := RecordResult(node, id, "check_updates", true, "", "Inst foo", false, 3, -1, []byte(`[{"name":"foo","to":"2","security":true}]`)); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.State != "ok" || j.FinishedAt == nil || j.Output != "Inst foo" {
 		t.Fatalf("check job: %+v", j)
 	}
-	if n, _ := GetNode(node); n.PendingUpdates != 3 || n.LastCheckAt == nil || n.LastPatchAt != nil {
-		t.Fatalf("after check: %+v", n)
+	if n, _ := GetNode(node); n.PendingUpdates != 3 || n.LastCheckAt == nil || n.LastPatchAt != nil || !strings.Contains(string(n.PendingPackages), `"name": "foo"`) {
+		t.Fatalf("after check: %+v %s", n, n.PendingPackages)
 	}
-	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0, -1); err == nil {
+	// A rejected report marks the list unknown; an absent one keeps it.
+	cid, _ := CreateJob(node, "check_updates", "manual", "boot-1")
+	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); string(n.PendingPackages) == "null" {
+		t.Fatal("an absent report dropped the list")
+	}
+	cid, _ = CreateJob(node, "check_updates", "manual", "boot-1")
+	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, []byte("null")); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); string(n.PendingPackages) != "null" {
+		t.Fatalf("a rejected report kept the old list: %s", n.PendingPackages)
+	}
+	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0, -1, nil); err == nil {
 		t.Fatal("a node recorded a result for another node's job")
 	}
 
 	// patch -> ok, reboot needed
 	id, _ = CreateJob(node, "apply_updates", "schedule", "boot-1")
-	if err := RecordResult(node, id, "apply_updates", true, "", "done", true, 0, -1); err != nil {
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", true, 0, -1, nil); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := GetNode(node); n.PendingUpdates != 0 || !n.RebootRequired || n.LastPatchAt == nil {
-		t.Fatalf("after patch: %+v", n)
+	if n, _ := GetNode(node); n.PendingUpdates != 0 || !n.RebootRequired || n.LastPatchAt == nil || string(n.PendingPackages) != "[]" {
+		t.Fatalf("after patch: %+v %s", n, n.PendingPackages)
 	}
 
 	// reboot -> rebooting -> ok once the boot ID changes
 	id, _ = CreateJob(node, "reboot", "schedule", "boot-1")
-	if err := RecordResult(node, id, "reboot", true, "", "rebooting", true, -1, -1); err != nil {
+	if err := RecordResult(node, id, "reboot", true, "", "rebooting", true, -1, -1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.State != "rebooting" || j.FinishedAt != nil {
@@ -93,7 +108,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(stale); j.State != "failed" {
 		t.Fatalf("stale reboot not expired: %+v", j)
 	}
-	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 5 || jobs[4].ID != stale {
+	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 7 || jobs[6].ID != stale {
 		t.Fatalf("ListJobs: %d %v", len(jobs), err)
 	}
 	if jobs, err := ListJobs("", 2); err != nil || len(jobs) != 2 {
@@ -172,7 +187,7 @@ func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
 	if j, _ := GetJob(id); j.Output != "Unpacking libc6..." {
 		t.Fatalf("progress: %q", j.Output)
 	}
-	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0, -1); err != nil {
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0, -1, nil); err != nil {
 		t.Fatal(err)
 	}
 	_ = UpdateJobProgress(node, id, "late")

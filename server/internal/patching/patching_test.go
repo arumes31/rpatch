@@ -120,6 +120,28 @@ func TestBlackoutDates(t *testing.T) {
 	}
 }
 
+func TestPackageList(t *testing.T) {
+	ok := packageList(Result{Action: "check_updates", Packages: []byte(`[{"name":"libc6","from":"1","to":"2","security":true,"extra":"<script>"}]`)})
+	if string(ok) != `[{"name":"libc6","from":"1","to":"2","security":true}]` {
+		t.Fatalf("list: %s", ok)
+	}
+	for _, r := range []Result{
+		{Action: "check_updates"},
+		{Action: "check_updates", Packages: []byte(`null`)},
+		{Action: "apply_updates", Packages: []byte(`[]`)},
+	} {
+		if got := packageList(r); got != nil {
+			t.Errorf("%s %s: got %s", r.Action, r.Packages, got)
+		}
+	}
+	if got := packageList(Result{Action: "check_updates", Packages: []byte(`{"name":"x"}`)}); string(got) != "null" {
+		t.Errorf("rejected report must mark the list unknown: %s", got)
+	}
+	if got := packageList(Result{Action: "check_updates", Packages: []byte(`[]`)}); string(got) != "[]" {
+		t.Errorf("empty list: %s", got)
+	}
+}
+
 func TestNextRunAndEffectiveMode(t *testing.T) {
 	if NextRun(db.Schedule{Enabled: false, WindowStart: "03:00", WindowEnd: "05:00", Timezone: "UTC"}) != "" {
 		t.Error("disabled schedule has a next run")

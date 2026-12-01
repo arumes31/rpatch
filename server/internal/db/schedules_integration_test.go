@@ -157,7 +157,7 @@ func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := RecordResult("node-a", id, "update_containers", true, "", "Containers: 2 scanned, 1 with updates, 1 updated, 0 failed", false, -1, 0); err != nil {
+	if err := RecordResult("node-a", id, "update_containers", true, "", "Containers: 2 scanned, 1 with updates, 1 updated, 0 failed", false, -1, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ = GetNode("node-a"); n.ContainersPending != 0 || n.ContainersUpdatedAt == nil || n.PendingUpdates != -1 {
