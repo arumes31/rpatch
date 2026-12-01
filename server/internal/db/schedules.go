@@ -26,6 +26,8 @@ func SetContainerPolicy(nodeID, mode string, scheduleID *int) error {
 	}
 	if mode != "schedule" {
 		scheduleID = nil
+	} else if scheduleID == nil {
+		return sql.ErrNoRows
 	}
 	res, err := DB.Exec(`UPDATE nodes SET container_mode = $2, container_schedule_id = $3 WHERE mac_address = $1
 		AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM patch_schedules WHERE id = $3 AND kind = 'containers'))`, nodeID, mode, scheduleID)

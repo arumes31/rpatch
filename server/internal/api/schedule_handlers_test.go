@@ -148,15 +148,19 @@ func TestContainerSettingsAndPolicy(t *testing.T) {
 	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"stop_timeout":0}`); c != http.StatusBadRequest {
 		t.Fatalf("zero stop timeout: %d", c)
 	}
-	for body, want := range map[string]int{
-		`{"container_mode":"check"}`:                              http.StatusNoContent,
-		`{"container_mode":"schedule","container_schedule_id":4}`: http.StatusNoContent,
-		`{"container_mode":"schedule"}`:                           http.StatusBadRequest,
-		`{"container_mode":"bogus"}`:                              http.StatusBadRequest,
-		`{"container_mode":"schedule","container_schedule_id":9}`: http.StatusBadRequest,
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"container_mode":"check"}`, http.StatusNoContent},
+		{`{"container_mode":"schedule"}`, http.StatusBadRequest},
+		{`{"container_mode":"bogus"}`, http.StatusBadRequest},
+		{`{"container_schedule_id":4}`, http.StatusBadRequest},
+		{`{"container_mode":"schedule","container_schedule_id":9}`, http.StatusBadRequest},
+		{`{"container_mode":"schedule","container_schedule_id":4}`, http.StatusNoContent}, // last: the asserted state
 	} {
-		if c := put(HandleContainerSettings, "/api/v1/nodes/n1/policy", body); c != want {
-			t.Errorf("%s: %d want %d", body, c, want)
+		if c := put(HandleContainerSettings, "/api/v1/nodes/n1/policy", tc.body); c != tc.want {
+			t.Errorf("%s: %d want %d", tc.body, c, tc.want)
 		}
 	}
 	if policyCalls != 0 {

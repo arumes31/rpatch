@@ -177,6 +177,7 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 	extrasOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && (req.DisplayName != nil || req.ScheduleID != nil || req.ContainerMode != nil)
 	if err != nil || (req.Slot != nil && (*req.Slot < 0 || *req.Slot > 10000)) ||
 		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) || (req.ScheduleID != nil && *req.ScheduleID < 1) ||
+		(req.ContainerMode == nil && req.ContainerScheduleID != nil) ||
 		(req.ContainerMode != nil && (!db.ContainerModes[*req.ContainerMode] || (*req.ContainerMode == "schedule") != (req.ContainerScheduleID != nil))) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
