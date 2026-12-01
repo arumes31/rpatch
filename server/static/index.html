@@ -23,6 +23,7 @@
 </header>
 
 <main>
+  <h1 class="sr-only">rpatch patch control</h1>
   <section id="tab-fleet">
     <div class="tiles">
       <div class="tile"><div class="label">Online</div><div class="value" id="t-online">–</div><div class="sub" id="t-online-sub"></div></div>
@@ -52,8 +53,8 @@
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th><input type="checkbox" id="select-all" aria-label="Select all hosts"></th><th>Host</th><th>Status</th><th>Updates</th><th>Resources</th><th>Kernel</th><th>Last seen</th><th>Last patch</th><th>Policy</th><th><span class="hidden">Actions</span></th></tr></thead>
-          <tbody id="nodes"></tbody>
+          <thead><tr><th><input type="checkbox" id="select-all" aria-label="Select all hosts"></th><th>Host</th><th>Status</th><th>Updates</th><th>Resources</th><th>Kernel</th><th>Last seen</th><th>Last patch</th><th>Policy</th><th><span class="sr-only">Actions</span></th></tr></thead>
+          <tbody id="nodes"><tr><td colspan="10" class="empty">Loading hosts…</td></tr></tbody>
         </table>
       </div>
       <div class="empty hidden" id="nodes-empty">No hosts yet. <a href="/setup">Add a host</a>.</div>
@@ -66,7 +67,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr><th>Started</th><th>Host</th><th>Action</th><th>Trigger</th><th>State</th><th>Duration</th><th>Error</th></tr></thead>
-          <tbody id="jobs"></tbody>
+          <tbody id="jobs"><tr><td colspan="7" class="empty">Loading jobs…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -87,19 +88,19 @@
         <label for="s-end">End</label><input type="time" id="s-end" required>
         <label for="s-tz">Timezone</label><input id="s-tz" required placeholder="Europe/Vienna">
         <label for="s-blackout">Blackout dates</label><textarea id="s-blackout" rows="4" placeholder="2026-12-24&#10;2026-12-31" aria-describedby="blackout-help"></textarea>
-        <span></span><span class="muted" id="blackout-help">One date (YYYY-MM-DD) per line; no window runs on these days.</span>
-        <span></span><span style="display: flex; gap: 0.5rem"><button class="primary" type="submit">Save</button><button type="button" id="s-delete">Delete schedule</button></span>
+        <span></span><span class="muted help" id="blackout-help">One date (YYYY-MM-DD) per line; no window runs on these days.</span>
+        <span></span><span class="row"><button class="primary" type="submit">Save</button><button type="button" id="s-delete" aria-describedby="s-delete-why">Delete schedule</button><span class="muted help" id="s-delete-why"></span></span>
       </form>
       <div class="panel-head"><h2>Patch order</h2><span class="muted" id="order-help">First host is patched first. Move hosts to another schedule on the Fleet page.</span></div>
       <ol class="order" id="s-order"></ol>
-      <p class="muted" style="padding: 0 1rem 1rem; margin: 0">Every host belongs to one schedule; new hosts join the default schedule. Windows of different schedules never run at the same time: a window that is due while another runs waits, and is reported as missed if it closes meanwhile. A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of a window. A host whose patch fails gets one retry at the end; the host running rpatch itself is patched last within its schedule. Pause applies to all schedules.</p>
+      <p class="muted note">Every host belongs to one schedule; new hosts join the default schedule. Windows of different schedules never run at the same time: a window that is due while another runs waits, and is reported as missed if it closes meanwhile. A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of a window. A host whose patch fails gets one retry at the end; the host running rpatch itself is patched last within its schedule. Pause applies to all schedules.</p>
     </div>
   </section>
 </main>
 
 <aside id="drawer" aria-hidden="true">
   <div class="panel-head"><h2 id="drawer-title">Job</h2><button id="drawer-close" class="icon" title="Close" aria-label="Close">✕</button></div>
-  <div class="mono muted" style="padding: 0.5rem 1rem" id="drawer-meta"></div>
+  <div class="mono muted" id="drawer-meta"></div>
   <pre id="drawer-output"></pre>
 </aside>
 <div id="toast" role="status"></div>
@@ -186,7 +187,7 @@ function rebootButton(node, busy) {
       b.classList.add('danger-armed');
       b.title = 'Click again to reboot';
       b.setAttribute('aria-label', `Confirm reboot of ${node.hostname}`);
-      setTimeout(() => { b.classList.remove('danger-armed'); b.title = 'Reboot'; }, 4000);
+      setTimeout(() => { b.classList.remove('danger-armed'); b.title = 'Reboot'; b.setAttribute('aria-label', `Reboot ${node.hostname}`); }, 4000);
       return;
     }
     runAction(node, 'reboot', b);
@@ -432,12 +433,19 @@ async function refresh() {
     if (location.hash === '#jobs') loadJobs();
   } catch (e) {
     if (e.message !== 'unauthorized') toast('Cannot reach the server');
+    // Replace the initial loading row; keep host rows from an earlier refresh.
+    const loading = document.querySelector('#nodes td.empty');
+    if (loading && loading.textContent.startsWith('Loading')) loading.textContent = 'Could not load hosts. Retrying…';
   }
 }
 
 async function loadJobs() {
   const res = await api('/api/v1/jobs?limit=100');
-  if (!res.ok) return;
+  if (!res.ok) {
+    const loading = document.querySelector('#jobs td.empty');
+    if (loading && loading.textContent.startsWith('Loading')) loading.textContent = 'Could not load jobs. Retrying…';
+    return;
+  }
   const jobs = await res.json();
   const tbody = document.getElementById('jobs');
   tbody.replaceChildren();
@@ -454,7 +462,7 @@ async function loadJobs() {
     tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') openJob(j.id); });
     tbody.append(tr);
   }
-  if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet.')));
+  if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet. ', el('a', { href: '#fleet' }, 'Check a host for updates'), '.')));
 }
 
 let liveJob = null, drawerSeq = 0;
@@ -529,7 +537,7 @@ function renderScheduleForm() {
   document.getElementById('s-blackout').value = (s.blackout_dates || []).join('\n');
   const del = document.getElementById('s-delete');
   del.disabled = editSchedule === 1;
-  del.title = editSchedule === 1 ? 'The default schedule cannot be deleted' : '';
+  document.getElementById('s-delete-why').textContent = editSchedule === 1 ? 'The default schedule cannot be deleted.' : '';
   renderOrder();
 }
 
