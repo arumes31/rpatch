@@ -151,4 +151,3 @@ func TestIsValidGroupName(t *testing.T) {
 		})
 	}
 }
-

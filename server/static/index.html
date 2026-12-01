@@ -15,6 +15,7 @@
   <nav aria-label="Main">
     <a href="#fleet" data-tab="fleet">Fleet</a>
     <a href="#jobs" data-tab="jobs">Jobs</a>
+    <a href="#containers" data-tab="containers">Containers</a>
     <a href="#settings" data-tab="settings">Settings</a>
     <a href="/setup">Add host</a>
   </nav>
@@ -73,6 +74,52 @@
     </div>
   </section>
 
+  <section id="tab-containers" class="hidden">
+    <div class="panel">
+      <div class="panel-head"><h2>Docker hosts</h2><span class="muted" id="c-summary"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Host</th><th>Containers</th><th>Updates</th><th>Last check</th><th>Last update</th><th>Mode</th><th><span class="sr-only">Actions</span></th></tr></thead>
+          <tbody id="c-hosts"></tbody>
+        </table>
+      </div>
+      <p class="muted note">By default containers are updated right after their host is patched (and rebooted). A host can instead use its own container schedule, only check for updates, or be left alone. Containers labelled <span class="mono">com.centurylinklabs.watchtower.enable=false</span> are never touched, as with Watchtower. A failed update restores the old container.</p>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Container schedules</h2>
+        <label class="muted" for="c-schedule">Schedule</label>
+        <select id="c-schedule"></select>
+        <button id="c-new">New schedule</button>
+      </div>
+      <form id="c-schedule-form" class="form">
+        <label for="c-name">Name</label><input id="c-name" required maxlength="64">
+        <label for="c-enabled">Enabled</label><input type="checkbox" id="c-enabled">
+        <label for="c-start">Start</label><input type="time" id="c-start" required>
+        <label for="c-end">End</label><input type="time" id="c-end" required>
+        <label for="c-tz">Timezone</label><input id="c-tz" required placeholder="Europe/Vienna">
+        <label for="c-blackout">Blackout dates</label><textarea id="c-blackout" rows="3" placeholder="2026-12-24" aria-describedby="c-blackout-help"></textarea>
+        <span></span><span class="muted help" id="c-blackout-help">One date (YYYY-MM-DD) per line.</span>
+        <span></span><span class="row"><button class="primary" type="submit">Save</button><button type="button" id="c-delete">Delete schedule</button><span class="muted help" id="c-none">Hosts on a deleted schedule go back to updating after their host patch.</span></span>
+      </form>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Update options</h2></div>
+      <p class="muted help" id="c-options-error" role="status"></p>
+      <form id="c-options">
+        <fieldset id="c-options-fields" class="form" disabled>
+        <label for="c-cleanup">Remove old images</label><input type="checkbox" id="c-cleanup">
+        <label for="c-include-stopped">Update stopped containers</label><input type="checkbox" id="c-include-stopped">
+        <label for="c-revive">Start them after the update</label><input type="checkbox" id="c-revive">
+        <label for="c-label-enable">Only opted-in containers</label><input type="checkbox" id="c-label-enable" aria-describedby="c-label-help">
+        <span></span><span class="muted help" id="c-label-help">Only containers labelled <span class="mono">com.centurylinklabs.watchtower.enable=true</span>.</span>
+        <label for="c-timeout">Stop timeout (seconds)</label><input type="number" id="c-timeout" min="1" max="3600" required>
+        <span></span><span class="row"><button class="primary" type="submit">Save</button></span>
+        </fieldset>
+      </form>
+    </div>
+  </section>
+
   <section id="tab-settings" class="hidden">
     <div class="panel">
       <div class="panel-head">
@@ -119,13 +166,16 @@ const ICONS = {
 };
 const STATUS = {
   'up to date': 's-ok', 'updates': 's-warn', 'reboot required': 's-bad', 'patching': 's-info s-run',
-  'checking': 's-info s-run', 'rebooting': 's-info s-run', 'offline': 's-off', 'unknown': 's-off',
+  'checking': 's-info s-run', 'checking containers': 's-info s-run', 'updating containers': 's-info s-run', 'rebooting': 's-info s-run', 'offline': 's-off', 'unknown': 's-off',
 };
 const JOBSTATE = { ok: 's-ok', failed: 's-bad', sent: 's-info s-run', rebooting: 's-info s-run' };
-const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update' };
+const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update', check_containers: 'Container check', update_containers: 'Container update' };
 let nodes = [], windowInfo = {}, schedules = [], stats = {};
 let editSchedule = 1; // schedule shown in Settings; 0 = a new one
 const scheduleOf = (n) => schedules.find((s) => s.id === n.schedule_id);
+const hostSchedules = () => schedules.filter((s) => s.kind !== 'containers');
+const containerSchedules = () => schedules.filter((s) => s.kind === 'containers');
+const hasDocker = (n) => !!(n.metrics && typeof n.metrics === 'object' && n.metrics.docker);
 const windowText = (s) => `${s.window_start}–${s.window_end} ${s.timezone}`;
 const selected = new Set();
 const nameOf = (n) => n.display_name || n.hostname;
@@ -208,6 +258,7 @@ async function savePolicy(node, body) {
   toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
   if (res.ok && what === 'schedule') loadSchedules();
   refresh();
+  return res.ok;
 }
 
 function gib(b) { return (b / 2 ** 30).toFixed(b < 10 * 2 ** 30 ? 1 : 0) + ' GiB'; }
@@ -308,7 +359,7 @@ function renderNodes() {
     const save = () => savePolicy(n, { auto_reboot: auto.checked, excluded: excl.checked, slot: n.slot });
     for (const input of [auto, excl]) input.addEventListener('change', save);
     const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}` },
-      ...schedules.map((s) => el('option', { value: String(s.id) }, s.name)));
+      ...hostSchedules().map((s) => el('option', { value: String(s.id) }, s.name)));
     sched.value = String(n.schedule_id);
     sched.addEventListener('change', () => savePolicy(n, { schedule_id: parseInt(sched.value, 10) }));
 
@@ -371,7 +422,7 @@ function renderWindow() {
   const tl = document.getElementById('timeline');
   tl.replaceChildren();
   // One row per schedule that has hosts, in patch order.
-  for (const s of schedules) {
+  for (const s of hostSchedules()) {
     const members = nodes.filter((n) => n.schedule_id === s.id);
     if (!members.length) continue;
     const next = s.enabled ? (s.next_run ? 'next ' + fmtTime(s.next_run) : '') : 'disabled';
@@ -426,6 +477,7 @@ async function refresh() {
     schedules = await cr.json();
     renderRunSchedules();
     if (location.hash === '#settings') renderOrder();
+    if (location.hash === '#containers') renderContainers();
     renderTiles();
     refreshRollout();
     renderNodes();
@@ -508,7 +560,7 @@ function renderRunSchedules() {
   if (document.activeElement === sel) return;
   const keep = sel.value;
   sel.replaceChildren(el('option', { value: '' }, 'All hosts'),
-    ...schedules.filter((s) => s.hosts > 0).map((s) => el('option', { value: String(s.id) }, s.name)));
+    ...schedules.filter((s) => s.hosts > 0).map((s) => el('option', { value: String(s.id) }, (s.kind === 'containers' ? 'Containers: ' : '') + s.name)));
   sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
 }
 
@@ -522,9 +574,9 @@ async function loadSchedules() {
 
 // renderScheduleForm fills Settings with the schedule being edited.
 function renderScheduleForm() {
-  if (editSchedule && !schedules.some((s) => s.id === editSchedule)) editSchedule = 1;
+  if (editSchedule && !hostSchedules().some((s) => s.id === editSchedule)) editSchedule = 1;
   const sel = document.getElementById('s-schedule');
-  sel.replaceChildren(...schedules.map((s) => el('option', { value: String(s.id) }, `${s.name} (${s.hosts} host${s.hosts === 1 ? '' : 's'})`)));
+  sel.replaceChildren(...hostSchedules().map((s) => el('option', { value: String(s.id) }, `${s.name} (${s.hosts} host${s.hosts === 1 ? '' : 's'})`)));
   if (!editSchedule) sel.append(el('option', { value: '0' }, 'New schedule'));
   sel.value = String(editSchedule);
   const s = schedules.find((x) => x.id === editSchedule) ||
@@ -585,13 +637,14 @@ async function moveHost(members, i, dir) {
 
 function showTab() {
   const tab = (location.hash || '#fleet').slice(1);
-  for (const t of ['fleet', 'jobs', 'settings']) {
+  for (const t of ['fleet', 'jobs', 'containers', 'settings']) {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
     const link = document.querySelector(`nav a[data-tab="${t}"]`);
     if (t === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
   if (tab === 'jobs') loadJobs();
   if (tab === 'settings') loadSchedules();
+  if (tab === 'containers') { renderContainers(); loadContainerOptions(); }
 }
 
 document.getElementById('drawer-close').addEventListener('click', () => {
@@ -694,6 +747,151 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   await loadSchedules();
   refresh();
 });
+// ---- Containers -------------------------------------------------------
+let editCSched = null; // container schedule shown; 0 = a new one
+const CMODES = [['after_host', 'After host patch'], ['schedule', 'Own schedule'], ['check', 'Check only'], ['off', 'Off']];
+
+function renderContainers() {
+  const tbody = document.getElementById('c-hosts');
+  if (tbody.contains(document.activeElement)) return; // do not re-render under the user's cursor
+  const docker = nodes.filter(hasDocker);
+  const csched = containerSchedules();
+  const pending = docker.reduce((a, n) => a + Math.max(0, n.containers_pending), 0);
+  document.getElementById('c-summary').textContent = docker.length
+    ? `${docker.length} host${docker.length === 1 ? '' : 's'} with Docker · ${pending} container update${pending === 1 ? '' : 's'} available` : '';
+  tbody.replaceChildren();
+  for (const n of docker) {
+    const d = n.metrics.docker;
+    const busy = !!n.job_id;
+    const mode = el('select', { 'aria-label': `Container updates of ${nameOf(n)}` }, ...CMODES.map(([v, t]) => el('option', { value: v }, t)));
+    mode.value = n.container_mode;
+    const sched = el('select', { 'aria-label': `Container schedule of ${nameOf(n)}` }, ...csched.map((s) => el('option', { value: String(s.id) }, s.name)));
+    if (n.container_schedule_id) sched.value = String(n.container_schedule_id);
+    sched.classList.toggle('hidden', n.container_mode !== 'schedule');
+    const save = () => {
+      const body = { container_mode: mode.value };
+      if (mode.value === 'schedule') {
+        const list = containerSchedules(); // may have changed since this row was drawn
+        if (!list.length) { toast('Create a container schedule first'); mode.value = n.container_mode; sched.classList.add('hidden'); return; }
+        if (!list.some((x) => String(x.id) === sched.value)) {
+          sched.replaceChildren(...list.map((x) => el('option', { value: String(x.id) }, x.name)));
+        }
+        body.container_schedule_id = parseInt(sched.value || list[0].id, 10);
+      }
+      // One request per row at a time, so the last choice is what is stored.
+      mode.disabled = sched.disabled = true;
+      savePolicy(n, body).then((ok) => {
+        mode.disabled = sched.disabled = false;
+        if (ok) return;
+        mode.value = n.container_mode; // show what the server still has
+        if (n.container_schedule_id) sched.value = String(n.container_schedule_id);
+        sched.classList.toggle('hidden', n.container_mode !== 'schedule');
+      });
+    };
+    mode.addEventListener('change', () => { sched.classList.toggle('hidden', mode.value !== 'schedule'); save(); });
+    sched.addEventListener('change', save);
+    const ups = n.containers_pending < 0 ? '–' : String(n.containers_pending);
+    tbody.append(el('tr', {},
+      el('td', { class: 'host' }, el('b', { title: n.hostname }, nameOf(n)), el('span', { class: 'muted' }, n.online ? '' : ' offline')),
+      el('td', { class: 'mono' }, `${num(d.running)} / ${num(d.containers)}`),
+      el('td', { class: 'mono' }, n.containers_pending > 0 ? pill(ups, 's-warn') : ups),
+      el('td', { class: 'muted', title: fmtTime(n.containers_checked_at) }, ago(n.containers_checked_at)),
+      el('td', { class: 'muted', title: fmtTime(n.containers_updated_at) }, ago(n.containers_updated_at)),
+      el('td', {}, el('div', { class: 'policy' }, mode, sched)),
+      el('td', {}, el('div', { class: 'actions' },
+        iconButton('check', `Check containers on ${nameOf(n)}`, (e) => runAction(n, 'check_containers', e.currentTarget), busy || !n.online),
+        iconButton('patch', `Update containers on ${nameOf(n)} now`, (e) => runAction(n, 'update_containers', e.currentTarget), busy || !n.online),
+        iconButton('logs', 'Job history', () => showLatestJob(n))))));
+  }
+  if (!docker.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No host reports Docker. Agents report it once they run this rpatch version.')));
+  renderCScheduleForm();
+}
+
+let cDirty = false; // unsaved edits in the container schedule form
+function renderCScheduleForm(force) {
+  const form = document.getElementById('c-schedule-form');
+  if (!force && (cDirty || form.contains(document.activeElement))) return;
+  cDirty = false;
+  const list = containerSchedules();
+  if (editCSched === null || (editCSched && !list.some((s) => s.id === editCSched))) editCSched = list.length ? list[0].id : 0;
+  const sel = document.getElementById('c-schedule');
+  sel.replaceChildren(...list.map((s) => el('option', { value: String(s.id) }, `${s.name} (${s.hosts} host${s.hosts === 1 ? '' : 's'})`)));
+  if (!editCSched) sel.append(el('option', { value: '0' }, 'New schedule'));
+  sel.value = String(editCSched);
+  const s = list.find((x) => x.id === editCSched) ||
+    { name: '', enabled: true, window_start: '04:00', window_end: '05:00', timezone: (schedules[0] || {}).timezone || 'Europe/Vienna', blackout_dates: [] };
+  document.getElementById('c-name').value = s.name;
+  document.getElementById('c-enabled').checked = s.enabled;
+  document.getElementById('c-start').value = s.window_start;
+  document.getElementById('c-end').value = s.window_end;
+  document.getElementById('c-tz').value = s.timezone;
+  document.getElementById('c-blackout').value = (s.blackout_dates || []).join('\n');
+  document.getElementById('c-delete').disabled = !editCSched;
+}
+
+async function loadContainerOptions() {
+  const fs = document.getElementById('c-options-fields');
+  const res = await api('/api/v1/containers/settings').catch(() => null);
+  if (!res || !res.ok) {
+    // Never let defaults overwrite the stored options.
+    fs.disabled = true;
+    document.getElementById('c-options-error').textContent = 'Could not load the options. Open the tab again to retry.';
+    return;
+  }
+  document.getElementById('c-options-error').textContent = '';
+  fs.disabled = false;
+  const o = await res.json();
+  document.getElementById('c-cleanup').checked = o.cleanup;
+  document.getElementById('c-include-stopped').checked = o.include_stopped;
+  document.getElementById('c-revive').checked = o.revive_stopped;
+  document.getElementById('c-label-enable').checked = o.label_enable;
+  document.getElementById('c-timeout').value = o.stop_timeout;
+}
+
+document.getElementById('c-options').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = {
+    cleanup: document.getElementById('c-cleanup').checked,
+    include_stopped: document.getElementById('c-include-stopped').checked,
+    revive_stopped: document.getElementById('c-revive').checked,
+    label_enable: document.getElementById('c-label-enable').checked,
+    stop_timeout: parseInt(document.getElementById('c-timeout').value, 10) || 0,
+  };
+  const res = await api('/api/v1/containers/settings', { method: 'PUT', body: JSON.stringify(body) });
+  toast(res.ok ? 'Container options saved' : (await res.text()).trim());
+});
+document.getElementById('c-schedule').addEventListener('change', (e) => { editCSched = parseInt(e.target.value, 10); renderCScheduleForm(true); });
+document.getElementById('c-new').addEventListener('click', () => { editCSched = 0; renderCScheduleForm(true); document.getElementById('c-name').focus(); });
+document.getElementById('c-schedule-form').addEventListener('input', () => { cDirty = true; });
+document.getElementById('c-delete').addEventListener('click', async () => {
+  const s = containerSchedules().find((x) => x.id === editCSched);
+  if (!s || !confirm(`Delete container schedule "${s.name}"? Its ${s.hosts} host(s) go back to updating after their host patch.`)) return;
+  const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
+  toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
+  if (res.ok) { editCSched = null; await loadSchedules(); renderCScheduleForm(true); refresh(); }
+});
+document.getElementById('c-schedule-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = {
+    name: document.getElementById('c-name').value.trim(),
+    enabled: document.getElementById('c-enabled').checked,
+    window_start: document.getElementById('c-start').value,
+    window_end: document.getElementById('c-end').value,
+    timezone: document.getElementById('c-tz').value.trim(),
+    blackout_dates: document.getElementById('c-blackout').value.split(/[\s,]+/).filter(Boolean),
+  };
+  const res = editCSched
+    ? await api(`/api/v1/schedules/${editCSched}`, { method: 'PUT', body: JSON.stringify(body) })
+    : await api('/api/v1/schedules', { method: 'POST', body: JSON.stringify({ ...body, kind: 'containers' }) });
+  toast(res.ok ? `Saved ${body.name}` : (await res.text()).trim());
+  if (!res.ok) return;
+  if (!editCSched) editCSched = (await res.json()).id;
+  document.activeElement.blur();
+  await loadSchedules();
+  renderCScheduleForm(true);
+  renderContainers();
+});
+
 window.addEventListener('hashchange', showTab);
 
 showTab();

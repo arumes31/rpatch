@@ -22,7 +22,9 @@ func scheduleMux() *http.ServeMux {
 
 func TestScheduleHandlers(t *testing.T) {
 	oldCreate, oldSave, oldDelete, oldOrder := createSchedule, saveSchedule, deleteSchedule, setScheduleOrder
-	t.Cleanup(func() { createSchedule, saveSchedule, deleteSchedule, setScheduleOrder = oldCreate, oldSave, oldDelete, oldOrder })
+	t.Cleanup(func() {
+		createSchedule, saveSchedule, deleteSchedule, setScheduleOrder = oldCreate, oldSave, oldDelete, oldOrder
+	})
 	createSchedule = func(s db.Schedule) (int, error) {
 		if s.Name == "Taken" {
 			return 0, db.ErrDuplicateName
@@ -113,5 +115,68 @@ func TestNodePolicyScheduleOnly(t *testing.T) {
 	moved = 0
 	if c := do(`{"auto_reboot":true,"slot":3}`); c != http.StatusNoContent || moved != 0 || policyCalls != 1 {
 		t.Fatalf("policy without schedule moved the host: %d %d", c, moved)
+	}
+}
+
+func TestContainerSettingsAndPolicy(t *testing.T) {
+	oldSave, oldPolicy, oldCP, oldGet := saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule
+	t.Cleanup(func() { saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule = oldSave, oldPolicy, oldCP, oldGet })
+	getSchedule = func(id int) (db.Schedule, error) {
+		switch id {
+		case 4:
+			return db.Schedule{ID: 4, Kind: db.KindContainers}, nil
+		case 5:
+			return db.Schedule{ID: 5, Kind: db.KindHosts}, nil
+		}
+		return db.Schedule{}, sql.ErrNoRows
+	}
+	var saved *db.ContainerSettings
+	saveContainerSettings = func(c db.ContainerSettings) error { saved = &c; return nil }
+	policyCalls := 0
+	setNodePolicy = func(string, bool, bool, int) error { policyCalls++; return nil }
+	var mode string
+	var sched *int
+	setContainerPolicy = func(_ string, m string, s *int) error {
+		if s != nil && *s == 9 {
+			return sql.ErrNoRows
+		}
+		mode, sched = m, s
+		return nil
+	}
+	put := func(h http.HandlerFunc, path, body string) int {
+		rr := httptest.NewRecorder()
+		mux := http.NewServeMux()
+		mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", HandleNodePolicy)
+		mux.HandleFunc("PUT /api/v1/containers/settings", h)
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPut, path, strings.NewReader(body)))
+		return rr.Code
+	}
+	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"cleanup":true,"include_stopped":false,"stop_timeout":120}`); c != http.StatusNoContent || saved == nil || saved.StopTimeout != 120 || saved.IncludeStopped {
+		t.Fatalf("settings: %d %+v", c, saved)
+	}
+	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"stop_timeout":0}`); c != http.StatusBadRequest {
+		t.Fatalf("zero stop timeout: %d", c)
+	}
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"container_mode":"check"}`, http.StatusNoContent},
+		{`{"container_mode":"schedule"}`, http.StatusBadRequest},
+		{`{"container_mode":"bogus"}`, http.StatusBadRequest},
+		{`{"container_schedule_id":4}`, http.StatusBadRequest},
+		{`{"container_mode":"schedule","container_schedule_id":9}`, http.StatusBadRequest},
+		{`{"container_mode":"schedule","container_schedule_id":5}`, http.StatusBadRequest}, // a host schedule
+		{`{"container_mode":"schedule","container_schedule_id":4}`, http.StatusNoContent}, // last: the asserted state
+	} {
+		if c := put(HandleContainerSettings, "/api/v1/nodes/n1/policy", tc.body); c != tc.want {
+			t.Errorf("%s: %d want %d", tc.body, c, tc.want)
+		}
+	}
+	if policyCalls != 0 {
+		t.Fatalf("a container-only body changed the host policy %d times", policyCalls)
+	}
+	if mode != "schedule" || sched == nil || *sched != 4 {
+		t.Fatalf("container policy: %s %v", mode, sched)
 	}
 }

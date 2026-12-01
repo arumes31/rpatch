@@ -8,16 +8,78 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// Schedule kinds.
+const (
+	KindHosts      = "hosts"
+	KindContainers = "containers"
+)
+
+// Container modes of a node.
+var ContainerModes = map[string]bool{"after_host": true, "schedule": true, "check": true, "off": true}
+
+// SetContainerPolicy sets a node's container mode; scheduleID must name a
+// container schedule for mode "schedule" and is cleared otherwise
+// (sql.ErrNoRows for an unknown node or schedule).
+func SetContainerPolicy(nodeID, mode string, scheduleID *int) error {
+	if DB == nil {
+		return errNoDB
+	}
+	if mode != "schedule" {
+		scheduleID = nil
+	} else if scheduleID == nil {
+		return sql.ErrNoRows
+	}
+	res, err := DB.Exec(`UPDATE nodes SET container_mode = $2, container_schedule_id = $3 WHERE mac_address = $1
+		AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM patch_schedules WHERE id = $3 AND kind = 'containers'))`, nodeID, mode, scheduleID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// ContainerSettings are the Watchtower-style options of container updates.
+type ContainerSettings struct {
+	Cleanup        bool `json:"cleanup"`
+	IncludeStopped bool `json:"include_stopped"`
+	ReviveStopped  bool `json:"revive_stopped"`
+	LabelEnable    bool `json:"label_enable"`
+	StopTimeout    int  `json:"stop_timeout"` // seconds
+}
+
+// GetContainerSettings returns the container update options.
+func GetContainerSettings() (ContainerSettings, error) {
+	var c ContainerSettings
+	if DB == nil {
+		return c, errNoDB
+	}
+	err := DB.QueryRow(`SELECT container_cleanup, container_include_stopped, container_revive_stopped, container_label_enable,
+		container_stop_timeout FROM settings WHERE id = 1`).Scan(&c.Cleanup, &c.IncludeStopped, &c.ReviveStopped, &c.LabelEnable, &c.StopTimeout)
+	return c, err
+}
+
+// SaveContainerSettings stores the container update options.
+func SaveContainerSettings(c ContainerSettings) error {
+	if DB == nil {
+		return errNoDB
+	}
+	_, err := DB.Exec(`UPDATE settings SET container_cleanup = $1, container_include_stopped = $2, container_revive_stopped = $3,
+		container_label_enable = $4, container_stop_timeout = $5 WHERE id = 1`, c.Cleanup, c.IncludeStopped, c.ReviveStopped, c.LabelEnable, c.StopTimeout)
+	return err
+}
+
 // ErrDuplicateName is returned when a schedule name is already taken.
 var ErrDuplicateName = errors.New("schedule name already exists")
 
-const scheduleColumns = `id, name, to_char(window_start,'HH24:MI'), to_char(window_end,'HH24:MI'), timezone, enabled,
+const scheduleColumns = `id, name, kind, to_char(window_start,'HH24:MI'), to_char(window_end,'HH24:MI'), timezone, enabled,
 	to_char(last_run_date,'YYYY-MM-DD'), blackout_dates`
 
 func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	var s Schedule
 	var blackout string
-	err := row.Scan(&s.ID, &s.Name, &s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate, &blackout)
+	err := row.Scan(&s.ID, &s.Name, &s.Kind, &s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate, &blackout)
 	s.BlackoutDates = []string{}
 	if blackout != "" {
 		s.BlackoutDates = strings.Split(blackout, ",")
@@ -68,9 +130,12 @@ func CreateSchedule(s Schedule) (int, error) {
 		return 0, errNoDB
 	}
 	var id int
-	err := DB.QueryRow(`INSERT INTO patch_schedules (name, window_start, window_end, timezone, enabled, blackout_dates)
-		VALUES ($1, $2::time, $3::time, $4, $5, $6) RETURNING id`,
-		s.Name, s.WindowStart, s.WindowEnd, s.Timezone, s.Enabled, strings.Join(s.BlackoutDates, ",")).Scan(&id)
+	if s.Kind == "" {
+		s.Kind = KindHosts
+	}
+	err := DB.QueryRow(`INSERT INTO patch_schedules (name, window_start, window_end, timezone, enabled, blackout_dates, kind)
+		VALUES ($1, $2::time, $3::time, $4, $5, $6, $7) RETURNING id`,
+		s.Name, s.WindowStart, s.WindowEnd, s.Timezone, s.Enabled, strings.Join(s.BlackoutDates, ","), s.Kind).Scan(&id)
 	return id, nameErr(err)
 }
 
@@ -98,14 +163,24 @@ func DeleteSchedule(id int) error {
 	if DB == nil {
 		return errNoDB
 	}
-	res, err := DB.Exec(`DELETE FROM patch_schedules WHERE id = $1 AND id <> $2`, id, DefaultSchedule)
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Hosts on a deleted container schedule go back to "after the host patch".
+	if _, err := tx.Exec(`UPDATE nodes SET container_mode = 'after_host', container_schedule_id = NULL
+		WHERE container_schedule_id = $1`, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM patch_schedules WHERE id = $1 AND id <> $2`, id, DefaultSchedule)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	return tx.Commit()
 }
 
 // MarkScheduleDone records that the schedule's window of the given local
@@ -125,7 +200,7 @@ func SetNodeSchedule(nodeID string, scheduleID int) error {
 		return errNoDB
 	}
 	res, err := DB.Exec(`UPDATE nodes SET schedule_id = $2 WHERE mac_address = $1
-		AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $2)`, nodeID, scheduleID)
+		AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $2 AND kind = 'hosts')`, nodeID, scheduleID)
 	if err != nil {
 		return err
 	}
@@ -149,7 +224,7 @@ func SetScheduleOrder(scheduleID int, nodeIDs []string) error {
 	defer func() { _ = tx.Rollback() }()
 	for i, id := range nodeIDs {
 		res, err := tx.Exec(`UPDATE nodes SET schedule_id = $2, slot = $3 WHERE mac_address = $1
-			AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $2)`, id, scheduleID, (i+1)*10)
+			AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $2 AND kind = 'hosts')`, id, scheduleID, (i+1)*10)
 		if err != nil {
 			return err
 		}

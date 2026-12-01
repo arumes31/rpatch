@@ -38,7 +38,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if open, _ := OpenJob(node); open != id {
 		t.Fatalf("OpenJob = %q want %q", open, id)
 	}
-	if err := RecordResult(node, id, "check_updates", true, "", "Inst foo", false, 3); err != nil {
+	if err := RecordResult(node, id, "check_updates", true, "", "Inst foo", false, 3, -1); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.State != "ok" || j.FinishedAt == nil || j.Output != "Inst foo" {
@@ -47,13 +47,13 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if n, _ := GetNode(node); n.PendingUpdates != 3 || n.LastCheckAt == nil || n.LastPatchAt != nil {
 		t.Fatalf("after check: %+v", n)
 	}
-	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0); err == nil {
+	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0, -1); err == nil {
 		t.Fatal("a node recorded a result for another node's job")
 	}
 
 	// patch -> ok, reboot needed
 	id, _ = CreateJob(node, "apply_updates", "schedule", "boot-1")
-	if err := RecordResult(node, id, "apply_updates", true, "", "done", true, 0); err != nil {
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", true, 0, -1); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); n.PendingUpdates != 0 || !n.RebootRequired || n.LastPatchAt == nil {
@@ -62,7 +62,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 
 	// reboot -> rebooting -> ok once the boot ID changes
 	id, _ = CreateJob(node, "reboot", "schedule", "boot-1")
-	if err := RecordResult(node, id, "reboot", true, "", "rebooting", true, -1); err != nil {
+	if err := RecordResult(node, id, "reboot", true, "", "rebooting", true, -1, -1); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.State != "rebooting" || j.FinishedAt != nil {
@@ -172,7 +172,7 @@ func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
 	if j, _ := GetJob(id); j.Output != "Unpacking libc6..." {
 		t.Fatalf("progress: %q", j.Output)
 	}
-	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0); err != nil {
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0, -1); err != nil {
 		t.Fatal(err)
 	}
 	_ = UpdateJobProgress(node, id, "late")

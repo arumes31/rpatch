@@ -217,11 +217,11 @@ func TestHandleAgentDownload(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /download/{file}", HandleAgentDownload)
 	for path, want := range map[string]int{
-		"/download/rpatch-agent-linux-amd64": http.StatusOK,
-		"/download/rpatch-agent-linux-arm64": http.StatusNotFound, // not built
-		"/download/agent.manifest":           http.StatusNotFound,
+		"/download/rpatch-agent-linux-amd64":              http.StatusOK,
+		"/download/rpatch-agent-linux-arm64":              http.StatusNotFound, // not built
+		"/download/agent.manifest":                        http.StatusNotFound,
 		"/download/rpatch-agent-linux-amd64.manifest.sig": http.StatusOK,
-		"/download/..%2Fsecret":              http.StatusNotFound,
+		"/download/..%2Fsecret":                           http.StatusNotFound,
 	} {
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))

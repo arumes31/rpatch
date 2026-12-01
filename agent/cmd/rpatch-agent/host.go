@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/arumes31/rpatch/agent/internal/containers"
 	"github.com/arumes31/rpatch/agent/internal/updater"
 	"github.com/coreos/go-systemd/v22/daemon"
 )
@@ -39,6 +40,25 @@ type HostMetrics struct {
 	SwapTotal   uint64       `json:"swap_total"`
 	SwapFree    uint64       `json:"swap_free"`
 	AutoUpdates bool         `json:"auto_updates"` // unattended-upgrades enabled
+	// Docker is set when a Docker daemon answers; the controller only sends
+	// container jobs to agents that report it.
+	Docker *DockerMetrics `json:"docker,omitempty"`
+}
+
+// DockerMetrics counts the host's containers.
+type DockerMetrics struct {
+	Containers int `json:"containers"`
+	Running    int `json:"running"`
+}
+
+var dockerInfoFunc = func() *DockerMetrics {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	total, running, ok := containers.Info(ctx)
+	if !ok {
+		return nil
+	}
+	return &DockerMetrics{Containers: total, Running: running}
 }
 
 var (
@@ -57,7 +77,7 @@ func readProc(name string) string {
 
 // collectMetrics reads disk, memory, load and uptime. Missing values stay 0.
 func collectMetrics() *HostMetrics {
-	m := &HostMetrics{CPUs: runtime.NumCPU(), AutoUpdates: autoUpdates.Load()}
+	m := &HostMetrics{CPUs: runtime.NumCPU(), AutoUpdates: autoUpdates.Load(), Docker: dockerInfoFunc()}
 	seen := map[uint64]bool{}
 	for _, p := range []string{"/", "/var", "/boot"} {
 		free, total, err := diskUsageFunc(p)

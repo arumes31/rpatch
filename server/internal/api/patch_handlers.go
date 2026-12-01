@@ -19,13 +19,13 @@ import (
 
 // Test seams.
 var (
-	listNodes     = db.ListNodes
-	openJob       = db.OpenJob
-	getJob        = db.GetJob
-	listJobs      = db.ListJobs
-	isOnline      = fleet.Registry.IsOnline
-	dispatch      = patching.Dispatch
-	setNodePolicy = db.SetNodePolicy
+	listNodes      = db.ListNodes
+	openJob        = db.OpenJob
+	getJob         = db.GetJob
+	listJobs       = db.ListJobs
+	isOnline       = fleet.Registry.IsOnline
+	dispatch       = patching.Dispatch
+	setNodePolicy  = db.SetNodePolicy
 	getSettings    = db.GetSettings
 	saveSettings   = db.SaveSettings
 	setDisplayName = db.SetDisplayName
@@ -62,7 +62,8 @@ func nodeViews() ([]NodeView, error) {
 			// A rebooting node is expected to be offline; other jobs of an
 			// offline node only finish when it returns.
 			if j, err := getJob(id); err == nil && (v.Online || j.Action == "reboot") {
-				v.Status = map[string]string{"apply_updates": "patching", "check_updates": "checking", "reboot": "rebooting"}[j.Action]
+				v.Status = map[string]string{"apply_updates": "patching", "check_updates": "checking", "reboot": "rebooting",
+					"check_containers": "checking containers", "update_containers": "updating containers"}[j.Action]
 			}
 		}
 		if v.Status == "" {
@@ -138,13 +139,15 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || !patching.Actions[req.Action] {
-		http.Error(w, "action must be check_updates, apply_updates, reboot or update_agent", http.StatusBadRequest)
+		http.Error(w, "action must be check_updates, apply_updates, reboot, update_agent, check_containers or update_containers", http.StatusBadRequest)
 		return
 	}
 	id, err := dispatch(r.PathValue("id"), req.Action, "manual")
 	switch {
 	case errors.Is(err, patching.ErrOffline):
 		http.Error(w, "Node is offline", http.StatusConflict)
+	case errors.Is(err, patching.ErrNoDocker):
+		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, patching.ErrBusy):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "node already has a running job", "job_id": id})
 	case err != nil:
@@ -165,14 +168,33 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 		Slot        *int    `json:"slot"`
 		DisplayName *string `json:"display_name"`
 		ScheduleID  *int    `json:"schedule_id"`
+		// Container updates: after_host, schedule (with container_schedule_id), check or off.
+		ContainerMode       *string `json:"container_mode"`
+		ContainerScheduleID *int    `json:"container_schedule_id"`
 	}
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req)
 	// A body with only display_name and/or schedule_id keeps the policy.
-	extrasOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && (req.DisplayName != nil || req.ScheduleID != nil)
+	extrasOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && (req.DisplayName != nil || req.ScheduleID != nil || req.ContainerMode != nil)
 	if err != nil || (req.Slot != nil && (*req.Slot < 0 || *req.Slot > 10000)) ||
-		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) || (req.ScheduleID != nil && *req.ScheduleID < 1) {
+		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) || (req.ScheduleID != nil && *req.ScheduleID < 1) ||
+		(req.ContainerMode == nil && req.ContainerScheduleID != nil) ||
+		(req.ContainerMode != nil && (!db.ContainerModes[*req.ContainerMode] || (*req.ContainerMode == "schedule") != (req.ContainerScheduleID != nil))) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
+	}
+	// Check the container schedule before any write, so an invalid one
+	// leaves the host schedule and policy untouched.
+	if req.ContainerScheduleID != nil {
+		cs, cerr := getSchedule(*req.ContainerScheduleID)
+		switch {
+		case errors.Is(cerr, sql.ErrNoRows) || (cerr == nil && cs.Kind != db.KindContainers):
+			http.Error(w, "Unknown host or container schedule", http.StatusBadRequest)
+			return
+		case cerr != nil:
+			log.Printf("Reading container schedule failed: %v", cerr)
+			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
+			return
+		}
 	}
 	// The schedule move goes first: it checks the schedule inside the same
 	// UPDATE, so an unknown or just deleted schedule changes nothing.
@@ -187,6 +209,17 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		case serr != nil:
 			log.Printf("Saving schedule failed: %v", serr)
+			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
+			return
+		}
+	}
+	if req.ContainerMode != nil {
+		switch cerr := setContainerPolicy(r.PathValue("id"), *req.ContainerMode, req.ContainerScheduleID); {
+		case errors.Is(cerr, sql.ErrNoRows):
+			http.Error(w, "Unknown host or container schedule", http.StatusBadRequest)
+			return
+		case cerr != nil:
+			log.Printf("Saving container policy failed: %v", cerr)
 			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
 			return
 		}
