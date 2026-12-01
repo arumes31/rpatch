@@ -30,16 +30,19 @@ type client struct {
 	base string // "http://docker" for the socket, a test server URL in tests
 }
 
+// socketTransport is shared, so heartbeats (Info every 30 s) reuse one
+// connection instead of leaving idle sockets behind.
+var socketTransport = &http.Transport{
+	DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", Socket)
+	},
+	MaxIdleConns:    2,
+	IdleConnTimeout: 90 * time.Second,
+}
+
 func newSocketClient() *client {
-	return &client{
-		http: &http.Client{Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", Socket)
-			},
-		}},
-		base: "http://docker",
-	}
+	return &client{http: &http.Client{Transport: socketTransport}, base: "http://docker"}
 }
 
 // Available reports whether a Docker daemon answers on Socket.

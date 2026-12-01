@@ -61,7 +61,8 @@ func runWatchdog(agentPath string, sigChan <-chan os.Signal) {
 				_ = cmd.Process.Signal(sig)
 			}
 			select {
-			case <-done:
+			case err := <-done:
+				log.Printf("Watchdog: agent exited: %v", err)
 			case <-time.After(10 * time.Second):
 				log.Printf("Watchdog: Agent did not exit in time, killing.")
 				if cmd.Process != nil {
