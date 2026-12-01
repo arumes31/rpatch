@@ -299,6 +299,7 @@ function resources(n) {
 
 // openPackages keeps package lists open across the periodic re-render.
 const openPackages = new Set();
+const packageScroll = new Map();
 // updatesCell shows the pending count; with a package list from the last
 // check it expands to name, versions and a security flag.
 function updatesCell(n, pending) {
@@ -308,9 +309,13 @@ function updatesCell(n, pending) {
   const summary = el('summary', { 'aria-label': `${list.length} updates for ${nameOf(n)}${sec ? ', ' + sec + ' security' : ''}` }, pending);
   if (sec) summary.append(' ', pill(sec + ' security', 's-bad'));
   const d = el('details', { class: 'pkgs' }, summary, el('ul', {}, ...list.map((p) => el('li', { class: p.security === true ? 'sec' : '' },
-    el('b', {}, String(p.name)), ' ', el('span', { class: 'muted' }, `${p.from ? String(p.from) + ' → ' : ''}${String(p.to || '')}`)))));
+    el('b', {}, String(p.name)), p.security === true ? el('span', { class: 'sec-tag' }, ' security') : '', ' ', el('span', { class: 'muted' }, `${p.from ? String(p.from) + ' → ' : ''}${String(p.to || '')}`)))));
   d.open = openPackages.has(n.id);
   d.addEventListener('toggle', () => { if (d.open) openPackages.add(n.id); else openPackages.delete(n.id); });
+  // Keep the scroll position of an open list across the periodic re-render.
+  const ul = d.querySelector('ul');
+  requestAnimationFrame(() => { ul.scrollTop = packageScroll.get(n.id) || 0; });
+  ul.addEventListener('scroll', () => packageScroll.set(n.id, ul.scrollTop));
   return d;
 }
 

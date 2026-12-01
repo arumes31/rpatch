@@ -128,12 +128,14 @@ func TestPackageList(t *testing.T) {
 	for _, r := range []Result{
 		{Action: "check_updates"},
 		{Action: "check_updates", Packages: []byte(`null`)},
-		{Action: "check_updates", Packages: []byte(`{"name":"x"}`)},
 		{Action: "apply_updates", Packages: []byte(`[]`)},
 	} {
 		if got := packageList(r); got != nil {
 			t.Errorf("%s %s: got %s", r.Action, r.Packages, got)
 		}
+	}
+	if got := packageList(Result{Action: "check_updates", Packages: []byte(`{"name":"x"}`)}); string(got) != "null" {
+		t.Errorf("rejected report must mark the list unknown: %s", got)
 	}
 	if got := packageList(Result{Action: "check_updates", Packages: []byte(`[]`)}); string(got) != "[]" {
 		t.Errorf("empty list: %s", got)

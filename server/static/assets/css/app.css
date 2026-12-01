@@ -189,5 +189,6 @@ code.cmd { display: block; font-family: var(--mono); font-size: var(--fs-sm); li
 .pkgs summary { cursor: pointer; white-space: nowrap; }
 .pkgs ul { margin: 0.4rem 0 0; padding: 0; list-style: none; max-height: 14rem; overflow: auto; font-size: 0.75rem; width: 12rem; }
 .pkgs li { padding: 0.1rem 0; white-space: normal; overflow-wrap: anywhere; }
-.pkgs li.sec b { color: var(--bad); }
+.pkgs li.sec b, .pkgs .sec-tag { color: var(--bad); }
+.pkgs .sec-tag { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; }
 fieldset.form { border: 0; margin: 0; min-width: 0; }
