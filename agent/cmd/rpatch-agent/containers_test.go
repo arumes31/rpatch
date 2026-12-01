@@ -37,6 +37,24 @@ func TestContainerJob(t *testing.T) {
 	}
 }
 
+// waitProbeDone waits until the background probe stored its result.
+func waitProbeDone(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		dockerMu.Lock()
+		done := !dockerProbing
+		dockerMu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("probe did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestDockerInfoIsCachedAndProbedInBackground(t *testing.T) {
 	oldProbe, oldSocket := dockerProbe, containers.Socket
 	t.Cleanup(func() {
@@ -55,10 +73,7 @@ func TestDockerInfoIsCachedAndProbedInBackground(t *testing.T) {
 		t.Fatal("first heartbeat must not wait for the probe")
 	}
 	<-probed
-	deadline := time.Now().Add(2 * time.Second)
-	for dockerInfoFunc() == nil && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitProbeDone(t)
 	if m := dockerInfoFunc(); m == nil || m.Containers != 3 {
 		t.Fatalf("cached value: %+v", m)
 	}
@@ -69,7 +84,7 @@ func TestDockerInfoIsCachedAndProbedInBackground(t *testing.T) {
 	dockerMu.Unlock()
 	_ = dockerInfoFunc()
 	<-probed
-	time.Sleep(20 * time.Millisecond)
+	waitProbeDone(t)
 	if m := dockerInfoFunc(); m == nil || m.Containers != 3 {
 		t.Fatalf("a slow probe dropped Docker: %+v", m)
 	}
