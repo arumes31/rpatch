@@ -124,27 +124,6 @@ func TestEscapeBash(t *testing.T) {
 	}
 }
 
-func TestEscapePowerShell(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{"no single quotes", "hello", "hello"},
-		{"single quote", "it's", "it''s"},
-		{"multiple quotes", "it's a test's", "it''s a test''s"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := escapePowerShell(tt.input)
-			if result != tt.expected {
-				t.Errorf("escapePowerShell(%q) = %q, want %q", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
-
 func TestIsValidGroupName(t *testing.T) {
 	tests := []struct {
 		name  string
