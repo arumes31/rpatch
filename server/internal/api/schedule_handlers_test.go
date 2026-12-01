@@ -2,6 +2,8 @@ package api
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -120,7 +122,9 @@ func TestNodePolicyScheduleOnly(t *testing.T) {
 
 func TestContainerSettingsAndPolicy(t *testing.T) {
 	oldSave, oldPolicy, oldCP, oldGet := saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule
-	t.Cleanup(func() { saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule = oldSave, oldPolicy, oldCP, oldGet })
+	t.Cleanup(func() {
+		saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule = oldSave, oldPolicy, oldCP, oldGet
+	})
 	getSchedule = func(id int) (db.Schedule, error) {
 		switch id {
 		case 4:
@@ -167,7 +171,7 @@ func TestContainerSettingsAndPolicy(t *testing.T) {
 		{`{"container_schedule_id":4}`, http.StatusBadRequest},
 		{`{"container_mode":"schedule","container_schedule_id":9}`, http.StatusBadRequest},
 		{`{"container_mode":"schedule","container_schedule_id":5}`, http.StatusBadRequest}, // a host schedule
-		{`{"container_mode":"schedule","container_schedule_id":4}`, http.StatusNoContent}, // last: the asserted state
+		{`{"container_mode":"schedule","container_schedule_id":4}`, http.StatusNoContent},  // last: the asserted state
 	} {
 		if c := put(HandleContainerSettings, "/api/v1/nodes/n1/policy", tc.body); c != tc.want {
 			t.Errorf("%s: %d want %d", tc.body, c, tc.want)
@@ -178,5 +182,63 @@ func TestContainerSettingsAndPolicy(t *testing.T) {
 	}
 	if mode != "schedule" || sched == nil || *sched != 4 {
 		t.Fatalf("container policy: %s %v", mode, sched)
+	}
+}
+
+func TestHandleSchedulesListAndSettingsGet(t *testing.T) {
+	oldList, oldNodes, oldGetCS, oldGet := listSchedules, listNodes, getContainerSettings, getSchedule
+	t.Cleanup(func() {
+		listSchedules, listNodes, getContainerSettings, getSchedule = oldList, oldNodes, oldGetCS, oldGet
+	})
+	listSchedules = func() ([]db.Schedule, error) {
+		return []db.Schedule{
+			{ID: 1, Name: "Default", Kind: db.KindHosts, WindowStart: "03:00", WindowEnd: "05:30", Timezone: "UTC", Enabled: true},
+			{ID: 2, Name: "C", Kind: db.KindContainers, WindowStart: "04:00", WindowEnd: "05:00", Timezone: "UTC"},
+		}, nil
+	}
+	two := 2
+	listNodes = func() ([]db.Node, error) {
+		return []db.Node{{ID: "a", ScheduleID: 1}, {ID: "b", ScheduleID: 1, ContainerMode: "schedule", ContainerScheduleID: &two}}, nil
+	}
+	rr := httptest.NewRecorder()
+	HandleSchedules(rr, httptest.NewRequest(http.MethodGet, "/api/v1/schedules", nil))
+	var got []ScheduleView
+	if err := json.NewDecoder(rr.Body).Decode(&got); err != nil || len(got) != 2 || got[0].Hosts != 2 || got[1].Hosts != 1 || got[0].NextRun == "" || got[1].NextRun != "" {
+		t.Fatalf("list: %d %+v %v", rr.Code, got, err)
+	}
+	listSchedules = func() ([]db.Schedule, error) { return nil, errors.New("down") }
+	rr = httptest.NewRecorder()
+	HandleSchedules(rr, httptest.NewRequest(http.MethodGet, "/api/v1/schedules", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("list error: %d", rr.Code)
+	}
+
+	getContainerSettings = func() (db.ContainerSettings, error) {
+		return db.ContainerSettings{Cleanup: true, StopTimeout: 300}, nil
+	}
+	rr = httptest.NewRecorder()
+	HandleContainerSettings(rr, httptest.NewRequest(http.MethodGet, "/api/v1/containers/settings", nil))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"stop_timeout":300`) {
+		t.Fatalf("settings get: %d %s", rr.Code, rr.Body)
+	}
+	getContainerSettings = func() (db.ContainerSettings, error) { return db.ContainerSettings{}, errors.New("down") }
+	rr = httptest.NewRecorder()
+	HandleContainerSettings(rr, httptest.NewRequest(http.MethodGet, "/api/v1/containers/settings", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("settings get error: %d", rr.Code)
+	}
+
+	getSchedule = func(id int) (db.Schedule, error) {
+		if id == 2 {
+			return db.Schedule{ID: 2}, nil
+		}
+		return db.Schedule{}, sql.ErrNoRows
+	}
+	for q, want := range map[string]int{"?schedule=x": http.StatusBadRequest, "?schedule=9": http.StatusNotFound} {
+		rr = httptest.NewRecorder()
+		HandleWindowRun(rr, httptest.NewRequest(http.MethodPost, "/api/v1/window/run"+q, nil))
+		if rr.Code != want {
+			t.Errorf("window run %s: %d want %d", q, rr.Code, want)
+		}
 	}
 }
