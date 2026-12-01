@@ -119,3 +119,23 @@ func TestBlackoutDates(t *testing.T) {
 		t.Fatalf("next start: %v %v", next, err)
 	}
 }
+
+func TestPackageList(t *testing.T) {
+	ok := packageList(Result{Action: "check_updates", Packages: []byte(`[{"name":"libc6","from":"1","to":"2","security":true,"extra":"<script>"}]`)})
+	if string(ok) != `[{"name":"libc6","from":"1","to":"2","security":true}]` {
+		t.Fatalf("list: %s", ok)
+	}
+	for _, r := range []Result{
+		{Action: "check_updates"},
+		{Action: "check_updates", Packages: []byte(`null`)},
+		{Action: "check_updates", Packages: []byte(`{"name":"x"}`)},
+		{Action: "apply_updates", Packages: []byte(`[]`)},
+	} {
+		if got := packageList(r); got != nil {
+			t.Errorf("%s %s: got %s", r.Action, r.Packages, got)
+		}
+	}
+	if got := packageList(Result{Action: "check_updates", Packages: []byte(`[]`)}); string(got) != "[]" {
+		t.Errorf("empty list: %s", got)
+	}
+}
