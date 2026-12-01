@@ -34,8 +34,8 @@ document.getElementById('login-form').addEventListener('submit', async (event) =
       body: JSON.stringify({ token: document.getElementById('token').value }),
     });
     if (res.ok) { location.href = '/'; return; }
-    errorEl.textContent = res.status === 429 ? 'Too many attempts. Wait a minute.' : 'Invalid token';
-    if (res.status !== 429) document.getElementById('token').setAttribute('aria-invalid', 'true');
+    errorEl.textContent = res.status === 429 ? 'Too many attempts. Wait a minute.' : res.status === 401 ? 'Invalid token' : 'Sign-in failed. Please try again.';
+    if (res.status === 401) document.getElementById('token').setAttribute('aria-invalid', 'true');
   } catch (err) {
     errorEl.textContent = 'Connection failed. Please try again.';
   }

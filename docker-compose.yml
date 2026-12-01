@@ -51,7 +51,7 @@ services:
     volumes:
       - ./data/server:/app/data
     labels:
-      # Update deliberately (docker compose pull && up -d), not by an
+      # Update deliberately (docker compose pull && docker compose up -d), not by an
       # auto-updater during a patch window.
       com.centurylinklabs.watchtower.enable: "false"
 
