@@ -184,5 +184,5 @@ code.cmd { display: block; font-family: var(--mono); font-size: var(--fs-sm); li
   .host .icon { width: 32px; height: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition-duration: 0s !important; animation: none !important; }
+  *, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation: none !important; }
 }
