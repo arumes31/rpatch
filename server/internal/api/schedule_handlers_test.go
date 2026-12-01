@@ -119,8 +119,17 @@ func TestNodePolicyScheduleOnly(t *testing.T) {
 }
 
 func TestContainerSettingsAndPolicy(t *testing.T) {
-	oldSave, oldPolicy, oldCP := saveContainerSettings, setNodePolicy, setContainerPolicy
-	t.Cleanup(func() { saveContainerSettings, setNodePolicy, setContainerPolicy = oldSave, oldPolicy, oldCP })
+	oldSave, oldPolicy, oldCP, oldGet := saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule
+	t.Cleanup(func() { saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule = oldSave, oldPolicy, oldCP, oldGet })
+	getSchedule = func(id int) (db.Schedule, error) {
+		switch id {
+		case 4:
+			return db.Schedule{ID: 4, Kind: db.KindContainers}, nil
+		case 5:
+			return db.Schedule{ID: 5, Kind: db.KindHosts}, nil
+		}
+		return db.Schedule{}, sql.ErrNoRows
+	}
 	var saved *db.ContainerSettings
 	saveContainerSettings = func(c db.ContainerSettings) error { saved = &c; return nil }
 	policyCalls := 0
@@ -157,6 +166,7 @@ func TestContainerSettingsAndPolicy(t *testing.T) {
 		{`{"container_mode":"bogus"}`, http.StatusBadRequest},
 		{`{"container_schedule_id":4}`, http.StatusBadRequest},
 		{`{"container_mode":"schedule","container_schedule_id":9}`, http.StatusBadRequest},
+		{`{"container_mode":"schedule","container_schedule_id":5}`, http.StatusBadRequest}, // a host schedule
 		{`{"container_mode":"schedule","container_schedule_id":4}`, http.StatusNoContent}, // last: the asserted state
 	} {
 		if c := put(HandleContainerSettings, "/api/v1/nodes/n1/policy", tc.body); c != tc.want {

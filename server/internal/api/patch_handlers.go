@@ -182,6 +182,20 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
 	}
+	// Check the container schedule before any write, so an invalid one
+	// leaves the host schedule and policy untouched.
+	if req.ContainerScheduleID != nil {
+		cs, cerr := getSchedule(*req.ContainerScheduleID)
+		switch {
+		case errors.Is(cerr, sql.ErrNoRows) || (cerr == nil && cs.Kind != db.KindContainers):
+			http.Error(w, "Unknown host or container schedule", http.StatusBadRequest)
+			return
+		case cerr != nil:
+			log.Printf("Reading container schedule failed: %v", cerr)
+			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
+			return
+		}
+	}
 	// The schedule move goes first: it checks the schedule inside the same
 	// UPDATE, so an unknown or just deleted schedule changes nothing.
 	if req.ScheduleID != nil {

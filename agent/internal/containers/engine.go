@@ -104,6 +104,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		return rep, fmt.Errorf("listing containers: %w", err)
 	}
 	var all, cands []container
+	inspected := map[string]container{}
 	for _, it := range list {
 		ct, err := c.inspect(ctx, it.ID)
 		if err != nil {
@@ -111,6 +112,10 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			rep.logf("inspect %.12s failed: %v", it.ID, err)
 			continue
 		}
+		inspected[ct.name()] = ct
+	}
+	c.recoverLeftovers(ctx, inspected, rep)
+	for _, ct := range inspected {
 		all = append(all, ct)
 		if reason := skipReason(ct, o); reason != "" {
 			if reason != "stopped" {
@@ -220,6 +225,36 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		}
 	}
 	return rep, nil
+}
+
+// recoverLeftovers handles containers an interrupted update left renamed to
+// <name>-rpatch-old: when no container holds the original name any more, the
+// old container is renamed back and started. Leftovers always count as
+// failures, so the job is not reported green while one exists.
+func (c *client) recoverLeftovers(ctx context.Context, byName map[string]container, rep *Report) {
+	for name, ct := range byName {
+		orig, ok := strings.CutSuffix(name, oldSuffix)
+		if !ok {
+			continue
+		}
+		rep.Failed++
+		if _, taken := byName[orig]; taken {
+			rep.logf("leftover %s from an interrupted update: %s exists; check and remove the leftover by hand", name, orig)
+			continue
+		}
+		err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/rename?name="+url.QueryEscape(orig), nil, nil)
+		if err == nil {
+			err = c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil)
+		}
+		if err != nil {
+			rep.logf("leftover %s from an interrupted update could not be restored: %v", name, err)
+			continue
+		}
+		rep.logf("restored %s from an interrupted update", orig)
+		delete(byName, name)
+		ct.Name, ct.State.Running = "/"+orig, true
+		byName[orig] = ct
+	}
 }
 
 // dependants returns the containers that share ct's network namespace.
@@ -409,6 +444,10 @@ func (c *client) verify(ctx context.Context, id string) error {
 		}
 		if !ct.State.Running {
 			return fmt.Errorf("new container stopped (exit code %d)", ct.State.ExitCode)
+		}
+		// Docker reports a container in its restart backoff as running.
+		if ct.State.Status == "restarting" || ct.RestartCount > 0 {
+			return fmt.Errorf("new container keeps restarting (exit code %d)", ct.State.ExitCode)
 		}
 		elapsed := time.Since(start)
 		switch {
