@@ -105,7 +105,9 @@
     </div>
     <div class="panel">
       <div class="panel-head"><h2>Update options</h2></div>
-      <form id="c-options" class="form">
+      <p class="muted help" id="c-options-error" role="status"></p>
+      <form id="c-options">
+        <fieldset id="c-options-fields" class="form" disabled>
         <label for="c-cleanup">Remove old images</label><input type="checkbox" id="c-cleanup">
         <label for="c-include-stopped">Update stopped containers</label><input type="checkbox" id="c-include-stopped">
         <label for="c-revive">Start them after the update</label><input type="checkbox" id="c-revive">
@@ -113,6 +115,7 @@
         <span></span><span class="muted help" id="c-label-help">Only containers labelled <span class="mono">com.centurylinklabs.watchtower.enable=true</span>.</span>
         <label for="c-timeout">Stop timeout (seconds)</label><input type="number" id="c-timeout" min="1" max="3600" required>
         <span></span><span class="row"><button class="primary" type="submit">Save</button></span>
+        </fieldset>
       </form>
     </div>
   </section>
@@ -255,6 +258,7 @@ async function savePolicy(node, body) {
   toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
   if (res.ok && what === 'schedule') loadSchedules();
   refresh();
+  return res.ok;
 }
 
 function gib(b) { return (b / 2 ** 30).toFixed(b < 10 * 2 ** 30 ? 1 : 0) + ' GiB'; }
@@ -791,7 +795,15 @@ function renderContainers() {
         }
         body.container_schedule_id = parseInt(sched.value || list[0].id, 10);
       }
-      savePolicy(n, body);
+      // One request per row at a time, so the last choice is what is stored.
+      mode.disabled = sched.disabled = true;
+      savePolicy(n, body).then((ok) => {
+        mode.disabled = sched.disabled = false;
+        if (ok) return;
+        mode.value = n.container_mode; // show what the server still has
+        if (n.container_schedule_id) sched.value = String(n.container_schedule_id);
+        sched.classList.toggle('hidden', n.container_mode !== 'schedule');
+      });
     };
     mode.addEventListener('change', () => { sched.classList.toggle('hidden', mode.value !== 'schedule'); save(); });
     sched.addEventListener('change', save);
@@ -812,9 +824,11 @@ function renderContainers() {
   renderCScheduleForm();
 }
 
-function renderCScheduleForm() {
+let cDirty = false; // unsaved edits in the container schedule form
+function renderCScheduleForm(force) {
   const form = document.getElementById('c-schedule-form');
-  if (form.contains(document.activeElement)) return;
+  if (!force && (cDirty || form.contains(document.activeElement))) return;
+  cDirty = false;
   const list = containerSchedules();
   if (editCSched === null || (editCSched && !list.some((s) => s.id === editCSched))) editCSched = list.length ? list[0].id : 0;
   const sel = document.getElementById('c-schedule');
@@ -833,8 +847,16 @@ function renderCScheduleForm() {
 }
 
 async function loadContainerOptions() {
-  const res = await api('/api/v1/containers/settings');
-  if (!res.ok) return;
+  const fs = document.getElementById('c-options-fields');
+  const res = await api('/api/v1/containers/settings').catch(() => null);
+  if (!res || !res.ok) {
+    // Never let defaults overwrite the stored options.
+    fs.disabled = true;
+    document.getElementById('c-options-error').textContent = 'Could not load the options. Open the tab again to retry.';
+    return;
+  }
+  document.getElementById('c-options-error').textContent = '';
+  fs.disabled = false;
   const o = await res.json();
   document.getElementById('c-cleanup').checked = o.cleanup;
   document.getElementById('c-include-stopped').checked = o.include_stopped;
@@ -855,14 +877,15 @@ document.getElementById('c-options').addEventListener('submit', async (e) => {
   const res = await api('/api/v1/containers/settings', { method: 'PUT', body: JSON.stringify(body) });
   toast(res.ok ? 'Container options saved' : (await res.text()).trim());
 });
-document.getElementById('c-schedule').addEventListener('change', (e) => { editCSched = parseInt(e.target.value, 10); renderCScheduleForm(); });
-document.getElementById('c-new').addEventListener('click', () => { editCSched = 0; renderCScheduleForm(); document.getElementById('c-name').focus(); });
+document.getElementById('c-schedule').addEventListener('change', (e) => { editCSched = parseInt(e.target.value, 10); renderCScheduleForm(true); });
+document.getElementById('c-new').addEventListener('click', () => { editCSched = 0; renderCScheduleForm(true); document.getElementById('c-name').focus(); });
+document.getElementById('c-schedule-form').addEventListener('input', () => { cDirty = true; });
 document.getElementById('c-delete').addEventListener('click', async () => {
   const s = containerSchedules().find((x) => x.id === editCSched);
   if (!s || !confirm(`Delete container schedule "${s.name}"? Its ${s.hosts} host(s) go back to updating after their host patch.`)) return;
   const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
   toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
-  if (res.ok) { editCSched = null; await loadSchedules(); refresh(); }
+  if (res.ok) { editCSched = null; await loadSchedules(); renderCScheduleForm(true); refresh(); }
 });
 document.getElementById('c-schedule-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -882,6 +905,7 @@ document.getElementById('c-schedule-form').addEventListener('submit', async (e) 
   if (!editCSched) editCSched = (await res.json()).id;
   document.activeElement.blur();
   await loadSchedules();
+  renderCScheduleForm(true);
   renderContainers();
 });
 
