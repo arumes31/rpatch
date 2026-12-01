@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/arumes31/rpatch/agent/internal/containers"
 )
@@ -33,5 +34,58 @@ func TestContainerJob(t *testing.T) {
 	}
 	if r = containerJob(context.Background(), CommandPayload{ID: "j3", Action: "check_containers"}); r.Success || r.ContainersPending != -1 {
 		t.Fatalf("daemon error: %+v", r)
+	}
+}
+
+// waitProbeDone waits until the background probe stored its result.
+func waitProbeDone(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		dockerMu.Lock()
+		done := !dockerProbing
+		dockerMu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("probe did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestDockerInfoIsCachedAndProbedInBackground(t *testing.T) {
+	oldProbe, oldSocket := dockerProbe, containers.Socket
+	t.Cleanup(func() {
+		dockerProbe, containers.Socket = oldProbe, oldSocket
+		dockerMu.Lock()
+		dockerLast, dockerProbed, dockerProbing = nil, time.Time{}, false
+		dockerMu.Unlock()
+	})
+	containers.Socket = t.TempDir() // exists: a daemon is present
+	dockerMu.Lock()
+	dockerLast, dockerProbed, dockerProbing = nil, time.Time{}, false
+	dockerMu.Unlock()
+	probed := make(chan struct{}, 2)
+	dockerProbe = func() *DockerMetrics { probed <- struct{}{}; return &DockerMetrics{Containers: 3, Running: 2} }
+	if m := dockerInfoFunc(); m != nil {
+		t.Fatal("first heartbeat must not wait for the probe")
+	}
+	<-probed
+	waitProbeDone(t)
+	if m := dockerInfoFunc(); m == nil || m.Containers != 3 {
+		t.Fatalf("cached value: %+v", m)
+	}
+	// A failed probe keeps the last value while the socket exists.
+	dockerProbe = func() *DockerMetrics { probed <- struct{}{}; return nil }
+	dockerMu.Lock()
+	dockerProbed = time.Time{}
+	dockerMu.Unlock()
+	_ = dockerInfoFunc()
+	<-probed
+	waitProbeDone(t)
+	if m := dockerInfoFunc(); m == nil || m.Containers != 3 {
+		t.Fatalf("a slow probe dropped Docker: %+v", m)
 	}
 }
