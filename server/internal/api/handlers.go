@@ -41,10 +41,6 @@ func escapeBash(s string) string {
 	return strings.ReplaceAll(s, "'", "'\\''")
 }
 
-func escapePowerShell(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
-}
-
 // resolveBaseURL returns the externally visible server URL. BASE_URL should
 // always be set in production; the Host header fallback is restricted to
 // well-formed host[:port] values so it cannot inject markup or script text.
@@ -136,9 +132,10 @@ func HandleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid group name", http.StatusBadRequest)
 		return
 	}
-	osType := r.URL.Query().Get("os")
-	if osType == "" {
-		osType = "linux"
+	// The installer is a POSIX sh script for Linux (systemd or OpenRC).
+	if osType := r.URL.Query().Get("os"); osType == "windows" {
+		http.Error(w, "Only Linux hosts are supported", http.StatusBadRequest)
+		return
 	}
 
 	baseURL, err := resolveBaseURL(r)
@@ -155,13 +152,7 @@ func HandleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	signature := auth.GenerateRegistrationSignature(group, timestamp, nonce)
 
-	var script string
-	switch osType {
-	case "windows":
-		script = generateWindowsScript(group, timestamp, nonce, signature, baseURL)
-	default:
-		script = generateLinuxScript(group, timestamp, nonce, signature, baseURL)
-	}
+	script := generateLinuxScript(group, timestamp, nonce, signature, baseURL)
 
 	w.Header().Set("Content-Type", "text/plain")
 	if _, err := fmt.Fprint(w, script); err != nil {
@@ -238,6 +229,7 @@ printf 'SERVER_URL=%%s\nCOMMAND_PUB_KEY=%%s\n%s' "$SERVER_URL" "$COMMAND_PUB_KEY
 
 echo "3. Enrolling..."
 set -a
+# shellcheck source=/dev/null
 . /etc/rpatch/agent.env
 set +a
 /usr/local/bin/rpatch-agent --enroll
@@ -287,29 +279,41 @@ else
   echo "No systemd or OpenRC found; start /usr/local/bin/rpatch-agent with /etc/rpatch/agent.env yourself." >&2
   exit 1
 fi
+
+echo "5. Installing rpatch-uninstall..."
+mkdir -p /usr/local/sbin
+cat > /usr/local/sbin/rpatch-uninstall <<'UNINSTALL'
+#!/bin/sh
+# Removes the rpatch agent from this host. Also remove the host in rpatch
+# (POST /api/v1/nodes/revoke) so its enrollment is released.
+set -eu
+[ "$(id -u)" -eq 0 ] || { echo "Run as root." >&2; exit 1; }
+if [ -f /etc/systemd/system/rpatch-agent.service ]; then
+  systemctl disable --now rpatch-agent >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/rpatch-agent.service
+  systemctl daemon-reload
+fi
+if [ -f /etc/init.d/rpatch-agent ]; then
+  rc-service rpatch-agent stop >/dev/null 2>&1 || true
+  rc-update del rpatch-agent default >/dev/null 2>&1 || true
+  rm -f /etc/init.d/rpatch-agent
+fi
+rm -rf /etc/rpatch /var/lib/rpatch
+rm -f /usr/local/bin/rpatch-agent /var/log/rpatch-agent.log
+if [ -f /etc/apt/apt.conf.d/99rpatch-no-unattended ]; then
+  rm -f /etc/apt/apt.conf.d/99rpatch-no-unattended
+  echo "unattended-upgrades config restored; re-enable its timer with: systemctl enable --now apt-daily-upgrade.timer"
+fi
+rm -f /usr/local/sbin/rpatch-uninstall
+echo "rpatch agent removed."
+UNINSTALL
+chmod 0755 /usr/local/sbin/rpatch-uninstall
+
+echo "6. Self-check..."
+/usr/local/bin/rpatch-agent --verify || true
 echo "SUCCESS: rpatch agent installed and enrolled (group: $RPATCH_GROUP)"
+echo "To remove it later: sudo rpatch-uninstall"
 `, escapeBash(url), escapeBash(pub), escapeBash(group), escapeBash(ts), escapeBash(nonce), escapeBash(sig), insecure)
-}
-
-func generateWindowsScript(group, ts, nonce, sig, url string) string {
-	return fmt.Sprintf(`$ErrorActionPreference = "Stop"
-Write-Host "--- rpatch Agent Setup (Windows) ---"
-$Group = '%s'
-$Timestamp = '%s'
-$Nonce = '%s'
-$Signature = '%s'
-$ServerUrl = '%s'
-
-Write-Host "1. Creating configuration..."
-$ConfigDir = "C:\ProgramData\rpatch"
-if (!(Test-Path -Path $ConfigDir)) { New-Item -ItemType Directory -Path $ConfigDir | Out-Null }
-@"
-server_url: $ServerUrl
-group: $Group
-"@ | Out-File -FilePath "$ConfigDir\config.yaml" -Encoding UTF8
-
-Write-Host "SUCCESS: rpatch Agent configured for group: $Group"
-`, escapePowerShell(group), escapePowerShell(ts), escapePowerShell(nonce), escapePowerShell(sig), escapePowerShell(url))
 }
 
 func HandleStream(w http.ResponseWriter, r *http.Request) {
