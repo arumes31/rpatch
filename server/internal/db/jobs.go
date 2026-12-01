@@ -36,6 +36,17 @@ type Node struct {
 	ContainersUpdatedAt *time.Time `json:"containers_updated_at"`
 	// Metrics is the agent's last host report (disks, memory, load), or null.
 	Metrics json.RawMessage `json:"metrics"`
+	// PendingPackages lists the upgrades found by the last check
+	// ([{name, from, to, security}]), or null when unknown.
+	PendingPackages json.RawMessage `json:"pending_packages"`
+}
+
+// nullJSON passes JSON to SQL, or NULL for empty or "null" input.
+func nullJSON(b []byte) any {
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	return string(b)
 }
 
 // IsContainerAction reports whether action checks or updates containers.
@@ -94,16 +105,18 @@ type Settings struct {
 const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_version,''), COALESCE(kernel_version,''),
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
 	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null'), schedule_id,
-	container_mode, container_schedule_id, containers_pending, containers_checked_at, containers_updated_at`
+	container_mode, container_schedule_id, containers_pending, containers_checked_at, containers_updated_at,
+	COALESCE(pending_packages::text,'null')`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
-	var metrics string
+	var metrics, packages string
 	err := row.Scan(&n.ID, &n.Hostname, &n.OS, &n.OSVersion, &n.Kernel, &n.AgentVersion, &n.LastHeartbeat,
 		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID,
 		&n.DisplayName, &metrics, &n.ScheduleID,
-		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt)
+		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt, &packages)
 	n.Metrics = json.RawMessage(metrics)
+	n.PendingPackages = json.RawMessage(packages)
 	return n, err
 }
 
@@ -266,7 +279,9 @@ func FailJob(id, reason string) error {
 // RecordResult stores an agent's result for one of its own jobs and updates
 // the node. A successful reboot result only moves the job to "rebooting";
 // the job completes when the node returns with a new boot ID.
-func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending, containersPending int) error {
+// packages is the pending package list (JSON) of a check, or nil to keep
+// the stored one; a successful apply_updates clears it.
+func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending, containersPending int, packages []byte) error {
 	if DB == nil {
 		return errNoDB
 	}
@@ -306,8 +321,12 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 	if _, err := tx.Exec(`UPDATE nodes SET reboot_required = $2::bool,
 			pending_updates = CASE WHEN $3::int >= 0 THEN $3::int ELSE pending_updates END,
 			last_check_at = CASE WHEN $4::bool AND $5::text IN ('check_updates','apply_updates') THEN CURRENT_TIMESTAMP ELSE last_check_at END,
-			last_patch_at = CASE WHEN $4::bool AND $5::text = 'apply_updates' THEN CURRENT_TIMESTAMP ELSE last_patch_at END
-		WHERE mac_address = $1`, nodeID, rebootNeeded, pending, success, action); err != nil {
+			last_patch_at = CASE WHEN $4::bool AND $5::text = 'apply_updates' THEN CURRENT_TIMESTAMP ELSE last_patch_at END,
+			pending_packages = CASE
+				WHEN $4::bool AND $5::text = 'apply_updates' THEN '[]'::jsonb
+				WHEN $4::bool AND $5::text = 'check_updates' AND $6::text IS NOT NULL THEN $6::jsonb
+				ELSE pending_packages END
+		WHERE mac_address = $1`, nodeID, rebootNeeded, pending, success, action, nullJSON(packages)); err != nil {
 		return err
 	}
 	return tx.Commit()

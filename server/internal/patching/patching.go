@@ -5,6 +5,7 @@ package patching
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -150,6 +151,8 @@ type Result struct {
 	// Container jobs (absent from older agents).
 	ContainersPending int `json:"containers_pending"`
 	ContainersUpdated int `json:"containers_updated"`
+	// Packages lists pending upgrades after a check (absent from older agents).
+	Packages json.RawMessage `json:"packages"`
 }
 
 // HandleResult stores a result reported by nodeID and reports whether the
@@ -166,7 +169,7 @@ func HandleResult(nodeID string, r Result) bool {
 		log.Printf("Loading job %q failed: %v", r.JobID, err) // #nosec G706 -- %q escapes control characters.
 		return false
 	}
-	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, r.Output, r.RebootNeeded, r.Pending, containersPending(r)); err != nil {
+	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, r.Output, r.RebootNeeded, r.Pending, containersPending(r), packageList(r)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return true // already completed
 		}
@@ -177,6 +180,25 @@ func HandleResult(nodeID string, r Result) bool {
 		notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: %s", job.Action, job.Hostname, r.Error), JobID: r.JobID, NodeMac: nodeID})
 	}
 	return true
+}
+
+// packageList keeps a check's package list if it is a well-formed JSON
+// array of at most 500 entries; anything else is ignored.
+func packageList(r Result) []byte {
+	var list []struct {
+		Name     string `json:"name"`
+		From     string `json:"from,omitempty"`
+		To       string `json:"to,omitempty"`
+		Security bool   `json:"security,omitempty"`
+	}
+	if r.Action != "check_updates" || len(r.Packages) == 0 || json.Unmarshal(r.Packages, &list) != nil || list == nil || len(list) > 500 {
+		return nil
+	}
+	out, err := json.Marshal(list) // re-encoded: only the known fields are stored
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 func containersPending(r Result) int {

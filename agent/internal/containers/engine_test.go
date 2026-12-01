@@ -21,6 +21,7 @@ type fakeDocker struct {
 	tags       map[string]string     // ref -> image ID
 	remote     map[string]string     // ref -> image ID a pull yields
 	failStart  map[string]bool       // image IDs whose containers exit at once
+	loop       map[string]bool       // image IDs whose containers crash-loop
 	created    []map[string]any      // create bodies
 	calls      []string
 	next       int
@@ -28,7 +29,7 @@ type fakeDocker struct {
 
 func newFake() *fakeDocker {
 	return &fakeDocker{containers: map[string]*container{}, images: map[string]image{}, tags: map[string]string{},
-		remote: map[string]string{}, failStart: map[string]bool{}}
+		remote: map[string]string{}, failStart: map[string]bool{}, loop: map[string]bool{}}
 }
 
 func (f *fakeDocker) addImage(id, ref string, cfg map[string]any, registry bool) {
@@ -73,7 +74,10 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	p := r.URL.Path
 	f.calls = append(f.calls, r.Method+" "+p)
-	fail := func(code int, msg string) { w.WriteHeader(code); _ = json.NewEncoder(w).Encode(map[string]string{"message": msg}) }
+	fail := func(code int, msg string) {
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
+	}
 	seg := strings.Split(strings.Trim(p, "/"), "/")
 	switch {
 	case r.Method == "GET" && p == "/containers/json":
@@ -131,6 +135,9 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.State.Running = !f.failStart[c.Image]
 		if !c.State.Running {
 			c.State.ExitCode = 1
+		}
+		if f.loop[c.Image] {
+			c.State.Status, c.RestartCount = "restarting", 2
 		}
 		w.WriteHeader(204)
 	case r.Method == "POST" && seg[0] == "containers" && len(seg) == 3 && seg[2] == "rename":
@@ -345,5 +352,31 @@ func TestParentsFirstChains(t *testing.T) {
 	got := parentsFirst([]container{mk("a", "a", "bridge"), mk("c", "c", "container:b"), mk("b", "b", "container:a")})
 	if got[0].ID != "a" || got[1].ID != "b" || got[2].ID != "c" {
 		t.Fatalf("order: %s %s %s", got[0].ID, got[1].ID, got[2].ID)
+	}
+}
+
+func TestCrashLoopRollsBack(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:new"
+	f.addImage("sha256:new", "", map[string]any{}, true)
+	f.loop["sha256:new"] = true
+	f.addContainer(hexID('a'), "web", "nginx:1", true, map[string]any{}, map[string]any{"RestartPolicy": map[string]any{"Name": "always"}}, nil)
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	if rep.Updated != 0 || rep.Failed != 1 || !strings.Contains(rep.String(), "keeps restarting") || f.containers[hexID('a')] == nil {
+		t.Fatalf("crash-looping replacement kept: %s", rep)
+	}
+}
+
+func TestInterruptedUpdateIsRestored(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:old"
+	ct := f.addContainer(hexID('a'), "web"+oldSuffix, "nginx:1", false, map[string]any{}, map[string]any{}, nil)
+	_ = ct
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	web := f.byName("web")
+	if web == nil || !web.State.Running || rep.Failed != 1 || !strings.Contains(rep.String(), "restored web from an interrupted update") {
+		t.Fatalf("leftover not restored: %s %+v", rep, web)
 	}
 }

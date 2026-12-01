@@ -156,6 +156,7 @@ type container struct {
 		} `json:"Health"`
 		ExitCode int `json:"ExitCode"`
 	} `json:"State"`
+	RestartCount    int            `json:"RestartCount"`
 	Config          map[string]any `json:"Config"`
 	HostConfig      map[string]any `json:"HostConfig"`
 	NetworkSettings struct {
