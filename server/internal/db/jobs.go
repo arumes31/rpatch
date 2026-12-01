@@ -43,7 +43,7 @@ type Node struct {
 
 // nullJSON passes JSON to SQL, or NULL for empty or "null" input.
 func nullJSON(b []byte) any {
-	if len(b) == 0 || string(b) == "null" {
+	if len(b) == 0 {
 		return nil
 	}
 	return string(b)
@@ -279,8 +279,9 @@ func FailJob(id, reason string) error {
 // RecordResult stores an agent's result for one of its own jobs and updates
 // the node. A successful reboot result only moves the job to "rebooting";
 // the job completes when the node returns with a new boot ID.
-// packages is the pending package list (JSON) of a check, or nil to keep
-// the stored one; a successful apply_updates clears it.
+// packages is the pending package list (JSON) of a check, nil to keep the
+// stored one, or "null" to mark it unknown; a successful apply_updates
+// clears it.
 func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending, containersPending int, packages []byte) error {
 	if DB == nil {
 		return errNoDB
@@ -324,7 +325,7 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 			last_patch_at = CASE WHEN $4::bool AND $5::text = 'apply_updates' THEN CURRENT_TIMESTAMP ELSE last_patch_at END,
 			pending_packages = CASE
 				WHEN $4::bool AND $5::text = 'apply_updates' THEN '[]'::jsonb
-				WHEN $4::bool AND $5::text = 'check_updates' AND $6::text IS NOT NULL THEN $6::jsonb
+				WHEN $4::bool AND $5::text = 'check_updates' AND $6::text IS NOT NULL THEN NULLIF($6::jsonb, 'null'::jsonb)
 				ELSE pending_packages END
 		WHERE mac_address = $1`, nodeID, rebootNeeded, pending, success, action, nullJSON(packages)); err != nil {
 		return err

@@ -183,7 +183,8 @@ func HandleResult(nodeID string, r Result) bool {
 }
 
 // packageList keeps a check's package list if it is a well-formed JSON
-// array of at most 500 entries; anything else is ignored.
+// array of at most 500 entries. A report that is present but rejected marks
+// the list unknown ("null"); an absent one (older agents) keeps it.
 func packageList(r Result) []byte {
 	var list []struct {
 		Name     string `json:"name"`
@@ -191,8 +192,11 @@ func packageList(r Result) []byte {
 		To       string `json:"to,omitempty"`
 		Security bool   `json:"security,omitempty"`
 	}
-	if r.Action != "check_updates" || len(r.Packages) == 0 || json.Unmarshal(r.Packages, &list) != nil || list == nil || len(list) > 500 {
+	if r.Action != "check_updates" || len(r.Packages) == 0 || string(r.Packages) == "null" {
 		return nil
+	}
+	if json.Unmarshal(r.Packages, &list) != nil || list == nil || len(list) > 500 {
+		return []byte("null")
 	}
 	out, err := json.Marshal(list) // re-encoded: only the known fields are stored
 	if err != nil {

@@ -51,14 +51,44 @@ type DockerMetrics struct {
 	Running    int `json:"running"`
 }
 
-var dockerInfoFunc = func() *DockerMetrics {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	total, running, ok := containers.Info(ctx)
-	if !ok {
-		return nil
+// Docker's /info can take many seconds on a loaded host, so heartbeats
+// report the last result and a background probe refreshes it.
+var (
+	dockerMu      sync.Mutex
+	dockerLast    *DockerMetrics
+	dockerProbed  time.Time
+	dockerProbing bool
+	dockerProbe   = func() *DockerMetrics {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		total, running, ok := containers.Info(ctx)
+		if !ok {
+			return nil
+		}
+		return &DockerMetrics{Containers: total, Running: running}
 	}
-	return &DockerMetrics{Containers: total, Running: running}
+)
+
+const dockerProbeEvery = time.Minute
+
+var dockerInfoFunc = func() *DockerMetrics {
+	dockerMu.Lock()
+	defer dockerMu.Unlock()
+	if !dockerProbing && time.Since(dockerProbed) >= dockerProbeEvery {
+		dockerProbing = true
+		go func() {
+			m := dockerProbe()
+			_, serr := os.Stat(containers.Socket)
+			dockerMu.Lock()
+			// A slow or failed probe keeps the last value while the daemon exists.
+			if m != nil || serr != nil {
+				dockerLast = m
+			}
+			dockerProbed, dockerProbing = time.Now(), false
+			dockerMu.Unlock()
+		}()
+	}
+	return dockerLast
 }
 
 var (

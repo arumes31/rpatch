@@ -47,6 +47,21 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if n, _ := GetNode(node); n.PendingUpdates != 3 || n.LastCheckAt == nil || n.LastPatchAt != nil || !strings.Contains(string(n.PendingPackages), `"name": "foo"`) {
 		t.Fatalf("after check: %+v %s", n, n.PendingPackages)
 	}
+	// A rejected report marks the list unknown; an absent one keeps it.
+	cid, _ := CreateJob(node, "check_updates", "manual", "boot-1")
+	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); string(n.PendingPackages) == "null" {
+		t.Fatal("an absent report dropped the list")
+	}
+	cid, _ = CreateJob(node, "check_updates", "manual", "boot-1")
+	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, []byte("null")); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); string(n.PendingPackages) != "null" {
+		t.Fatalf("a rejected report kept the old list: %s", n.PendingPackages)
+	}
 	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0, -1, nil); err == nil {
 		t.Fatal("a node recorded a result for another node's job")
 	}
@@ -93,7 +108,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(stale); j.State != "failed" {
 		t.Fatalf("stale reboot not expired: %+v", j)
 	}
-	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 5 || jobs[4].ID != stale {
+	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 7 || jobs[6].ID != stale {
 		t.Fatalf("ListJobs: %d %v", len(jobs), err)
 	}
 	if jobs, err := ListJobs("", 2); err != nil || len(jobs) != 2 {
