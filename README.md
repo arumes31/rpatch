@@ -60,8 +60,8 @@ control.
   and load, live job output, 180 days of job history, light and dark theme.
 - **One-line host install.** The Add host page shows a command with a one-time
   install token. The host never sees the admin token, and each agent gets its own credentials.
-- **Signed everything.** Jobs are Ed25519-signed per host and expire after 15
-  minutes. Agent self-updates are signed by a key only CI holds, and agents run
+- **Signed everything.** With command signing on (setup step 3), jobs are
+  Ed25519-signed per host and expire after 15 minutes. Agent self-updates are signed by a key only CI holds, and agents run
   fixed package-manager and Docker steps, never shell code from the network.
 - **Notifications.** Window summaries, stops, missed windows, failed and slow
   jobs to Discord, Slack, Teams and mail.
@@ -408,7 +408,9 @@ verify against their compiled-in key and are newer than themselves.
 set -eu
 cd /opt/rpatch && mkdir -p backups
 f=backups/rpatch-$(date +%F).sql.gz
-docker compose exec -T postgres pg_dump -U postgres rpatch | gzip > "$f.tmp" && mv "$f.tmp" "$f"
+# Dump first, so a failed pg_dump never replaces a good backup.
+docker compose exec -T postgres pg_dump -U postgres rpatch > backups/dump.sql.tmp
+gzip -c backups/dump.sql.tmp > "$f.tmp" && rm backups/dump.sql.tmp && mv "$f.tmp" "$f"
 find backups -name 'rpatch-*.sql.gz' -mtime +14 -delete
 ```
 
@@ -418,11 +420,17 @@ be reinstalled.
 **Restore** into an empty database:
 
 ```bash
+set -e
+gunzip -t backups/rpatch-2026-12-01.sql.gz   # stop here if the archive is damaged
 docker compose stop server
 docker compose exec -T postgres psql -U postgres -c 'DROP DATABASE rpatch' -c 'CREATE DATABASE rpatch'
-gunzip -c backups/rpatch-2026-12-01.sql.gz | docker compose exec -T postgres psql -U postgres rpatch
+gunzip -c backups/rpatch-2026-12-01.sql.gz \
+  | docker compose exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 rpatch
 docker compose start server
 ```
+
+`set -e` and `ON_ERROR_STOP=1` stop before the server starts if the restore
+fails.
 
 **Rotate secrets.** Edit `.env`, then run `docker compose up -d server`.
 
@@ -485,9 +493,9 @@ Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN
 docker run --rm -v "$PWD:/src" -w /src/server golang:1.27.4 go test ./...
 docker run --rm -v "$PWD:/src" -w /src/server golangci/golangci-lint:latest golangci-lint run
 
-# Database integration tests need a disposable PostgreSQL
-RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:5432/rpatch?sslmode=disable \
-  go test -tags integration -p 1 ./...
+# Database integration tests need a disposable PostgreSQL (run in server/)
+cd server && RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:5432/rpatch?sslmode=disable \
+  go test -tags integration -p 1 ./... && cd ..
 
 # Agent
 docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.4 go test ./...
