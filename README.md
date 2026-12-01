@@ -207,9 +207,13 @@ keeps the enrollment. The host appears on the Fleet page within seconds.
 
 ## 🗓️ Patch window & reboots
 
-- Every day the scheduler runs the window configured under **Settings**
-  (default 03:00–05:30 Europe/Vienna). Hosts are patched **one at a time** in
-  slot order (lower slot first; set per host on the Fleet page).
+- Hosts belong to **patch schedules** (Settings): each has its own daily
+  window, timezone and blackout dates. New hosts join the **Default** schedule
+  (03:00–05:30 Europe/Vienna); pick another one per host on the Fleet page.
+  Within a schedule hosts are patched **one at a time** in the order set under
+  Settings → Patch order. Windows of different schedules never overlap: a
+  window due while another runs waits, and a `window_missed` notification is
+  sent if it closes meanwhile.
 - A host is rebooted after patching only when the update requires it
   (`/var/run/reboot-required` on Debian/Ubuntu, a replaced kernel on Alpine)
   and its **auto-reboot** policy is on. The reboot counts as done when the
@@ -264,10 +268,13 @@ All endpoints accept the UI session cookie or `Authorization: Bearer $ADMIN_TOKE
 | `GET /api/v1/nodes` | Hosts with status, pending updates, policy |
 | `GET /api/v1/stats` | Fleet totals |
 | `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"}` |
-| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100,"display_name":"Mail"}` (`display_name` optional, `""` resets; a body with only `display_name` renames without touching the policy) |
+| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":100,"display_name":"Mail","schedule_id":2}` (`display_name` and `schedule_id` optional; a body with only those keeps the policy) |
 | `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}` | Job history / one job with output |
-| `GET`/`PUT /api/v1/settings` | `{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true,"blackout_dates":["2026-12-24"]}` |
-| `GET /api/v1/window` / `POST /api/v1/window/run` | Window status / start a window now |
+| `GET`/`PUT /api/v1/settings` (Default schedule) | `{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true,"blackout_dates":["2026-12-24"]}` |
+| `GET`/`POST /api/v1/schedules` | Schedules with next run and host count / create `{"name","window_start","window_end","timezone","enabled","blackout_dates"}` |
+| `PUT`/`DELETE /api/v1/schedules/{id}` | Update / delete (hosts move to Default; Default cannot be deleted) |
+| `PUT /api/v1/schedules/{id}/order` | `{"nodes":["<id>",...]}` patch order, first patched first |
+| `GET /api/v1/window` / `POST /api/v1/window/run[?schedule=<id>]` | Window status / start a window now (one schedule or all hosts) |
 | `POST /api/v1/window/pause` | `{"paused":true\|false}` |
 | `GET`/`POST /api/v1/agents/update` | Agent rollout status / update all outdated agents, one at a time |
 | `GET /api/v1/setup?os=linux&group=` | Installer with a fresh one-time grant |

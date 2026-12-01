@@ -1,0 +1,195 @@
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/arumes31/rpatch/server/internal/db"
+	"github.com/arumes31/rpatch/server/internal/patching"
+)
+
+// Test seams.
+var (
+	listSchedules    = db.ListSchedules
+	getSchedule      = db.GetSchedule
+	createSchedule   = db.CreateSchedule
+	saveSchedule     = db.SaveSchedule
+	deleteSchedule   = db.DeleteSchedule
+	setNodeSchedule  = db.SetNodeSchedule
+	setScheduleOrder = db.SetScheduleOrder
+)
+
+// ScheduleView is a schedule with its next start and host count.
+type ScheduleView struct {
+	db.Schedule
+	NextRun string `json:"next_run"`
+	Hosts   int    `json:"hosts"`
+}
+
+// validateSchedule checks a window and normalizes its blackout dates. It
+// returns a message for the client, or "".
+func validateSchedule(s *db.Schedule, needName bool) string {
+	start, err1 := time.Parse("15:04", s.WindowStart)
+	end, err2 := time.Parse("15:04", s.WindowEnd)
+	_, err3 := time.LoadLocation(s.Timezone)
+	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || !end.After(start) {
+		return "window_start and window_end must be HH:MM with end after start, timezone an IANA name"
+	}
+	s.Name = strings.TrimSpace(s.Name)
+	if (needName && s.Name == "") || utf8.RuneCountInString(s.Name) > 64 || !validDisplayName(s.Name) {
+		return "name must be 1 to 64 printable characters"
+	}
+	if len(s.BlackoutDates) > 366 {
+		return "at most 366 blackout dates"
+	}
+	for _, d := range s.BlackoutDates {
+		if _, err := time.Parse("2006-01-02", d); err != nil {
+			return "blackout_dates must be YYYY-MM-DD"
+		}
+	}
+	if s.BlackoutDates == nil {
+		s.BlackoutDates = []string{}
+	}
+	return ""
+}
+
+func scheduleID(w http.ResponseWriter, r *http.Request) (int, bool) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id < 1 {
+		http.NotFound(w, r)
+		return 0, false
+	}
+	return id, true
+}
+
+func scheduleSaveError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, db.ErrDuplicateName):
+		http.Error(w, "A schedule with this name exists", http.StatusConflict)
+	case errors.Is(err, sql.ErrNoRows):
+		http.NotFound(w, r)
+	default:
+		log.Printf("Saving schedule failed: %v", err)
+		http.Error(w, "Failed to save schedule", http.StatusInternalServerError)
+	}
+}
+
+// HandleSchedules lists (GET) or creates (POST) schedules.
+func HandleSchedules(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var s db.Schedule
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&s); err != nil {
+			http.Error(w, "Invalid schedule", http.StatusBadRequest)
+			return
+		}
+		if msg := validateSchedule(&s, true); msg != "" {
+			http.Error(w, msg, http.StatusBadRequest)
+			return
+		}
+		id, err := createSchedule(s)
+		if err != nil {
+			scheduleSaveError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]int{"id": id})
+		return
+	}
+	schedules, err := listSchedules()
+	if err != nil {
+		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
+		return
+	}
+	nodes, err := listNodes()
+	if err != nil {
+		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
+		return
+	}
+	hosts := map[int]int{}
+	for _, n := range nodes {
+		hosts[n.ScheduleID]++
+	}
+	out := make([]ScheduleView, 0, len(schedules))
+	for _, s := range schedules {
+		out = append(out, ScheduleView{Schedule: s, NextRun: patching.NextRun(s), Hosts: hosts[s.ID]})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// HandleSchedule updates (PUT) or deletes (DELETE) one schedule. Hosts of a
+// deleted schedule move to the default schedule, which cannot be deleted.
+func HandleSchedule(w http.ResponseWriter, r *http.Request) {
+	id, ok := scheduleID(w, r)
+	if !ok {
+		return
+	}
+	if r.Method == http.MethodDelete {
+		if id == db.DefaultSchedule {
+			http.Error(w, "The default schedule cannot be deleted", http.StatusBadRequest)
+			return
+		}
+		if err := deleteSchedule(id); err != nil {
+			scheduleSaveError(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var s db.Schedule
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&s); err != nil {
+		http.Error(w, "Invalid schedule", http.StatusBadRequest)
+		return
+	}
+	if msg := validateSchedule(&s, false); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
+	s.ID = id
+	if err := saveSchedule(s); err != nil {
+		scheduleSaveError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleScheduleOrder sets the patch order of a schedule:
+// {"nodes":["<id>", ...]}, first patched first. Listed hosts move to the
+// schedule.
+func HandleScheduleOrder(w http.ResponseWriter, r *http.Request) {
+	id, ok := scheduleID(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Nodes []string `json:"nodes"`
+	}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+	if err != nil || len(req.Nodes) == 0 || len(req.Nodes) > 1000 {
+		http.Error(w, "body must be {\"nodes\": [\"<id>\", ...]}", http.StatusBadRequest)
+		return
+	}
+	seen := map[string]bool{}
+	for _, n := range req.Nodes {
+		if !validNodeID.MatchString(n) || seen[n] {
+			http.Error(w, "invalid or duplicate node id", http.StatusBadRequest)
+			return
+		}
+		seen[n] = true
+	}
+	if err := setScheduleOrder(id, req.Nodes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "Unknown schedule or host", http.StatusNotFound)
+			return
+		}
+		log.Printf("Saving patch order failed: %v", err)
+		http.Error(w, "Failed to save the order", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
