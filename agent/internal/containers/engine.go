@@ -70,6 +70,8 @@ func skipReason(ct container, o Options) string {
 		return "not opted in"
 	case l[labelSwarm] != "":
 		return "swarm service task"
+	case ct.HostConfig["AutoRemove"] == true:
+		return "auto-remove container (stopping it would delete it)"
 	case strings.HasSuffix(ct.name(), oldSuffix):
 		return "left over from an interrupted update; remove it by hand"
 	case ref == "" || strings.HasPrefix(ref, "sha256:") || strings.Contains(ref, "@"):

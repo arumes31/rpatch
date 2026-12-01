@@ -211,6 +211,7 @@ func TestUpdateRecreatesStaleContainers(t *testing.T) {
 	f.addContainer(hexID('b'), "cache", "redis:7", true, map[string]any{}, map[string]any{}, nil)
 	f.addContainer(hexID('c'), "app", "myapp:dev", true, map[string]any{}, map[string]any{}, nil)
 	f.addContainer(hexID('d'), "db", "nginx:1", true, map[string]any{"Labels": map[string]any{labelEnable: "false"}}, map[string]any{}, nil)
+	f.addContainer(hexID('e'), "oneshot", "nginx:1", true, map[string]any{}, map[string]any{"AutoRemove": true}, nil)
 
 	rep, err := run(context.Background(), testClient(t, f), Options{Cleanup: true, StopTimeout: 300 * time.Second})
 	if err != nil {
@@ -250,7 +251,7 @@ func TestUpdateRecreatesStaleContainers(t *testing.T) {
 	if _, ok := f.images["sha256:old"]; !ok {
 		t.Error("cleanup removed an image the opted-out db container still uses")
 	}
-	if !strings.Contains(rep.String(), "skip db: opted out") || !strings.Contains(rep.String(), "built locally") {
+	if !strings.Contains(rep.String(), "skip db: opted out") || !strings.Contains(rep.String(), "built locally") || !strings.Contains(rep.String(), "skip oneshot: auto-remove") {
 		t.Errorf("log: %s", rep)
 	}
 	if !strings.Contains(strings.Join(f.calls, ","), "/stop") {

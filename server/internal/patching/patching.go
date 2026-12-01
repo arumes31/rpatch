@@ -252,6 +252,15 @@ func containerStep(ctx context.Context, n db.Node, action string) (int, string, 
 	return updated, "", nil
 }
 
+// effectiveContainerMode is the node's container mode; "schedule" without a
+// schedule (its schedule was deleted concurrently) counts as "after_host".
+func effectiveContainerMode(n db.Node) string {
+	if n.ContainerMode == "schedule" && n.ContainerScheduleID == nil {
+		return "after_host"
+	}
+	return n.ContainerMode
+}
+
 // awaitReconnect waits up to containerReconnect for n to come back online.
 func awaitReconnect(ctx context.Context, n db.Node) {
 	deadline := now().Add(containerReconnect)
@@ -828,11 +837,12 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 			}
 			// Containers follow the host patch (and its reboot) by default.
 			fresh, gerr := db.GetNode(n.ID)
-			if gerr != nil || (fresh.ContainerMode != "after_host" && fresh.ContainerMode != "check") || (!fresh.HasDocker() && !n.HasDocker()) {
+			mode := effectiveContainerMode(fresh)
+			if gerr != nil || (mode != "after_host" && mode != "check") || (!fresh.HasDocker() && !n.HasDocker()) {
 				continue
 			}
 			action := "update_containers"
-			if fresh.ContainerMode == "check" {
+			if mode == "check" {
 				action = "check_containers"
 			}
 			s.setCurrent(true, n.Hostname+" (containers)")
@@ -939,7 +949,17 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 		if !isOnline(n.ID) && now().Sub(lastChange) < containerReconnect {
 			awaitReconnect(ctx, n)
 		}
+		// The policy may have changed since the window started.
+		if fresh, err := db.GetNode(n.ID); err == nil {
+			n = fresh
+		}
 		switch {
+		case effectiveContainerMode(n) != "schedule" || *n.ContainerScheduleID != set.ID:
+			skipped = append(skipped, n.Hostname+" (moved off this schedule)")
+			continue
+		case n.Excluded:
+			skipped = append(skipped, n.Hostname+" (excluded)")
+			continue
 		case !isOnline(n.ID):
 			skipped = append(skipped, n.Hostname+" (offline)")
 			continue

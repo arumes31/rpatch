@@ -137,7 +137,7 @@ func TestContainerScheduleWindow(t *testing.T) {
 		t.Fatal("container window did not complete")
 	}
 	if got := strings.Join(f.sent, ","); got != "d2:update_containers" {
-		t.Fatalf("commands: %s", got)
+		t.Fatalf("commands: %s; summary %q missed %q", got, lastNote(f, "window_summary"), lastNote(f, "window_missed"))
 	}
 	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, `Container window "Containers nightly" done: 1 host(s). Containers: 2 updated on docker-2 (2).`) {
 		t.Fatalf("summary: %q", msg)
