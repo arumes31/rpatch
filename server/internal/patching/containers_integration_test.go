@@ -5,6 +5,7 @@ package patching
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -229,5 +230,76 @@ func TestSlowContainerStepDoesNotBlockOtherHosts(t *testing.T) {
 	}
 	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "Containers: 1 updated on docker-1 (1)") {
 		t.Fatalf("summary: %q", msg)
+	}
+}
+
+// Started work finishes past the window end: a host patched late still gets
+// its container step, and a control host reached in time is patched after a
+// long container step, while hosts not yet started are skipped.
+func TestStartedWorkFinishesAfterTheWindow(t *testing.T) {
+	testDB(t)
+	enroll(t, "d1", "docker-1", "boot", 10)
+	enroll(t, "d2", "docker-2", "boot", 20)
+	enroll(t, "ctl", "ctl", "boot", 30)
+	withDocker(t, "d1")
+	old := ControlHost
+	t.Cleanup(func() { ControlHost = old })
+	ControlHost = "ctl"
+
+	base := time.Now()
+	var clock sync.Mutex
+	offset := time.Duration(0)
+	oldNow, oldStarted := now, startedAt
+	t.Cleanup(func() { now, startedAt = oldNow, oldStarted })
+	now = func() time.Time { clock.Lock(); defer clock.Unlock(); return base.Add(offset) }
+	startedAt = base.Add(-time.Hour)
+	advance := func(d time.Duration) { clock.Lock(); offset = d; clock.Unlock() }
+
+	f := &fakeFleet{online: map[string]bool{"d1": true, "d2": true, "ctl": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		// The clock moves after the result is stored, so no wait times out.
+		if cmd.Action == "update_containers" {
+			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, Output: "Containers: 1 scanned, 1 with updates, 1 updated, 0 failed"})
+			advance(3*time.Hour + 30*time.Minute)
+			return
+		}
+		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: 0})
+		if node == "d1" {
+			advance(2*time.Hour + 55*time.Minute) // the manual window ends at 3h
+		}
+	}
+	installFake(t, f)
+	if !Default.run(context.Background(), true, 0, "") {
+		t.Fatal("window did not complete")
+	}
+	if got := sentInOrder(f); got != "d1:apply_updates,d1:update_containers" {
+		t.Fatalf("commands: %s", got)
+	}
+	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "docker-2 (window ended)") || !strings.Contains(msg, "Containers: 1 updated on docker-1 (1)") {
+		t.Fatalf("summary: %q", msg)
+	}
+
+	// The control host is reached in time; the container step runs long.
+	testDB(t)
+	enroll(t, "d1", "docker-1", "boot", 10)
+	enroll(t, "ctl", "ctl", "boot", 30)
+	withDocker(t, "d1")
+	advance(0)
+	base = time.Now()
+	f = &fakeFleet{online: map[string]bool{"d1": true, "ctl": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		if cmd.Action == "update_containers" {
+			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, Output: "Containers: 1 scanned, 1 with updates, 1 updated, 0 failed"})
+			advance(3*time.Hour + 30*time.Minute)
+			return
+		}
+		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: 0})
+	}
+	installFake(t, f)
+	if !Default.run(context.Background(), true, 0, "") {
+		t.Fatal("window did not complete")
+	}
+	if got := sentInOrder(f); got != "d1:apply_updates,d1:update_containers,ctl:apply_updates" {
+		t.Fatalf("control host not patched after a long container step: %s", got)
 	}
 }

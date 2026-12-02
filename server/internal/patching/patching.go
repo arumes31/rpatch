@@ -230,7 +230,7 @@ func containerOptions() ([]string, error) {
 }
 
 const (
-	containerTimeout = 95 * time.Minute
+	containerTimeout = 185 * time.Minute // the agent's 180 plus margin
 	containerCheck   = 35 * time.Minute
 	// After a container step changed something (it may have restarted the
 	// reverse proxy agents connect through), an offline host gets this long
@@ -797,6 +797,10 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	firstErr := map[string]string{}
 	var retry []db.Node
 	consecutiveFailures, stopReason := 0, ""
+	// No new host starts in the last 10 minutes; started work always
+	// finishes, including the container step after a host patch.
+	cutoff := end.Add(-10 * time.Minute)
+	pastCutoff := func() bool { return now().After(cutoff) }
 	// Container steps run in the background, so one host with many
 	// containers cannot hold up the patching of the others.
 	containerUpdates := map[string]int{}
@@ -858,7 +862,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				stopReason = "window ended"
 				return true
 			}
-			if now().After(end.Add(-10 * time.Minute)) {
+			if pastCutoff() {
 				stopReason = "window ended"
 				return true
 			}
@@ -871,7 +875,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				return false
 			}
 			record(n, kind, msg, canRetry)
-			if (kind != "ok" && kind != "rebooted") || now().After(end.Add(-10*time.Minute)) {
+			if kind != "ok" && kind != "rebooted" {
 				continue
 			}
 			// Containers follow the host patch (and its reboot) by default.
@@ -921,6 +925,10 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		}
 	}
 	// Container steps finish before the control host reboots the server.
+	// A control host reached in time is patched even when they run long.
+	if !pastCutoff() {
+		pastCutoff = func() bool { return false }
+	}
 	cwg.Wait()
 	if ctx.Err() != nil {
 		return false

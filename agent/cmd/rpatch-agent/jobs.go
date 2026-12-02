@@ -64,8 +64,8 @@ func actionTimeout(action string) time.Duration {
 		return 90 * time.Minute
 	case "check_updates", "cleanup": // longer than apt's 15-minute lock wait
 		return 20 * time.Minute
-	case "update_containers": // one stop timeout per container plus pulls
-		return 90 * time.Minute
+	case "update_containers": // one stop timeout per container plus pulls; 322 containers took 81 min
+		return 180 * time.Minute
 	case "check_containers":
 		return 30 * time.Minute
 	default:
