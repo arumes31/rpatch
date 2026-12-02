@@ -58,6 +58,10 @@ func (r *Report) String() string {
 var (
 	verifyTimeout = 90 * time.Second
 	minRunTime    = 5 * time.Second
+	// restartsByDesign: an old container that restarted this often exits by
+	// design (a bot run by its restart policy); fewer is a past failure and
+	// a restarting replacement is still rolled back.
+	restartsByDesign = 5
 	pollEvery     = 2 * time.Second
 )
 
@@ -431,7 +435,7 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		if err := c.do(ctx, http.MethodPost, "/containers/"+created.ID+"/start", nil, nil); err != nil {
 			return discard(fmt.Errorf("start: %w", err))
 		}
-		if err := c.verify(ctx, created.ID, ct.RestartCount > 0); err != nil {
+		if err := c.verify(ctx, created.ID, ct.RestartCount >= restartsByDesign); err != nil {
 			return discard(err)
 		}
 	}
@@ -444,9 +448,8 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 }
 
 // verify waits until a started container is healthy, or still running after
-// minRunTime when it has no health check.
-// verify waits for the new container; restartsOK skips the restart-loop
-// check for containers that already restarted before (they exit by design).
+// minRunTime when it has no health check. restartsOK skips the restart-loop
+// check for containers that exit by design (see restartsByDesign).
 func (c *client) verify(ctx context.Context, id string, restartsOK bool) error {
 	start := time.Now()
 	for {

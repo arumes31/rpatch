@@ -802,12 +802,13 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	containerUpdates := map[string]int{}
 	var containerFailed []string
 	var lastContainerChange time.Time
+	inFlight := 0 // a running step may be restarting the proxy right now
 	var cmu sync.Mutex
 	var cwg sync.WaitGroup
 	recentContainerChange := func() bool {
 		cmu.Lock()
 		defer cmu.Unlock()
-		return now().Sub(lastContainerChange) < containerReconnect
+		return inFlight > 0 || now().Sub(lastContainerChange) < containerReconnect
 	}
 	record := func(n db.Node, kind, msg string, canRetry bool) {
 		name := n.Hostname
@@ -884,14 +885,18 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				action = "check_containers"
 			}
 			cwg.Add(1)
+			cmu.Lock()
+			inFlight++
+			cmu.Unlock()
 			go func(node db.Node, action string) {
 				defer cwg.Done()
 				updated, cmsg, err := containerStep(ctx, node, action)
+				cmu.Lock()
+				defer cmu.Unlock()
+				inFlight--
 				if err != nil {
 					return // ctx ended
 				}
-				cmu.Lock()
-				defer cmu.Unlock()
 				if updated > 0 {
 					containerUpdates[node.Hostname] = updated
 					lastContainerChange = now()

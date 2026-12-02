@@ -410,3 +410,17 @@ func TestRestartingByDesignIsKept(t *testing.T) {
 		t.Fatalf("a container that restarts by design was rolled back: %s", rep)
 	}
 }
+
+func TestPastRestartKeepsRollback(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "svc:1", map[string]any{}, true)
+	f.remote["svc:1"] = "sha256:new"
+	f.addImage("sha256:new", "", map[string]any{}, true)
+	f.loop["sha256:new"] = true
+	ct := f.addContainer(hexID('a'), "svc", "svc:1", true, map[string]any{}, map[string]any{}, nil)
+	ct.RestartCount = 1 // one crash months ago
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	if rep.Updated != 0 || rep.Failed != 1 {
+		t.Fatalf("a crash-looping replacement was kept: %s", rep)
+	}
+}
