@@ -65,7 +65,7 @@ func TestContainersFollowTheHostPatch(t *testing.T) {
 		t.Fatal("window did not complete")
 	}
 	want := "d1:apply_updates,d1:update_containers,d2:apply_updates,d2:check_containers,d3:apply_updates,p1:apply_updates"
-	if got := strings.Join(f.sent, ","); got != want {
+	if got := sentInOrder(f); got != want {
 		t.Fatalf("commands:\n got %s\nwant %s", got, want)
 	}
 	msg := lastNote(f, "window_summary")
@@ -153,7 +153,7 @@ func TestContainerScheduleWindow(t *testing.T) {
 	f.sent = nil
 	f.mu.Unlock()
 	Default.run(context.Background(), true, 0, "")
-	if got := strings.Join(f.sent, ","); got != "d1:apply_updates,d1:update_containers,d2:apply_updates" {
+	if got := sentInOrder(f); got != "d1:apply_updates,d1:update_containers,d2:apply_updates" {
 		t.Fatalf("host window commands: %s", got)
 	}
 	if err := db.DeleteSchedule(id); err != nil {
@@ -161,5 +161,73 @@ func TestContainerScheduleWindow(t *testing.T) {
 	}
 	if n, _ := db.GetNode("d2"); n.ContainerMode != "after_host" || n.ContainerScheduleID != nil {
 		t.Fatalf("deleting the container schedule left %+v", n)
+	}
+}
+
+// sentInOrder lists the commands grouped per host in first-seen host order.
+// Container steps run in the background, so commands of different hosts may
+// interleave; within a host the order must hold (patch before containers).
+func sentInOrder(f *fakeFleet) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var hosts []string
+	per := map[string][]string{}
+	for _, c := range f.sent {
+		h := strings.SplitN(c, ":", 2)[0]
+		if _, ok := per[h]; !ok {
+			hosts = append(hosts, h)
+		}
+		per[h] = append(per[h], c)
+	}
+	var out []string
+	for _, h := range hosts {
+		out = append(out, per[h]...)
+	}
+	return strings.Join(out, ",")
+}
+
+func TestSlowContainerStepDoesNotBlockOtherHosts(t *testing.T) {
+	testDB(t)
+	enroll(t, "d1", "docker-1", "boot", 10)
+	enroll(t, "d2", "docker-2", "boot", 20)
+	withDocker(t, "d1")
+	f := &fakeFleet{online: map[string]bool{"d1": true, "d2": true}}
+	release := make(chan struct{})
+	f.respond = func(node string, cmd models.CommandPayload) {
+		if cmd.Action == "update_containers" {
+			<-release // a long container step on d1
+			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, Output: "Containers: 1 scanned, 1 with updates, 1 updated, 0 failed"})
+			return
+		}
+		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: 0})
+	}
+	installFake(t, f)
+	done := make(chan bool, 1)
+	go func() { done <- Default.run(context.Background(), true, 0, "") }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.mu.Lock()
+		got := strings.Join(f.sent, ",")
+		f.mu.Unlock()
+		if strings.Contains(got, "d2:apply_updates") {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("d2 waited for the container step of d1: %s", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatal("window ended before the container step finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("window did not complete")
+	}
+	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "Containers: 1 updated on docker-1 (1)") {
+		t.Fatalf("summary: %q", msg)
 	}
 }

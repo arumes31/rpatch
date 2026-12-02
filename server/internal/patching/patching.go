@@ -257,7 +257,9 @@ func containerStep(ctx context.Context, n db.Node, action string) (int, string, 
 	if err != nil {
 		return 0, "", err
 	}
-	if job.State != "ok" && strings.Contains(job.Error+job.Output, "listing containers") {
+	// Right after a reboot the Docker daemon (or the agent's first Docker
+	// probe) may not be ready yet: retry once.
+	if job.State != "ok" && (strings.Contains(job.Error+job.Output, "listing containers") || strings.Contains(job.Error, ErrNoDocker.Error())) {
 		log.Printf("Window: Docker on %s not ready; retrying %s once", n.Hostname, action)
 		select {
 		case <-ctx.Done():
@@ -269,8 +271,9 @@ func containerStep(ctx context.Context, n db.Node, action string) (int, string, 
 		}
 	}
 	updated := 0
-	if m := updatedRe.FindStringSubmatch(job.Output); m != nil {
-		updated, _ = strconv.Atoi(m[1])
+	// The last summary line: long output is cut from the front.
+	if all := updatedRe.FindAllStringSubmatch(job.Output, -1); len(all) > 0 {
+		updated, _ = strconv.Atoi(all[len(all)-1][1])
 	}
 	if job.State != "ok" {
 		return updated, job.Error, nil
@@ -794,9 +797,19 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	firstErr := map[string]string{}
 	var retry []db.Node
 	consecutiveFailures, stopReason := 0, ""
+	// Container steps run in the background, so one host with many
+	// containers cannot hold up the patching of the others.
 	containerUpdates := map[string]int{}
 	var containerFailed []string
 	var lastContainerChange time.Time
+	inFlight := 0 // a running step may be restarting the proxy right now
+	var cmu sync.Mutex
+	var cwg sync.WaitGroup
+	recentContainerChange := func() bool {
+		cmu.Lock()
+		defer cmu.Unlock()
+		return inFlight > 0 || now().Sub(lastContainerChange) < containerReconnect
+	}
 	record := func(n db.Node, kind, msg string, canRetry bool) {
 		name := n.Hostname
 		if firstErr[n.ID] != "" && (kind == "ok" || kind == "rebooted") {
@@ -849,7 +862,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				stopReason = "window ended"
 				return true
 			}
-			if !isOnline(n.ID) && now().Sub(lastContainerChange) < containerReconnect {
+			if !isOnline(n.ID) && recentContainerChange() {
 				awaitReconnect(ctx, n)
 			}
 			s.setCurrent(true, n.Hostname)
@@ -871,18 +884,27 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 			if mode == "check" {
 				action = "check_containers"
 			}
-			s.setCurrent(true, n.Hostname+" (containers)")
-			updated, cmsg, err := containerStep(ctx, fresh, action)
-			if err != nil {
-				return false
-			}
-			if updated > 0 {
-				containerUpdates[n.Hostname] = updated
-				lastContainerChange = now()
-			}
-			if cmsg != "" {
-				containerFailed = append(containerFailed, n.Hostname+": "+cmsg)
-			}
+			cwg.Add(1)
+			cmu.Lock()
+			inFlight++
+			cmu.Unlock()
+			go func(node db.Node, action string) {
+				defer cwg.Done()
+				updated, cmsg, err := containerStep(ctx, node, action)
+				cmu.Lock()
+				defer cmu.Unlock()
+				inFlight--
+				if err != nil {
+					return // ctx ended
+				}
+				if updated > 0 {
+					containerUpdates[node.Hostname] = updated
+					lastContainerChange = now()
+				}
+				if cmsg != "" {
+					containerFailed = append(containerFailed, node.Hostname+": "+cmsg)
+				}
+			}(fresh, action)
 		}
 		return true
 	}
@@ -897,6 +919,11 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		if !pass(list, false) {
 			return false
 		}
+	}
+	// Container steps finish before the control host reboots the server.
+	cwg.Wait()
+	if ctx.Err() != nil {
+		return false
 	}
 	// The control host goes last and gets its own retry after the others.
 	if !pass(control, true) {
@@ -928,6 +955,10 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	}
 	if len(recovered) > 0 {
 		msg += " Recovered on retry: " + strings.Join(recovered, ", ") + "."
+	}
+	cwg.Wait()
+	if ctx.Err() != nil {
+		return false
 	}
 	msg += containerSummary(containerUpdates, containerFailed)
 	log.Print(msg)

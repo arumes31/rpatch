@@ -275,6 +275,7 @@ func RunAgent(ctx context.Context) {
 		log.Println("WARNING: COMMAND_PUB_KEY is not set; server commands are executed without signature verification.")
 	}
 
+	_ = dockerInfoFunc() // start the first Docker probe before the first heartbeat
 	reportInterruptedJob(func() *state.State { st, _ := loadStateFunc(); return st }())
 	disableUnattendedUpgrades()
 	refreshAutoUpdates()
