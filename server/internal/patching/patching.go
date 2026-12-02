@@ -55,6 +55,8 @@ var (
 	pollInterval = 3 * time.Second
 	now          = time.Now
 	startedAt    = time.Now()
+	// controlDecided runs once the control host decision was made.
+	controlDecided = func() {}
 )
 
 const (
@@ -929,6 +931,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	if !pastCutoff() {
 		pastCutoff = func() bool { return false }
 	}
+	controlDecided()
 	cwg.Wait()
 	if ctx.Err() != nil {
 		return false
