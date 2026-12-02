@@ -5,6 +5,7 @@ package patching
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -229,5 +230,68 @@ func TestSlowContainerStepDoesNotBlockOtherHosts(t *testing.T) {
 	}
 	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "Containers: 1 updated on docker-1 (1)") {
 		t.Fatalf("summary: %q", msg)
+	}
+}
+
+// Started work finishes past the window end: a host patched late still gets
+// its container step, and a control host reached in time is patched after a
+// long container step, while hosts not yet started are skipped.
+func TestStartedWorkFinishesAfterTheWindow(t *testing.T) {
+	for _, late := range []bool{true, false} {
+		testDB(t)
+		enroll(t, "d1", "docker-1", "boot", 10)
+		enroll(t, "d2", "docker-2", "boot", 20)
+		enroll(t, "ctl", "ctl", "boot", 30)
+		withDocker(t, "d1")
+		oldCtl, oldNow, oldDecided := ControlHost, now, controlDecided
+		ControlHost = "ctl"
+		base := time.Now()
+		var clock sync.Mutex
+		offset := time.Duration(0)
+		now = func() time.Time { clock.Lock(); defer clock.Unlock(); return base.Add(offset) }
+		advance := func(d time.Duration) { clock.Lock(); offset = d; clock.Unlock() }
+		decided := make(chan struct{})
+		controlDecided = func() { close(decided) }
+
+		f := &fakeFleet{online: map[string]bool{"d1": true, "d2": true, "ctl": true}}
+		installFake(t, f)
+		// Answers are synchronous so each clock move lands before the
+		// scheduler's next decision; the container step ends (3h, past the
+		// cutoff at 2h50) only after the control host decision.
+		sendCommand = func(node string, cmd models.CommandPayload) error {
+			f.mu.Lock()
+			f.sent = append(f.sent, node+":"+cmd.Action)
+			f.mu.Unlock()
+			if cmd.Action == "update_containers" {
+				f.wg.Add(1)
+				go func() {
+					defer f.wg.Done()
+					<-decided
+					advance(3 * time.Hour)
+					_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, Output: "Containers: 1 scanned, 1 with updates, 1 updated, 0 failed"})
+				}()
+				return nil
+			}
+			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: 0})
+			if late && node == "d1" {
+				advance(2*time.Hour + 55*time.Minute) // the manual window ends at 3h
+			}
+			return nil
+		}
+		if !Default.run(context.Background(), true, 0, "") {
+			t.Fatal("window did not complete")
+		}
+		f.wg.Wait()
+		ControlHost, now, controlDecided = oldCtl, oldNow, oldDecided
+		want := "d1:apply_updates,d1:update_containers,d2:apply_updates,ctl:apply_updates"
+		if late {
+			want = "d1:apply_updates,d1:update_containers"
+		}
+		if got := sentInOrder(f); got != want {
+			t.Fatalf("late=%v commands: got %s want %s", late, got, want)
+		}
+		if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "Containers: 1 updated on docker-1 (1)") || late != strings.Contains(msg, "docker-2 (window ended)") {
+			t.Fatalf("late=%v summary: %q", late, msg)
+		}
 	}
 }

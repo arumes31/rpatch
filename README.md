@@ -282,7 +282,11 @@ meantime, you get a `window_missed` notification.
 - **Run window now** starts a window immediately, for all hosts or for one schedule.
 - **Pause window** stops before the next host; the running host finishes. It
   applies to all schedules and survives restarts.
-- No new host starts in the last 10 minutes of a window.
+- No new host starts in the last 10 minutes of a window. Work that already
+  started is never cut off at the window end: a running patch, its reboot and
+  the container update after it finish. The control host is patched if it was
+  reached in time, even when container updates on other hosts run long.
+- A container update may run up to 3 hours per host.
 - The wait for a patch adapts to the host: three times its longest recent run
   plus 10 minutes, between 30 and 95 minutes.
 - Job output streams live: click a running job or the log icon of a host.
