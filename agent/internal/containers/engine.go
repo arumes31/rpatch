@@ -42,10 +42,15 @@ type Report struct {
 
 func (r *Report) logf(format string, a ...any) { r.lines = append(r.lines, fmt.Sprintf(format, a...)) }
 
-// String is the job output: a summary line and one line per event.
+// String is the job output: a summary line, one line per event and the
+// summary again at the end, so it survives when long output is cut from the
+// front.
 func (r *Report) String() string {
 	head := fmt.Sprintf("Containers: %d scanned, %d with updates, %d updated, %d failed", r.Scanned, r.Stale, r.Updated, r.Failed)
-	return strings.Join(append([]string{head}, r.lines...), "\n")
+	if len(r.lines) == 0 {
+		return head
+	}
+	return strings.Join(append(append([]string{head}, r.lines...), head), "\n")
 }
 
 // Test seams: how long a recreated container must run (or become healthy)
@@ -140,6 +145,11 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			continue
 		}
 		if err := c.pull(ctx, withTag(ref)); err != nil {
+			// 404: a local image whose name looks like a registry reference.
+			if isStatus(err, http.StatusNotFound) {
+				rep.logf("skip %s: not in a registry (%v)", ref, err)
+				continue
+			}
 			rep.Failed++
 			rep.logf("pull %s failed: %v", ref, err)
 			continue
@@ -421,7 +431,7 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		if err := c.do(ctx, http.MethodPost, "/containers/"+created.ID+"/start", nil, nil); err != nil {
 			return discard(fmt.Errorf("start: %w", err))
 		}
-		if err := c.verify(ctx, created.ID); err != nil {
+		if err := c.verify(ctx, created.ID, ct.RestartCount > 0); err != nil {
 			return discard(err)
 		}
 	}
@@ -435,7 +445,9 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 
 // verify waits until a started container is healthy, or still running after
 // minRunTime when it has no health check.
-func (c *client) verify(ctx context.Context, id string) error {
+// verify waits for the new container; restartsOK skips the restart-loop
+// check for containers that already restarted before (they exit by design).
+func (c *client) verify(ctx context.Context, id string, restartsOK bool) error {
 	start := time.Now()
 	for {
 		ct, err := c.inspect(ctx, id)
@@ -446,7 +458,7 @@ func (c *client) verify(ctx context.Context, id string) error {
 			return fmt.Errorf("new container stopped (exit code %d)", ct.State.ExitCode)
 		}
 		// Docker reports a container in its restart backoff as running.
-		if ct.State.Status == "restarting" || ct.RestartCount > 0 {
+		if !restartsOK && (ct.State.Status == "restarting" || ct.RestartCount > 0) {
 			return fmt.Errorf("new container keeps restarting (exit code %d)", ct.State.ExitCode)
 		}
 		elapsed := time.Since(start)

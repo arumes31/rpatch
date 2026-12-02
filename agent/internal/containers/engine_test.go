@@ -97,6 +97,10 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ref := r.URL.Query().Get("fromImage")
 		id, ok := f.remote[ref]
 		if !ok {
+			if strings.HasPrefix(ref, "local") {
+				fail(404, "pull access denied for local, repository does not exist")
+				return
+			}
 			_, _ = fmt.Fprintln(w, `{"error":"pull access denied"}`)
 			return
 		}
@@ -378,5 +382,31 @@ func TestInterruptedUpdateIsRestored(t *testing.T) {
 	web := f.byName("web")
 	if web == nil || !web.State.Running || rep.Failed != 1 || !strings.Contains(rep.String(), "restored web from an interrupted update") {
 		t.Fatalf("leftover not restored: %s %+v", rep, web)
+	}
+}
+
+func TestPull404IsSkippedAndSummaryRepeats(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:l", "localapp:1", map[string]any{}, true)
+	f.addContainer(hexID('a'), "app", "localapp:1", true, map[string]any{}, map[string]any{}, nil)
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	out := rep.String()
+	lines := strings.Split(out, "\n")
+	if rep.Failed != 0 || !strings.Contains(out, "skip localapp:1: not in a registry") || lines[0] != lines[len(lines)-1] {
+		t.Fatalf("report: %s", out)
+	}
+}
+
+func TestRestartingByDesignIsKept(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "bot:1", map[string]any{}, true)
+	f.remote["bot:1"] = "sha256:new"
+	f.addImage("sha256:new", "", map[string]any{}, true)
+	f.loop["sha256:new"] = true
+	ct := f.addContainer(hexID('a'), "bot", "bot:1", true, map[string]any{}, map[string]any{}, nil)
+	ct.RestartCount = 40 // the old container also exits and restarts
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	if rep.Updated != 1 || rep.Failed != 0 {
+		t.Fatalf("a container that restarts by design was rolled back: %s", rep)
 	}
 }
