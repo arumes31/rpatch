@@ -54,7 +54,8 @@ func ParseOptions(entries []string, checkOnly bool) Options {
 				o.StopTimeout = time.Duration(n) * time.Second
 			}
 		case "only":
-			if ValidName.MatchString(v) {
+			// A bad name must match nothing: never fall back to "all containers".
+			if o.Only = "?"; ValidName.MatchString(v) {
 				o.Only = v
 			}
 		case "exclude":

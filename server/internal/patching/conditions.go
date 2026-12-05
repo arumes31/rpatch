@@ -38,7 +38,7 @@ func evaluate(nodes []db.Node, online func(string) bool, rules map[string]db.Eve
 		add := func(event, msg string, delay time.Duration) {
 			out[conditionKey{n.ID, event}] = activeCondition{n.Name(), n.Name() + ": " + msg, delay}
 		}
-		if h, ok := on("host_offline"); ok && !online(n.ID) && t.Sub(n.LastHeartbeat) > time.Duration(h)*time.Hour {
+		if h, ok := on("host_offline"); ok && !online(n.ID) && !n.LastHeartbeat.IsZero() && t.Sub(n.LastHeartbeat) > time.Duration(h)*time.Hour {
 			add("host_offline", fmt.Sprintf("offline for more than %d hours (last seen %s)", h, n.LastHeartbeat.UTC().Format("2006-01-02 15:04 UTC")), 0)
 		}
 		if pct, ok := on("disk_full"); ok {

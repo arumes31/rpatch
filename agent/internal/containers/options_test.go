@@ -11,7 +11,7 @@ func TestParseOptions(t *testing.T) {
 		t.Fatalf("defaults: %+v", d)
 	}
 	o := ParseOptions([]string{"cleanup=false", "revive_stopped=1", "label_enable=true", "stop_timeout=30", "include_stopped=false", "bogus=1", "stop_timeout=99999", "noequals",
-		"only=web", "exclude=db", "exclude=cache.1", "exclude=../x", "only=-bad"}, true)
+		"only=web", "exclude=db", "exclude=cache.1", "exclude=../x"}, true)
 	if o.Keep != -1 || !o.ReviveStopped || !o.LabelEnable || o.IncludeStopped || o.StopTimeout != 30*time.Second || !o.CheckOnly ||
 		o.Only != "web" || len(o.Exclude) != 2 || !o.Exclude["db"] || !o.Exclude["cache.1"] {
 		t.Fatalf("parsed: %+v", o)
@@ -27,5 +27,11 @@ func TestParseOptions(t *testing.T) {
 	}
 	if o := ParseOptions([]string{"keep=9"}, false); o.Keep != 1 {
 		t.Fatalf("keep out of range: %d", o.Keep)
+	}
+}
+
+func TestParseOptionsBadOnly(t *testing.T) {
+	if o := ParseOptions([]string{"only=a b"}, false); o.Only == "" || ValidName.MatchString(o.Only) {
+		t.Fatalf("a bad only= must not select all containers or a real name: %q", o.Only)
 	}
 }
