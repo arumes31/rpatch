@@ -164,3 +164,19 @@ document.getElementById('d-form').addEventListener('submit', async (e) => {
   const res = await api('/api/v1/daily-check', { method: 'PUT', body: JSON.stringify(body) });
   toast(res.ok ? 'Daily update check saved' : (await res.text()).trim());
 });
+
+// Configuration export / import (Settings).
+document.getElementById('cfg-export').addEventListener('click', () => { location.href = '/api/v1/config/export'; });
+document.getElementById('cfg-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const file = document.getElementById('cfg-file').files[0];
+  if (!file) return;
+  if (!await confirmDialog({ title: `Import "${file.name}"?`, text: 'Schedules, host policies and settings of the file replace the current ones; nothing is deleted.', confirm: 'Import' })) return;
+  const res = await api('/api/v1/config/import', { method: 'POST', body: await file.text() });
+  if (!res.ok) { toast(`Import failed: ${(await res.text()).trim()}`); return; }
+  const r = await res.json();
+  toast(`Imported ${r.schedules} schedule(s) and the policies of ${r.hosts} host(s)`);
+  document.getElementById('cfg-file').value = '';
+  await loadSchedules();
+  refresh();
+});

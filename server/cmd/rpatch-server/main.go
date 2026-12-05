@@ -249,6 +249,8 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/daily-check", api.AuthMiddleware(api.HandleDailyCheck))
 	mux.HandleFunc("PUT /api/v1/daily-check", api.AuthMiddleware(api.HandleDailyCheck))
 	mux.HandleFunc("GET /api/v1/audit", api.AuthMiddleware(api.HandleAudit))
+	mux.HandleFunc("GET /api/v1/config/export", api.AuthMiddleware(api.HandleConfigExport))
+	mux.HandleFunc("POST /api/v1/config/import", api.AuthMiddleware(api.HandleConfigImport))
 	mux.HandleFunc("GET /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 	mux.HandleFunc("POST /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 

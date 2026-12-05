@@ -129,9 +129,9 @@ func TestSendTest(t *testing.T) {
 	got := capture(t, 500)
 	oldMail := sendMail
 	t.Cleanup(func() { sendMail = oldMail })
-	block := make(chan struct{})
-	t.Cleanup(func() { close(block) })
-	sendMail = func(string, smtp.Auth, string, []string, []byte) error { <-block; return nil }
+	block, finished := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(block); <-finished }) // before sendMail is restored
+	sendMail = func(string, smtp.Auth, string, []string, []byte) error { <-block; close(finished); return nil }
 	oldTimeout := testTimeout
 	t.Cleanup(func() { testTimeout = oldTimeout })
 	testTimeout = 200 * time.Millisecond
