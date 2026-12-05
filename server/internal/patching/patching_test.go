@@ -1,6 +1,7 @@
 package patching
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -213,5 +214,20 @@ func TestFinalOutput(t *testing.T) {
 	job.Action = "check_updates"
 	if got := finalOutput(job, Result{Output: "3\n"}); got != "3\n" {
 		t.Errorf("check output replaced: %q", got)
+	}
+}
+
+func TestReviewFindings(t *testing.T) {
+	// A stream cut at the size limit keeps its start and gets the reported end.
+	long := strings.Repeat("a", db.MaxJobOutput)
+	got := finalOutput(db.Job{Action: "apply_updates", Output: long}, Result{Output: "…the end"})
+	if !strings.HasPrefix(got, long) || !strings.HasSuffix(got, "the end") {
+		t.Errorf("capped log lost its start or end (%d bytes)", len(got))
+	}
+	// 02:30 does not exist on 2027-03-28 in Vienna: the next run is the day after.
+	sch := db.Schedule{WindowStart: "02:30", WindowEnd: "03:00", Timezone: "Europe/Vienna", Enabled: true}
+	start, err := nextStart(sch, vienna(t, "2027-03-28 00:10"))
+	if err != nil || start.Format("2006-01-02 15:04") != "2027-03-29 02:30" {
+		t.Errorf("next start after a lost window: %v %v", start, err)
 	}
 }

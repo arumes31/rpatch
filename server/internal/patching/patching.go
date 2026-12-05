@@ -219,6 +219,10 @@ func finalOutput(job db.Job, r Result) string {
 	if job.Action == "apply_updates" && len(job.Output) > len(r.Output) && strings.HasSuffix(job.Output, end) {
 		return job.Output
 	}
+	// The stream stopped at the size limit: keep its start, add the reported end.
+	if job.Action == "apply_updates" && len(job.Output) >= db.MaxJobOutput-(16<<10) && len(job.Output) > len(r.Output) {
+		return job.Output + "\n… (output shortened) …\n" + strings.TrimPrefix(r.Output, "…")
+	}
 	return r.Output
 }
 
@@ -623,7 +627,10 @@ func nextStart(set db.Schedule, t time.Time) (time.Time, error) {
 		// a date around DST changes.
 		start, _, err := window(set, local.AddDate(0, 0, day))
 		if err != nil {
-			return start, err
+			if set.WindowStart == set.WindowEnd {
+				return start, err
+			}
+			continue // this date's window is lost in a clock change
 		}
 		if slices.Contains(set.BlackoutDates, start.Format("2006-01-02")) {
 			continue
@@ -970,7 +977,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 					return // ctx ended
 				}
 				if updated > 0 {
-					containerUpdates[node.Name()] = updated
+					containerUpdates[node.Name()] += updated // display names are not unique
 					lastContainerChange = now()
 				}
 				if cmsg != "" {
@@ -1107,7 +1114,7 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 			return false
 		}
 		if updated > 0 {
-			updates[n.Name()] = updated
+			updates[n.Name()] += updated
 			lastChange = now()
 		}
 		if msg != "" {
