@@ -8,13 +8,16 @@ import { loadNotifications } from './notifications.js';
 import { loadAudit } from './audit.js';
 
 const POLL_MS = 5000;
-let pollTimer = 0, nextPoll = 0;
+let pollTimer = 0, nextPoll = 0, refreshSeq = 0;
 
 export async function refresh() {
+  // Responses can arrive out of order: only the newest request's applies.
+  const seq = ++refreshSeq;
   try {
     const res = await api('/api/v1/overview');
     if (!res.ok) throw new Error('API error');
     const o = await res.json();
+    if (seq !== refreshSeq) return;
     S.nodes = o.nodes || [];
     S.windowInfo = o.window || {};
     S.stats = o.stats || {};
@@ -29,7 +32,7 @@ export async function refresh() {
     renderWindow();
     if (location.hash === '#jobs') loadJobs();
   } catch (e) {
-    if (e.message === 'unauthorized') return; // api() is already on its way to /login
+    if (e.message === 'unauthorized' || seq !== refreshSeq) return; // unauthorized: api() is already on its way to /login
     setOffline(true);
     // Replace the initial loading row; keep host rows from an earlier refresh.
     const loading = document.querySelector('#nodes td.empty');
@@ -79,12 +82,12 @@ function showTab() {
 const THEMES = ['auto', 'light', 'dark'];
 const themeButton = document.getElementById('theme');
 function renderThemeButton() {
-  const t = localStorage.getItem('rpatch-theme') || 'auto';
+  const t = window.themePref();
   themeButton.textContent = 'Theme: ' + (THEMES.includes(t) ? t[0].toUpperCase() + t.slice(1) : 'Auto');
 }
 themeButton.addEventListener('click', () => {
-  const next = THEMES[(THEMES.indexOf(localStorage.getItem('rpatch-theme') || 'auto') + 1) % THEMES.length];
-  localStorage.setItem('rpatch-theme', next);
+  const next = THEMES[(THEMES.indexOf(window.themePref()) + 1) % THEMES.length];
+  try { localStorage.setItem('rpatch-theme', next); } catch { return; } // storage disabled: stays auto
   window.applyTheme();
   renderThemeButton();
 });

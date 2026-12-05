@@ -3,8 +3,12 @@
 // system setting, also when it changes while the page is open.
 (() => {
   const dark = matchMedia('(prefers-color-scheme: dark)');
+  // Storage can be disabled by browser policy (it throws then): use auto.
+  window.themePref = () => {
+    try { return localStorage.getItem('rpatch-theme') || 'auto'; } catch { return 'auto'; }
+  };
   window.applyTheme = () => {
-    const t = localStorage.getItem('rpatch-theme');
+    const t = window.themePref();
     document.documentElement.dataset.theme = t === 'light' || t === 'dark' ? t : dark.matches ? 'dark' : 'light';
   };
   window.applyTheme();

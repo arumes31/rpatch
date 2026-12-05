@@ -33,6 +33,9 @@ var (
 	// ErrNoDocker: container jobs go only to agents that report Docker
 	// (older agents would fail the unknown action).
 	ErrNoDocker = errors.New("node has no Docker (or its agent is too old)")
+	// ErrUnknownContainer: the agent did not list the container; an agent
+	// too old to list containers would ignore only= and update them all.
+	ErrUnknownContainer = errors.New("the host's agent does not report this container (or is too old to update one container)")
 )
 
 // ControlHost is the hostname of the node that runs rpatch itself
@@ -93,6 +96,11 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 func DispatchContainer(nodeID, name, trigger string) (string, error) {
 	if !db.ValidContainerName.MatchString(name) {
 		return "", fmt.Errorf("invalid container name %q", name)
+	}
+	if n, err := db.GetNode(nodeID); err != nil {
+		return "", err
+	} else if !n.HasContainer(name) {
+		return "", ErrUnknownContainer
 	}
 	return dispatch(nodeID, "update_containers", trigger, name)
 }
@@ -689,15 +697,6 @@ func (s *Scheduler) runDue(ctx context.Context) {
 	}
 	for _, w := range append(list, after...) {
 		sch, date := w.sch, w.date
-		if reason := ringBlocked(sch, date); reason != "" {
-			// Retried on every tick while the window is open (the predecessor
-			// may still finish); the notice goes out once per day.
-			if first, err := db.ClaimBlocked(sch.ID, date); err == nil && first {
-				log.Printf("Window %q (%s) blocked: %s", sch.Name, date, reason)
-				notify(webhooks.WebhookPayload{Event: "window_blocked", Message: fmt.Sprintf("Patch window %q of %s is not started: %s.", sch.Name, date, reason)})
-			}
-			continue
-		}
 		started := now()
 		// An aborted window (no schedule or node list) is retried on the
 		// next tick instead of being recorded as done.
@@ -1032,6 +1031,19 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		var err error
 		if set, err = db.GetSchedule(scheduleID); err != nil {
 			log.Printf("Window: cannot read schedule %d: %v", scheduleID, err)
+			return false
+		}
+	}
+	// Checked on the schedule as it is now: its predecessor may have changed
+	// while earlier windows ran. Manual windows ignore rings.
+	if !manual {
+		if reason := ringBlocked(set, wantDate); reason != "" {
+			// Retried on every tick while the window is open (the predecessor
+			// may still finish); the notice goes out once per day.
+			if first, err := db.ClaimBlocked(set.ID, wantDate); err == nil && first {
+				log.Printf("Window %q (%s) blocked: %s", set.Name, wantDate, reason)
+				notify(webhooks.WebhookPayload{Event: "window_blocked", Message: fmt.Sprintf("Patch window %q of %s is not started: %s.", set.Name, wantDate, reason)})
+			}
 			return false
 		}
 	}

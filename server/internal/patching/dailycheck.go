@@ -28,13 +28,21 @@ func checkDue(sch db.Schedule, hhmm string, t time.Time) (string, bool) {
 		return "", false
 	}
 	local := t.In(loc)
+	day := local
 	if local.Hour()*60+local.Minute() < at.Hour()*60+at.Minute() {
-		return "", false
+		// Not yet today; yesterday's check is still due if it fell into a
+		// window that ran past midnight (it waited for the window's end).
+		day = local.AddDate(0, 0, -1)
+		start, end, err := window(sch, day)
+		checkAt := time.Date(day.Year(), day.Month(), day.Day(), at.Hour(), at.Minute(), 0, 0, loc)
+		if err != nil || checkAt.Before(start) || !checkAt.Before(end) {
+			return "", false
+		}
 	}
 	if _, _, open := openWindow(sch, t); open {
 		return "", false // later, once the window closed
 	}
-	return local.Format("2006-01-02"), true
+	return day.Format("2006-01-02"), true
 }
 
 // dailyCheck starts the daily update check of every schedule that is due,
@@ -58,6 +66,12 @@ func (s *Scheduler) dailyCheck(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	// Read before claiming: a failed read must not use up today's claims.
+	nodes, err := db.ListNodes()
+	if err != nil {
+		log.Printf("Daily check: cannot list nodes: %v", err)
+		return
+	}
 	claimed := map[int]bool{}
 	for _, sch := range schedules {
 		date, ok := checkDue(sch, set.Time, now())
@@ -71,11 +85,6 @@ func (s *Scheduler) dailyCheck(ctx context.Context) {
 		}
 	}
 	if len(claimed) == 0 {
-		return
-	}
-	nodes, err := db.ListNodes()
-	if err != nil {
-		log.Printf("Daily check: cannot list nodes: %v", err)
 		return
 	}
 	var hosts []db.Node

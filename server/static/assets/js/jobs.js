@@ -10,6 +10,8 @@ export async function loadJobs() {
   }
   const jobs = await res.json();
   const tbody = document.getElementById('jobs');
+  // The rows are rebuilt on every refresh: keep the keyboard on the same job.
+  const focused = tbody.contains(document.activeElement) ? document.activeElement.dataset.job : null;
   tbody.replaceChildren();
   for (const j of jobs) {
     const tr = el('tr', { tabindex: '0', style: 'cursor:pointer' },
@@ -22,7 +24,9 @@ export async function loadJobs() {
       el('td', { class: 'muted' }, j.error || ''));
     tr.addEventListener('click', () => openJob(j.id));
     tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') openJob(j.id); });
+    tr.dataset.job = j.id;
     tbody.append(tr);
+    if (j.id === focused) tr.focus({ preventScroll: true });
   }
   if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet. ', el('a', { href: '#fleet' }, 'Check a host for updates'), '.')));
 }

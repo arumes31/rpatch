@@ -4,6 +4,7 @@ package patching
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -312,6 +313,13 @@ func TestContainerOptionsCarryExclusionsAndOnly(t *testing.T) {
 		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1})
 	}
 	installFake(t, f)
+	// An agent without a container list may ignore only=: refused.
+	if _, err := DispatchContainer("d1", "web", "manual"); !errors.Is(err, ErrUnknownContainer) {
+		t.Fatalf("agent without a list: %v", err)
+	}
+	if _, err := db.DB.Exec(`UPDATE nodes SET metrics = '{"docker":{"containers":1,"running":1,"list":[{"name":"web"}]}}' WHERE mac_address = 'd1'`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := DispatchContainer("d1", "web", "manual"); err != nil {
 		t.Fatal(err)
 	}

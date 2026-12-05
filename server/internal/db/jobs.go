@@ -75,6 +75,28 @@ func (n Node) HasDocker() bool {
 	return json.Unmarshal(n.Metrics, &m) == nil && m.Docker != nil
 }
 
+// HasContainer reports whether the node's agent listed a container of that
+// name in its last heartbeat. Only agents that honour only= and exclude=
+// send that list.
+func (n Node) HasContainer(name string) bool {
+	var m struct {
+		Docker *struct {
+			List []struct {
+				Name string `json:"name"`
+			} `json:"list"`
+		} `json:"docker"`
+	}
+	if json.Unmarshal(n.Metrics, &m) != nil || m.Docker == nil {
+		return false
+	}
+	for _, c := range m.Docker.List {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Job is one command sent to an agent.
 type Job struct {
 	ID           string `json:"id"`
@@ -316,7 +338,11 @@ func CreateJob(nodeID, action, trigger, bootID string) (string, error) {
 		return "", errNoDB
 	}
 	var id string
-	err := DB.QueryRow(`INSERT INTO jobs (node_id, action, trigger, boot_id_before) VALUES ($1, $2, $3, NULLIF($4::varchar,'')) RETURNING id`,
+	// FOR KEY SHARE waits for a DeleteNode in progress; a deleted node gets
+	// no job (sql.ErrNoRows).
+	err := DB.QueryRow(`INSERT INTO jobs (node_id, action, trigger, boot_id_before)
+		SELECT $1::varchar, $2::varchar, $3::varchar, NULLIF($4::varchar,'')
+		WHERE EXISTS (SELECT 1 FROM nodes WHERE mac_address = $1::varchar FOR KEY SHARE) RETURNING id`,
 		nodeID, action, trigger, bootID).Scan(&id)
 	if IsUniqueViolation(err) { // idx_jobs_one_open
 		return "", ErrNodeBusy

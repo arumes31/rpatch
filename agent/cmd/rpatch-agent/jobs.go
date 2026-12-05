@@ -253,11 +253,13 @@ var containerRunFunc = containers.Run
 // from the signed command (see containers.ParseOptions).
 func containerJob(ctx context.Context, cmd CommandPayload) ResultPayload {
 	r := ResultPayload{JobID: cmd.ID, Action: cmd.Action, Pending: -1, ContainersPending: -1}
-	rep, err := containerRunFunc(ctx, containers.ParseOptions(cmd.Packages, cmd.Action == "check_containers"))
+	o := containers.ParseOptions(cmd.Packages, cmd.Action == "check_containers")
+	rep, err := containerRunFunc(ctx, o)
 	if rep != nil {
 		r.Output = rep.String()
 		r.ContainersUpdated = rep.Updated
-		if err == nil {
+		// A run limited to one container says nothing about the host's count.
+		if err == nil && o.Only == "" {
 			r.ContainersPending = rep.Stale - rep.Updated
 		}
 	}

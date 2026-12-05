@@ -80,7 +80,7 @@ export function renderOrder() {
     // Drag and drop for the pointer; the buttons stay for the keyboard.
     li.addEventListener('dragstart', (e) => { dragFrom = i; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', n.id); li.classList.add('dragging'); });
     li.addEventListener('dragend', () => { dragFrom = -1; li.classList.remove('dragging'); });
-    li.addEventListener('dragover', (e) => { if (dragFrom >= 0) e.preventDefault(); });
+    li.addEventListener('dragover', (e) => { if (dragFrom >= 0 && !orderSaving) e.preventDefault(); });
     li.addEventListener('drop', (e) => {
       e.preventDefault();
       if (dragFrom < 0 || dragFrom === i) return;
@@ -106,10 +106,23 @@ function moveHost(members, i, dir) {
   saveOrder(ids);
 }
 
-// saveOrder stores ids as the patch order of the edited schedule.
+// saveOrder stores ids as the patch order of the edited schedule. Moves
+// while a save runs are ignored: both orders would start from the same list
+// and the older one could land last (buttons stay enabled to keep focus).
+let orderSaving = false;
 async function saveOrder(ids) {
+  if (orderSaving) return;
+  orderSaving = true;
+  const list = document.getElementById('s-order');
+  list.setAttribute('aria-busy', 'true');
   const sched = editSchedule; // the user may switch schedules while this saves
-  const res = await api(`/api/v1/schedules/${sched}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
+  let res;
+  try {
+    res = await api(`/api/v1/schedules/${sched}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
+  } finally {
+    orderSaving = false;
+    list.removeAttribute('aria-busy');
+  }
   if (!res.ok) { toast(`Saving the order failed: ${(await res.text()).trim()}`); return; }
   // Show the new order at once; the next refresh confirms it.
   const order = new Map(ids.map((id, k) => [id, (k + 1) * 10]));

@@ -29,7 +29,7 @@ function uninstallButton(node, busy) {
   return iconButton('remove', `Uninstall or remove ${nameOf(node)}`, async (e) => {
     const b = e.currentTarget;
     const ok = node.online
-      ? await confirmDialog({ title: `Uninstall the agent on ${nameOf(node)}?`, text: 'The agent removes itself from the host, then the host is removed from rpatch. Its job history stays.', confirm: 'Uninstall', danger: true })
+      ? await confirmDialog({ title: `Uninstall the agent on ${nameOf(node)}?`, text: 'The agent confirms that it can uninstall itself and then removes itself; on that confirmation the host is removed from rpatch. If the removal fails after the confirmation, the agent stays installed on the host (uninstall it there by hand). Its job history stays.', confirm: 'Uninstall', danger: true })
       : await confirmDialog({ title: `Remove ${nameOf(node)} from rpatch?`, text: 'The host is offline, so the agent stays installed on it: uninstall it there by hand, or it cannot connect again until it is enrolled anew. Its job history stays.', confirm: 'Remove from rpatch only', danger: true });
     if (!ok) return;
     b.disabled = true;
@@ -53,7 +53,13 @@ function uninstallButton(node, busy) {
 async function waitForJob(id) {
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 2000));
-    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+    let res;
+    try {
+      res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+    } catch (e) {
+      if (e.message === 'unauthorized') throw e; // api() is on its way to /login
+      continue; // a network hiccup: keep polling
+    }
     if (!res.ok) continue;
     const j = await res.json();
     if (j.state === 'ok' || j.state === 'failed') return j;
@@ -163,7 +169,7 @@ let stored = {};
 try { stored = JSON.parse(localStorage.getItem('rpatch-hosts')) || {}; } catch { /* a damaged value falls back to the defaults */ }
 const view = { q: String(stored.q ?? ''), sort: ['host', 'status', 'updates', 'kernel', 'seen', 'patch'].includes(stored.sort) ? stored.sort : '', dir: stored.dir === -1 ? -1 : 1, size: [25, 50, 100, 0].includes(stored.size) ? stored.size : 50 };
 let page = 0;
-const saveView = () => localStorage.setItem('rpatch-hosts', JSON.stringify(view));
+const saveView = () => { try { localStorage.setItem('rpatch-hosts', JSON.stringify(view)); } catch { /* storage disabled: not kept */ } };
 const SORTS = {
   host: (n) => nameOf(n), status: (n) => n.status, updates: (n) => n.pending_updates, kernel: (n) => n.kernel || '',
   seen: (n) => n.last_heartbeat || '', patch: (n) => n.last_patch_at || '',
@@ -182,12 +188,14 @@ function filteredNodes() {
   return list;
 }
 
+// policyBusy: a bulk policy batch runs; a second one could land in any order.
+let policyBusy = false;
 function updateBulk(shown) {
   for (const id of [...selected]) if (!S.nodes.some((n) => n.id === id)) selected.delete(id);
   const hidden = [...selected].filter((id) => !shown.some((n) => n.id === id)).length;
   document.getElementById('bulk-count').textContent = selected.size
     ? `${selected.size} host${selected.size === 1 ? '' : 's'} selected${hidden ? ` (${hidden} not matching the search)` : ''}` : 'No hosts selected';
-  for (const b of document.querySelectorAll('[data-bulk], [data-policy], #bulk-schedule')) b.disabled = !selected.size;
+  for (const b of document.querySelectorAll('[data-bulk], [data-policy], #bulk-schedule')) b.disabled = !selected.size || (policyBusy && !b.dataset.bulk);
   const all = document.getElementById('select-all');
   const picked = shown.filter((n) => selected.has(n.id)).length;
   all.checked = shown.length > 0 && picked === shown.length;
@@ -330,10 +338,21 @@ async function cancelQueued(q) {
   refresh();
 }
 
+// zonedTime is the instant of a local date and HH:MM in an IANA timezone
+// (the offset at that instant; off by the DST shift within an hour of a change).
+function zonedTime(date, hhmm, tz) {
+  const guess = Date.parse(`${date}T${hhmm}:00Z`);
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    .formatToParts(guess).map((x) => [x.type, x.value]));
+  return 2 * guess - Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:00Z`);
+}
+
 function renderSegments(tl, members, sched) {
-  // "patched" means since the schedule's last window began; its date is in
-  // the schedule's timezone, so allow for the largest offset (14 h).
-  const since = sched.last_run_date ? Date.parse(sched.last_run_date) - 14 * 3600 * 1000 : Date.now() - 20 * 3600 * 1000;
+  // "patched" means since the schedule's last window began.
+  let since = Date.now() - 20 * 3600 * 1000;
+  try {
+    if (sched.last_run_date) since = zonedTime(sched.last_run_date, sched.window_start, sched.timezone) || since;
+  } catch { /* unknown timezone: keep the estimate */ }
   for (const n of members) {
     let color = 'var(--off)', note = 'waiting';
     if (n.excluded) { note = 'excluded'; }
@@ -421,12 +440,19 @@ document.getElementById('page-next').addEventListener('click', () => { page++; r
 
 // bulkPolicy sends the one changed field to every selected host.
 async function bulkPolicy(body, what) {
-  const targets = S.nodes.filter((n) => selected.has(n.id));
-  const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) })));
-  const ok = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
-  toast(`${what}: saved for ${ok} of ${targets.length} host${targets.length === 1 ? '' : 's'}${ok < targets.length ? `, ${targets.length - ok} failed` : ''}`);
-  if (body.schedule_id !== undefined) loadSchedules();
-  refresh();
+  if (policyBusy) return;
+  policyBusy = true;
+  for (const b of document.querySelectorAll('[data-policy], #bulk-schedule')) b.disabled = true;
+  try {
+    const targets = S.nodes.filter((n) => selected.has(n.id));
+    const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) })));
+    const ok = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+    toast(`${what}: saved for ${ok} of ${targets.length} host${targets.length === 1 ? '' : 's'}${ok < targets.length ? `, ${targets.length - ok} failed` : ''}`);
+    if (body.schedule_id !== undefined) loadSchedules();
+  } finally {
+    policyBusy = false;
+    refresh(); // its re-render enables the controls again
+  }
 }
 for (const b of document.querySelectorAll('[data-policy]')) {
   b.addEventListener('click', () => bulkPolicy({ [b.dataset.policy]: b.dataset.value === 'true' }, b.textContent));

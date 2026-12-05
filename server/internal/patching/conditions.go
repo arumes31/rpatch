@@ -38,7 +38,9 @@ func evaluate(nodes []db.Node, online func(string) bool, rules map[string]db.Eve
 		add := func(event, msg string, delay time.Duration) {
 			out[conditionKey{n.ID, event}] = activeCondition{n.Name(), n.Name() + ": " + msg, delay}
 		}
-		if h, ok := on("host_offline"); ok && !online(n.ID) && !n.LastHeartbeat.IsZero() && t.Sub(n.LastHeartbeat) > time.Duration(h)*time.Hour {
+		// Every heartbeat stores the agent version; enrollment alone leaves it
+		// empty (and last_heartbeat at the enrollment time): never connected.
+		if h, ok := on("host_offline"); ok && !online(n.ID) && n.AgentVersion != "" && t.Sub(n.LastHeartbeat) > time.Duration(h)*time.Hour {
 			add("host_offline", fmt.Sprintf("offline for more than %d hours (last seen %s)", h, n.LastHeartbeat.UTC().Format("2006-01-02 15:04 UTC")), 0)
 		}
 		if pct, ok := on("disk_full"); ok {
@@ -125,6 +127,17 @@ func checkConditions() {
 	}
 	t := now()
 	active := evaluate(nodes, isOnline, set.Events, t)
+	// Missing data (no disk reading, unknown package list) neither raises
+	// nor resolves these conditions.
+	unknown := map[conditionKey]bool{}
+	for _, n := range nodes {
+		if path, _ := fullestDisk(n.Metrics); path == "" {
+			unknown[conditionKey{n.ID, "disk_full"}] = true
+		}
+		if p := string(n.PendingPackages); p == "" || p == "null" {
+			unknown[conditionKey{n.ID, "security_pending"}] = true
+		}
+	}
 	known := map[conditionKey]db.Condition{}
 	for _, c := range stored {
 		key := conditionKey{c.NodeID, c.Event}
@@ -132,9 +145,13 @@ func checkConditions() {
 			known[key] = c
 			continue
 		}
+		if unknown[key] {
+			continue
+		}
 		// Ended, switched off, or the host is gone.
 		if c.NotifiedAt != nil {
 			if !set.Enabled {
+				// shortcut: the row keeps its old first_seen, so a new occurrence before notifications are on reuses that timer; needs a "resolved" column to separate them.
 				continue // the resolved notice waits until notifications are on
 			}
 			if r := set.Events[c.Event]; r.On != nil && *r.On {

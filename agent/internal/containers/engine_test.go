@@ -371,6 +371,31 @@ func TestParentsFirstChains(t *testing.T) {
 	if got[0].ID != "a" || got[1].ID != "b" || got[2].ID != "c" {
 		t.Fatalf("order: %s %s %s", got[0].ID, got[1].ID, got[2].ID)
 	}
+	// The server goes last, but before the containers that join it.
+	s := mk("s", "srv", "bridge")
+	s.Config = map[string]any{"Labels": map[string]any{labelSelf: "true"}}
+	got = selfLast(parentsFirst([]container{mk("k", "k", "container:srv"), s, mk("z", "z", "bridge")}))
+	if got[0].ID != "z" || got[1].ID != "s" || got[2].ID != "k" {
+		t.Fatalf("self order: %s %s %s", got[0].ID, got[1].ID, got[2].ID)
+	}
+}
+
+func TestPruneKeepsAnImageAnotherReferenceKeeps(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:x", "", map[string]any{}, true)
+	f.addImage("sha256:y", "", map[string]any{}, true)
+	f.addImage("sha256:w", "", map[string]any{}, true)
+	c := testClient(t, f)
+	if err := os.WriteFile(ImagesFile, []byte(`{"a:1":["sha256:x"],"b:1":["sha256:y","sha256:x","sha256:w"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.pruneImages(context.Background(), nil, 1, &Report{})
+	if _, ok := f.images["sha256:x"]; !ok {
+		t.Error("an image a:1 keeps was removed through b:1")
+	}
+	if _, ok := f.images["sha256:w"]; ok {
+		t.Error("b:1's image beyond keep was not removed")
+	}
 }
 
 func TestCrashLoopRollsBack(t *testing.T) {
@@ -392,7 +417,14 @@ func TestInterruptedUpdateIsRestored(t *testing.T) {
 	f.remote["nginx:1"] = "sha256:old"
 	ct := f.addContainer(hexID('a'), "web"+oldSuffix, "nginx:1", false, map[string]any{}, map[string]any{}, nil)
 	_ = ct
-	rep, _ := run(context.Background(), testClient(t, f), Options{})
+	c := testClient(t, f)
+	// A run for another container, or with web excluded, leaves it alone.
+	for _, o := range []Options{{Only: "api"}, {Exclude: map[string]bool{"web": true}}} {
+		if _, _ = run(context.Background(), c, o); f.byName("web") != nil {
+			t.Fatalf("%+v restored an out-of-scope leftover", o)
+		}
+	}
+	rep, _ := run(context.Background(), c, Options{})
 	web := f.byName("web")
 	if web == nil || !web.State.Running || rep.Failed != 1 || !strings.Contains(rep.String(), "restored web from an interrupted update") {
 		t.Fatalf("leftover not restored: %s %+v", rep, web)

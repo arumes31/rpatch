@@ -102,7 +102,7 @@
           <tbody id="c-hosts"></tbody>
         </table>
       </div>
-      <p class="muted note">By default containers are updated right after their host is patched (and rebooted). A host can instead use its own container schedule, only check for updates, or be left alone. Containers labelled <span class="mono">rpatch.enable=false</span> or <span class="mono">com.centurylinklabs.watchtower.enable=false</span>, and containers excluded here, are never touched. A failed update restores the old container. Open a host's container count to update or exclude single containers.</p>
+      <p class="muted note">By default containers are updated right after their host is patched (and rebooted). A host can instead use its own container schedule, only check for updates, or be left alone. Containers labelled <span class="mono">rpatch.enable=false</span> or <span class="mono">com.centurylinklabs.watchtower.enable=false</span>, and containers excluded here, are never touched; <span class="mono">rpatch.enable</span> wins over the Watchtower label, so a container with both is opted out only by <span class="mono">rpatch.enable=false</span>. A failed update restores the old container. Open a host's container count to update or exclude single containers.</p>
     </div>
     <div class="panel">
       <div class="panel-head">

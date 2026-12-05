@@ -2,6 +2,15 @@ package db
 
 import "testing"
 
+func TestClipKeepsWholeCharacters(t *testing.T) {
+	if got := clip("aéé", 4); got != "aé" { // 'é' is 2 bytes; byte 4 is inside the second one
+		t.Fatalf("clip: %q", got)
+	}
+	if got := clip("abc", 5); got != "abc" {
+		t.Fatalf("short: %q", got)
+	}
+}
+
 func TestWithDefaults(t *testing.T) {
 	off := false
 	n := Notifications{Events: map[string]EventRule{

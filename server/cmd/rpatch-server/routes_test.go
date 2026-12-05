@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/arumes31/rpatch/server/internal/api"
 	"github.com/arumes31/rpatch/server/internal/auth"
 )
 
@@ -71,6 +72,22 @@ func TestAssetETag(t *testing.T) {
 	mux.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotModified {
 		t.Fatalf("revalidation: %d", rr.Code)
+	}
+	// A gzip response carries the weak form, which revalidates too.
+	req = httptest.NewRequest("GET", "/assets/css/app.css", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rr = httptest.NewRecorder()
+	api.Gzip(mux).ServeHTTP(rr, req)
+	if weak := rr.Header().Get("ETag"); weak != "W/"+tag {
+		t.Fatalf("gzip ETag %q", weak)
+	}
+	req = httptest.NewRequest("GET", "/assets/css/app.css", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("If-None-Match", "W/"+tag)
+	rr = httptest.NewRecorder()
+	api.Gzip(mux).ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotModified {
+		t.Fatalf("weak revalidation: %d", rr.Code)
 	}
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/favicon.png", nil))

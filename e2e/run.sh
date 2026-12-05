@@ -124,7 +124,7 @@ echo "ok: --status"
 
 echo "== uninstall and remove the host"
 expect_ok "uninstall" "$(job self_destruct)"
-wait_for 30 "agent files removed" sh -c '! docker compose exec -T agent test -e /usr/local/bin/rpatch-agent'
+wait_for 30 "agent files removed" docker compose exec -T agent test ! -e /usr/local/bin/rpatch-agent
 api -X DELETE "$B/api/v1/nodes/$NODE" >/dev/null || fail "delete host"
 [ "$(api $B/api/v1/nodes | jq length)" = 0 ] || fail "host still listed"
 [ "$(api "$B/api/v1/jobs?node=$NODE" | jq '[.[] | select(.hostname != "")] | length > 3')" = true ] || fail "jobs of the deleted host lost their hostname"

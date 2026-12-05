@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -168,7 +169,7 @@ func Gzip(next http.Handler) http.Handler {
 			return
 		}
 		w.Header().Add("Vary", "Accept-Encoding")
-		if r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -180,6 +181,24 @@ func Gzip(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(gw, r)
 	})
+}
+
+// acceptsGzip reports whether an Accept-Encoding header lists gzip with a
+// quality above 0 ("gzip;q=0" refuses it).
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		name, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		q, ok := strings.CutPrefix(strings.ToLower(strings.ReplaceAll(params, " ", "")), "q=")
+		if !ok {
+			return true
+		}
+		f, err := strconv.ParseFloat(q, 64)
+		return err == nil && f > 0
+	}
+	return false
 }
 
 type gzipWriter struct {
@@ -198,6 +217,11 @@ func (g *gzipWriter) WriteHeader(code int) {
 	if h.Get("Content-Encoding") == "" && code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusPartialContent {
 		h.Del("Content-Length")
 		h.Set("Content-Encoding", "gzip")
+		// Other bytes than the identity response: a strong ETag would claim
+		// they are the same. If-None-Match compares weakly, so 304s still work.
+		if e := h.Get("ETag"); strings.HasPrefix(e, `"`) {
+			h.Set("ETag", "W/"+e)
+		}
 		g.gz = gzip.NewWriter(g.ResponseWriter)
 	}
 	g.ResponseWriter.WriteHeader(code)

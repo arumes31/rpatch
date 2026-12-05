@@ -39,6 +39,13 @@ func TestCheckDue(t *testing.T) {
 			t.Errorf("%s: %s %v", at, date, ok)
 		}
 	}
+	// A check time inside the late part of an overnight window runs once
+	// that window closed, for the day the window started.
+	for at, want := range map[string]bool{"2026-12-05 23:30": false, "2026-12-06 01:00": false, "2026-12-06 02:30": true} {
+		if date, ok := checkDue(sch, "23:00", vienna(t, at)); ok != want || (ok && date != "2026-12-05") {
+			t.Errorf("23:00 check at %s: %s %v", at, date, ok)
+		}
+	}
 	off := sch
 	off.Enabled = false
 	if _, ok := checkDue(off, "12:00", vienna(t, "2026-12-05 13:00")); ok {
@@ -86,13 +93,16 @@ func TestEvaluateConditions(t *testing.T) {
 			PendingPackages: json.RawMessage(`[{"name":"openssl","security":true}]`), EnrollmentExpires: &soon},
 		{ID: "c", Hostname: "charlie", LastHeartbeat: at.Add(-25 * time.Hour), AgentVersion: "v2", ClockSkew: &small,
 			Metrics: json.RawMessage(`{"disks":[{"path":"/","free":50,"total":100}]}`)},
+		// Enrolled, never connected: last_heartbeat is the enrollment time.
+		{ID: "d", Hostname: "d", LastHeartbeat: at.Add(-48 * time.Hour)},
 	}
 	rules := db.Notifications{}.WithDefaults().Events
-	got := evaluate(nodes, func(id string) bool { return id != "a" }, rules, at)
+	got := evaluate(nodes, func(id string) bool { return id != "a" && id != "d" }, rules, at)
 	want := map[conditionKey]time.Duration{
 		{"a", "host_offline"}: 0, {"a", "disk_full"}: 0,
 		{"b", "reboot_pending"}: 7 * 24 * time.Hour, {"b", "security_pending"}: 7 * 24 * time.Hour,
 		{"b", "agent_outdated"}: 7 * 24 * time.Hour, {"b", "clock_skew"}: 0, {"b", "enrollment_expiring"}: 0,
+		{"d", "agent_outdated"}: 7 * 24 * time.Hour, // no host_offline for d
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v", got)

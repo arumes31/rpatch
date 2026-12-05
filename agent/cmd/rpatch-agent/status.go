@@ -61,7 +61,9 @@ func printStatus(w io.Writer, now time.Time) int {
 		}
 		at := time.Unix(st.LastConnected, 0)
 		last = at.Format(time.RFC3339) + " (" + now.Sub(at).Round(time.Second).String() + " ago)"
-		connected = st.LastConnected > 0 && now.Sub(at) <= 2*heartbeatInterval
+		// A heartbeat "from the future" (the clock went back) proves nothing.
+		age := now.Sub(at)
+		connected = st.LastConnected > 0 && age >= 0 && age <= 2*heartbeatInterval
 	} else if !errors.Is(serr, os.ErrNotExist) {
 		last = "unknown (" + serr.Error() + ")"
 	}

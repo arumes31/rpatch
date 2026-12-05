@@ -266,12 +266,17 @@ login) or fetch the installer directly with `Authorization: Bearer $ADMIN_TOKEN`
 
 **Remove a host:** use the trash button in its row on the Fleet page. For an
 online host rpatch first tells the agent to uninstall itself (`self_destruct`)
-and waits for its result; only when that succeeded is the host removed. If the
-uninstall fails, the host stays and the error is shown. An offline host can
-only be removed from rpatch: its agent stays installed (run
-`sudo rpatch-uninstall` there). Removing revokes the enrollment, disconnects
-the agent and deletes the host's conditions and container exclusions; its job
-history stays. It is refused while the host has a running job. By hand:
+and waits for its result; only when that succeeded is the host removed. The
+agent reports success once its checks pass and removes itself right after: if
+the check fails, the host stays and the error is shown, but a failure during
+the removal itself (after the report) leaves the agent installed while the
+host is gone from rpatch (run `sudo rpatch-uninstall` there). An offline host
+can only be removed from rpatch: its agent stays installed (run
+`sudo rpatch-uninstall` there). Removing revokes the enrollment, deletes the
+host's container exclusions and disconnects the agent; its job history stays,
+and its host events get their `Resolved` notice at the next check. It is
+refused while the host has a running job (the host then stays enrolled and
+connected). By hand:
 
 ```bash
 curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" https://patch.example.com/api/v1/nodes/<node id>
@@ -518,7 +523,9 @@ URL, node ID, enrolled or not, token expiry, last successful connection,
 version). `--status` exits with 1 when the agent is not connected (no
 heartbeat in the last 60 s); it reads files only, starts nothing and does not
 contact the server, and works without root for everything but the enrollment
-and token expiry (`/etc/rpatch/tokens.json` is readable by root only).
+and token expiry (`/etc/rpatch/tokens.json` is readable by root only). On
+Windows `--status` needs an administrator shell (the status file shares the
+token directory's access rules).
 `DOCKER_HOST=unix:///path` sets the container engine socket (see *Podman*).
 
 Files on the host: `/usr/local/bin/rpatch-agent`, `/etc/rpatch/`
@@ -591,10 +598,10 @@ the minute is over, a correct token included.
 | `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics (`metrics.docker.list`: the containers), `container_exclusions` |
 | `GET /api/v1/stats` | Fleet totals |
 | `GET /api/v1/overview` | `{"nodes","stats","window","schedules"}`: the bodies of `/nodes`, `/stats`, `/window` and `/schedules` in one response |
-| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"\|"self_destruct"}`. `self_destruct` uninstalls the agent (it reports success first, then removes itself). |
-| `DELETE /api/v1/nodes/{id}` | Remove a host: revoke its enrollment, disconnect it, delete it with its conditions and container exclusions; jobs stay. 409 `{"error","job_id"}` while a job is open. |
-| `PUT /api/v1/nodes/{id}/containers/{name}` | `{"excluded":true\|false}` excludes one container of the host from updates (or includes it again) |
-| `POST /api/v1/nodes/{id}/containers/{name}/update` | Update only this container now (`update_containers` job); 409 while the host is busy |
+| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"\|"self_destruct"}`. `self_destruct` uninstalls the agent (it reports success first, then removes itself; a failure after the report is not reported and leaves the agent installed). |
+| `DELETE /api/v1/nodes/{id}` | Remove a host: revoke its enrollment, delete it with its container exclusions, disconnect it; jobs stay, its conditions are resolved at the next check. 409 `{"error","job_id"}` while a job is open. |
+| `PUT /api/v1/nodes/{id}/containers/{name}` | `{"excluded":true\|false}` excludes one container of the host from updates (or includes it again); excluding needs a container the agent lists (409 otherwise: older agents ignore exclusions) |
+| `POST /api/v1/nodes/{id}/containers/{name}/update` | Update only this container now (`update_containers` job); 409 while the host is busy or when its agent does not list the container (older agents would update all) |
 | `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; only the fields in the body change, and a request changes all of them or none. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
 | `POST /api/v1/nodes/revoke` | `{"id":"<node id>"}` releases a host's enrollment (`mac` is the older name of the field) |
 | `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}[?offset=]` | Job history / one job with output. For a running job, `offset=<output_offset of the last answer>` returns only the output added since. |

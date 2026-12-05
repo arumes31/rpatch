@@ -91,6 +91,7 @@ func TestGzip(t *testing.T) {
 		if r.URL.Path == "/pre" {
 			w.Header().Set("Content-Encoding", "br")
 		}
+		w.Header().Set("ETag", `"abc"`)
 		_, _ = io.WriteString(w, body)
 		w.(http.Flusher).Flush()
 	}))
@@ -112,9 +113,16 @@ func TestGzip(t *testing.T) {
 	if got, _ := io.ReadAll(zr); string(got) != body {
 		t.Fatalf("body: %q", got)
 	}
-	for _, tc := range []struct{ path, accept string }{{"/api/v1/nodes", ""}, {"/ws", "gzip"}, {"/download/rpatch-agent", "gzip"}, {"/pre", "gzip"}} {
+	if e := rr.Header().Get("ETag"); e != `W/"abc"` {
+		t.Errorf("gzip response keeps a strong ETag: %s", e)
+	}
+	if rr := get("/api/v1/nodes", "gzip;q=0.5"); rr.Header().Get("Content-Encoding") != "gzip" {
+		t.Error("gzip;q=0.5 was not compressed")
+	}
+	for _, tc := range []struct{ path, accept string }{{"/api/v1/nodes", ""}, {"/ws", "gzip"}, {"/download/rpatch-agent", "gzip"}, {"/pre", "gzip"},
+		{"/api/v1/nodes", "gzip;q=0"}, {"/api/v1/nodes", "deflate, gzip; q=0.0"}} {
 		rr := get(tc.path, tc.accept)
-		if rr.Header().Get("Content-Encoding") == "gzip" || rr.Body.String() != body {
+		if rr.Header().Get("Content-Encoding") == "gzip" || rr.Body.String() != body || rr.Header().Get("ETag") != `"abc"` {
 			t.Errorf("%s (Accept-Encoding %q) was compressed", tc.path, tc.accept)
 		}
 	}

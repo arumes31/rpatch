@@ -98,6 +98,7 @@ func SaveStatus(s Status) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	// shortcut: on Windows the file inherits the token directory's admin-only ACL (Chmod does not change it), so --status needs an administrator shell; add an explicit read ACE if users need it.
 	if err := os.Chmod(tmp.Name(), 0o644); err != nil { // #nosec G302 -- no secrets, see above.
 		return err
 	}

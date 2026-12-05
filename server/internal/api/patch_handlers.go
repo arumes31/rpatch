@@ -38,9 +38,7 @@ var (
 	dispatchContainer    = patching.DispatchContainer
 	getNode              = db.GetNode
 	openJob              = db.OpenJob
-	revokeEnrollment     = db.RevokeEnrollment
 	disconnectNode       = fleet.Registry.Disconnect
-	markNodeOffline      = db.MarkNodeOffline
 	deleteNode           = db.DeleteNode
 )
 
@@ -213,10 +211,12 @@ func writeDispatch(w http.ResponseWriter, id string, err error) {
 	switch {
 	case errors.Is(err, patching.ErrOffline):
 		http.Error(w, "Node is offline", http.StatusConflict)
-	case errors.Is(err, patching.ErrNoDocker):
+	case errors.Is(err, patching.ErrNoDocker), errors.Is(err, patching.ErrUnknownContainer):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, patching.ErrBusy):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "node already has a running job", "job_id": id})
+	case errors.Is(err, sql.ErrNoRows):
+		http.Error(w, "Unknown node", http.StatusNotFound)
 	case err != nil:
 		log.Printf("Dispatch failed: %v", err)
 		http.Error(w, "Failed to start job", http.StatusInternalServerError)
@@ -346,7 +346,8 @@ func HandleWindowRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	if paused, _ := isPaused(); paused {
+	// An unreadable pause state holds the window too (see nextQueued).
+	if paused, err := isPaused(); err != nil || paused {
 		queued = true // it waits for the resume
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"queued": queued})

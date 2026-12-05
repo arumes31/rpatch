@@ -163,7 +163,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		}
 		inspected[ct.name()] = ct
 	}
-	c.recoverLeftovers(ctx, inspected, rep)
+	c.recoverLeftovers(ctx, inspected, o, rep)
 	for _, ct := range inspected {
 		all = append(all, ct)
 		if o.Only != "" && ct.name() != o.Only {
@@ -230,20 +230,19 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		return rep, ctx.Err()
 	}
 
-	stale = parentsFirst(stale)
 	// The rpatch server goes last: recreating it restarts the controller,
 	// and the agent's result waits in its spool until the new one is up.
-	// shortcut: a server that owns another container's network namespace loses parents-first order; nobody runs rpatch that way.
-	sort.SliceStable(stale, func(a, b int) bool { return !isSelf(stale[a]) && isSelf(stale[b]) })
+	stale = selfLast(parentsFirst(stale))
 	pending := map[string]bool{}
 	for _, ct := range stale {
 		pending[ct.ID] = true
 	}
 	parentOf := map[string]string{} // child ID -> new network mode
 	var replaced [][2]string        // image reference, replaced image ID
+	var cancelled error
 	for _, ct := range stale {
-		if ctx.Err() != nil {
-			return rep, ctx.Err()
+		if cancelled = ctx.Err(); cancelled != nil {
+			break // still record what was replaced so far
 		}
 		children := dependants(ct, all)
 		// A dependant that may not be recreated (opted out, auto-remove, ...)
@@ -285,7 +284,36 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 	if o.Keep >= 0 {
 		c.pruneImages(ctx, replaced, o.Keep, rep)
 	}
-	return rep, nil
+	return rep, cancelled
+}
+
+// selfLast moves the rpatch server container and the containers that join
+// its network namespace (directly or through a chain) to the end, keeping
+// their parents-first order.
+func selfLast(list []container) []container {
+	byRef := map[string]container{}
+	for _, ct := range list {
+		byRef["container:"+ct.ID] = ct
+		byRef["container:"+ct.name()] = ct
+	}
+	last := map[string]bool{}
+	for _, ct := range list {
+		seen := map[string]bool{}
+		for cur := ct; !seen[cur.ID]; {
+			seen[cur.ID] = true
+			if isSelf(cur) {
+				last[ct.ID] = true
+				break
+			}
+			p, ok := byRef[cur.networkMode()]
+			if !ok {
+				break
+			}
+			cur = p
+		}
+	}
+	sort.SliceStable(list, func(a, b int) bool { return !last[list[a].ID] && last[list[b].ID] })
+	return list
 }
 
 // availability remembers, per container name, the image ID the last check or
@@ -336,10 +364,16 @@ func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int
 		for _, ct := range list {
 			used[ct.ImageID] = true
 		}
+		// An ID another reference still keeps (the same old image) stays too.
+		for _, ids := range hist {
+			for _, id := range ids[:min(keep, len(ids))] {
+				used[id] = true
+			}
+		}
 		for ref, ids := range hist {
 			var kept []string
-			for i, id := range ids {
-				if i < keep || used[id] || !validRef.MatchString(id) {
+			for _, id := range ids {
+				if used[id] || !validRef.MatchString(id) {
 					kept = append(kept, id)
 					continue
 				}
@@ -373,10 +407,11 @@ func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int
 // <name>-rpatch-old: when no container holds the original name any more, the
 // old container is renamed back and started. Leftovers always count as
 // failures, so the job is not reported green while one exists.
-func (c *client) recoverLeftovers(ctx context.Context, byName map[string]container, rep *Report) {
+func (c *client) recoverLeftovers(ctx context.Context, byName map[string]container, o Options, rep *Report) {
 	for name, ct := range byName {
 		orig, ok := strings.CutSuffix(name, oldSuffix)
-		if !ok {
+		// A targeted run must not start an unrelated or excluded container.
+		if !ok || (o.Only != "" && orig != o.Only) || o.Exclude[orig] {
 			continue
 		}
 		rep.Failed++

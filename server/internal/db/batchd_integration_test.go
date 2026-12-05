@@ -46,6 +46,9 @@ func TestMigrationsDeleteNodeKeepsJobs(t *testing.T) {
 	if err := DeleteNode("n1"); !errors.Is(err, ErrNodeBusy) {
 		t.Fatalf("open job: %v", err)
 	}
+	if ok, err := IsEnrolled("n1"); err != nil || !ok {
+		t.Fatalf("a busy host must stay enrolled: %v %v", ok, err)
+	}
 	if err := RecordResult("n1", job, "check_updates", true, "", "ok", false, 0, -1, 0, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -62,9 +65,16 @@ func TestMigrationsDeleteNodeKeepsJobs(t *testing.T) {
 	if j, err := GetJob(job); err != nil || j.Hostname != "web-1" {
 		t.Fatalf("GetJob: %+v %v", j, err)
 	}
+	if ok, err := IsEnrolled("n1"); err != nil || ok {
+		t.Fatalf("deleted host still enrolled: %v %v", ok, err)
+	}
+	if _, err := CreateJob("n1", "check_updates", "manual", ""); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("job for a deleted host: %v", err)
+	}
 	ex, _ := ContainerExclusions("")
 	conds, _ := ListConditions()
-	if len(ex["n1"]) != 0 || len(ex["n2"]) != 1 || len(conds) != 0 {
+	// Conditions stay for the checker's "Resolved" notice.
+	if len(ex["n1"]) != 0 || len(ex["n2"]) != 1 || len(conds) != 1 {
 		t.Fatalf("left over: exclusions %v conditions %v", ex, conds)
 	}
 }

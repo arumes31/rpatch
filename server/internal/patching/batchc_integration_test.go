@@ -85,9 +85,26 @@ func TestRingWaitsForItsPredecessor(t *testing.T) {
 		t.Fatalf("ring not marked done: %+v", s)
 	}
 
+	// run checks the link as stored now, not as runDue collected it.
+	failing, _ := db.CreateSchedule(db.Schedule{Name: "Failing", WindowStart: "01:00", WindowEnd: "02:00", Timezone: "UTC"})
+	if err := db.MarkScheduleDone(failing, today, 2); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := db.GetSchedule(ring)
+	s.AfterScheduleID = &failing
+	if err := db.SaveSchedule(s); err != nil {
+		t.Fatal(err)
+	}
+	if Default.run(context.Background(), false, ring, today) || len(f.sent) != 1 {
+		t.Fatalf("ran after its new predecessor failed: %v", f.sent)
+	}
+	if !Default.run(context.Background(), true, ring, "") {
+		t.Fatal("a manual window must ignore the ring")
+	}
+
 	// A deleted predecessor clears the link.
 	other, _ := db.CreateSchedule(db.Schedule{Name: "Other", WindowStart: "01:00", WindowEnd: "02:00", Timezone: "UTC"})
-	s, _ := db.GetSchedule(ring)
+	s, _ = db.GetSchedule(ring)
 	s.AfterScheduleID = &other
 	if err := db.SaveSchedule(s); err != nil {
 		t.Fatal(err)
@@ -168,5 +185,19 @@ func TestConditionsNotifyOnceAndResolve(t *testing.T) {
 	}
 	if c, _ := db.ListConditions(); len(c) != 0 {
 		t.Fatalf("conditions left %+v", c)
+	}
+
+	// A heartbeat without disk data is no recovery.
+	for _, m := range []string{`{"disks":[{"path":"/","free":1,"total":100}]}`, `{"uptime_sec":5}`} {
+		if _, err := db.DB.Exec(`UPDATE nodes SET metrics = $1::jsonb WHERE mac_address = 'o1'`, m); err != nil {
+			t.Fatal(err)
+		}
+		checkConditions()
+	}
+	if countNotes(f, "disk_full") != 1 || strings.HasPrefix(lastNote(f, "disk_full"), "Resolved") {
+		t.Fatalf("disk notes %+v", f.notes)
+	}
+	if c, _ := db.ListConditions(); len(c) != 1 {
+		t.Fatalf("disk condition dropped: %+v", c)
 	}
 }

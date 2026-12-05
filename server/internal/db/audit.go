@@ -1,6 +1,9 @@
 package db
 
-import "time"
+import (
+	"time"
+	"unicode/utf8"
+)
 
 // AuditEntry is one recorded admin action.
 type AuditEntry struct {
@@ -13,12 +16,16 @@ type AuditEntry struct {
 	Detail string    `json:"detail"`
 }
 
-// clip shortens s to at most n bytes (the column sizes).
+// clip shortens s to at most n bytes (the column sizes), at a UTF-8
+// character boundary: a split character makes PostgreSQL reject the row.
 func clip(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // AddAudit records an entry.

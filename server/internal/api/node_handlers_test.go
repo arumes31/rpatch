@@ -13,9 +13,15 @@ import (
 )
 
 func TestContainerExclusionAndUpdate(t *testing.T) {
-	oldSet, oldDispatch := setContainerExcluded, dispatchContainer
-	t.Cleanup(func() { setContainerExcluded, dispatchContainer = oldSet, oldDispatch })
+	oldSet, oldDispatch, oldGet := setContainerExcluded, dispatchContainer, getNode
+	t.Cleanup(func() { setContainerExcluded, dispatchContainer, getNode = oldSet, oldDispatch, oldGet })
 	var got string
+	getNode = func(id string) (db.Node, error) {
+		if id == "missing" {
+			return db.Node{}, sql.ErrNoRows
+		}
+		return db.Node{ID: id, Metrics: []byte(`{"docker":{"list":[{"name":"web.1"},{"name":"web"}]}}`)}, nil
+	}
 	setContainerExcluded = func(node, name string, excluded bool) error {
 		if node == "missing" {
 			return sql.ErrNoRows
@@ -49,6 +55,8 @@ func TestContainerExclusionAndUpdate(t *testing.T) {
 		{"PUT", "/api/v1/nodes/n1/containers/-web", `{"excluded":true}`, http.StatusBadRequest, ""},
 		{"PUT", "/api/v1/nodes/n1/containers/a=b", `{"excluded":true}`, http.StatusBadRequest, ""},
 		{"PUT", "/api/v1/nodes/missing/containers/web", `{"excluded":true}`, http.StatusNotFound, ""},
+		{"PUT", "/api/v1/nodes/n1/containers/unlisted", `{"excluded":true}`, http.StatusConflict, ""},
+		{"PUT", "/api/v1/nodes/n1/containers/unlisted", `{"excluded":false}`, http.StatusNoContent, "n1/unlisted/-"},
 		{"POST", "/api/v1/nodes/n1/containers/web/update", ``, http.StatusAccepted, "n1/web/manual"},
 		{"POST", "/api/v1/nodes/busy/containers/web/update", ``, http.StatusConflict, ""},
 		{"POST", "/api/v1/nodes/n1/containers/a%3Db/update", ``, http.StatusBadRequest, ""},
@@ -61,9 +69,9 @@ func TestContainerExclusionAndUpdate(t *testing.T) {
 }
 
 func TestHandleDeleteNode(t *testing.T) {
-	oldGet, oldOpen, oldRevoke, oldDisc, oldOff, oldDel := getNode, openJob, revokeEnrollment, disconnectNode, markNodeOffline, deleteNode
+	oldGet, oldOpen, oldDisc, oldDel := getNode, openJob, disconnectNode, deleteNode
 	t.Cleanup(func() {
-		getNode, openJob, revokeEnrollment, disconnectNode, markNodeOffline, deleteNode = oldGet, oldOpen, oldRevoke, oldDisc, oldOff, oldDel
+		getNode, openJob, disconnectNode, deleteNode = oldGet, oldOpen, oldDisc, oldDel
 	})
 	var steps []string
 	getNode = func(id string) (db.Node, error) {
@@ -78,13 +86,14 @@ func TestHandleDeleteNode(t *testing.T) {
 		}
 		return "", nil
 	}
-	revokeEnrollment = func(string) error { steps = append(steps, "revoke"); return nil }
 	disconnectNode = func(string) bool { steps = append(steps, "disconnect"); return true }
-	markNodeOffline = func(string) error { return nil }
 	deleteNode = func(id string) error {
 		steps = append(steps, "delete")
-		if id == "race" {
+		switch id {
+		case "race":
 			return db.ErrNodeBusy
+		case "down":
+			return errors.New("down")
 		}
 		return nil
 	}
@@ -95,7 +104,7 @@ func TestHandleDeleteNode(t *testing.T) {
 		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/"+id, nil))
 		return rr.Code, rr.Body.String()
 	}
-	if c, _ := do("n1"); c != http.StatusNoContent || strings.Join(steps, ",") != "revoke,disconnect,delete" {
+	if c, _ := do("n1"); c != http.StatusNoContent || strings.Join(steps, ",") != "delete,disconnect" {
 		t.Fatalf("delete: %d %v", c, steps)
 	}
 	steps = nil
@@ -105,11 +114,11 @@ func TestHandleDeleteNode(t *testing.T) {
 	if c, _ := do("missing"); c != http.StatusNotFound {
 		t.Fatalf("missing: %d", c)
 	}
-	if c, _ := do("race"); c != http.StatusConflict {
-		t.Fatalf("job opened meanwhile: %d", c)
+	steps = nil
+	if c, _ := do("race"); c != http.StatusConflict || strings.Join(steps, ",") != "delete" {
+		t.Fatalf("job opened meanwhile: %d %v (the agent must stay connected)", c, steps)
 	}
-	revokeEnrollment = func(string) error { return errors.New("down") }
-	if c, _ := do("n1"); c != http.StatusInternalServerError {
-		t.Fatalf("revoke failure: %d", c)
+	if c, _ := do("down"); c != http.StatusInternalServerError {
+		t.Fatalf("delete failure: %d", c)
 	}
 }

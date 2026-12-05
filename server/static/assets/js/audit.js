@@ -12,17 +12,24 @@ function row(e) {
 // loadAudit shows the newest entries; more=true appends the next page.
 export async function loadAudit(more = false) {
   const tbody = document.getElementById('audit');
-  const res = await api(`/api/v1/audit?limit=${PAGE}${more && oldest ? '&before=' + oldest : ''}`).catch(() => null);
-  if (!res || !res.ok) {
-    if (more) toast('Could not load more entries');
-    else tbody.replaceChildren(el('tr', {}, el('td', { colspan: '6', class: 'empty' }, 'Could not load the audit log.')));
-    return;
+  const moreBtn = document.getElementById('audit-more');
+  // Two loads from the same oldest entry would append the same page twice.
+  moreBtn.disabled = true;
+  try {
+    const res = await api(`/api/v1/audit?limit=${PAGE}${more && oldest ? '&before=' + oldest : ''}`).catch(() => null);
+    if (!res || !res.ok) {
+      if (more) toast('Could not load more entries');
+      else tbody.replaceChildren(el('tr', {}, el('td', { colspan: '6', class: 'empty' }, 'Could not load the audit log.')));
+      return;
+    }
+    const list = await res.json();
+    if (!more) tbody.replaceChildren();
+    tbody.append(...list.map(row));
+    if (list.length) oldest = list[list.length - 1].id;
+    if (!more && !list.length) tbody.append(el('tr', {}, el('td', { colspan: '6', class: 'empty' }, 'No entries yet.')));
+    moreBtn.classList.toggle('hidden', list.length < PAGE);
+  } finally {
+    moreBtn.disabled = false;
   }
-  const list = await res.json();
-  if (!more) tbody.replaceChildren();
-  tbody.append(...list.map(row));
-  if (list.length) oldest = list[list.length - 1].id;
-  if (!more && !list.length) tbody.append(el('tr', {}, el('td', { colspan: '6', class: 'empty' }, 'No entries yet.')));
-  document.getElementById('audit-more').classList.toggle('hidden', list.length < PAGE);
 }
 document.getElementById('audit-more').addEventListener('click', () => loadAudit(true));

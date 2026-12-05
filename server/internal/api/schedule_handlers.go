@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -28,6 +29,9 @@ var (
 	getDailyCheck         = db.GetDailyCheck
 	saveDailyCheck        = db.SaveDailyCheck
 )
+
+// ringMu serializes the writers of ring links: check and save are one step.
+var ringMu sync.Mutex
 
 // ScheduleView is a schedule with its next start and host count.
 type ScheduleView struct {
@@ -209,6 +213,9 @@ func HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ID = id
+	// Two requests validating the same old graph could save a cycle.
+	ringMu.Lock()
+	defer ringMu.Unlock()
 	if s.AfterScheduleID != nil {
 		cur, err := getSchedule(id)
 		if err != nil {

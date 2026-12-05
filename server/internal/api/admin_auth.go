@@ -90,7 +90,9 @@ func HandleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// shortcut: the session JWT stays valid until expiry (12h) if copied; add a server-side revocation list if sessions must die on logout.
-	recordAudit(r, "ui", "sign-out", "", "")
+	if hasAdminSession(r) { // no audit entries for sessionless requests
+		recordAudit(r, "ui", "sign-out", "", "")
+	}
 	setSessionCookie(w, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }

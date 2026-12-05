@@ -132,7 +132,9 @@ func HandleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Notifications = n
+	ringMu.Lock() // the import writes ring links too
 	hosts, err := importConfig(c)
+	ringMu.Unlock()
 	switch {
 	case errors.Is(err, db.ErrDuplicateName):
 		http.Error(w, "A schedule name of the file is used by a schedule of the other kind", http.StatusConflict)

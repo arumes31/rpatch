@@ -51,10 +51,11 @@ func ContainerExclusions(nodeID string) (map[string][]string, error) {
 	return out, rows.Err()
 }
 
-// DeleteNode removes a node, its conditions and container exclusions in one
-// transaction. Its jobs stay and keep the hostname. The caller revokes the
-// enrollment and disconnects the agent first. ErrNodeBusy: the node has an
-// open job; sql.ErrNoRows: unknown node.
+// DeleteNode removes a node with its enrollment, refresh tokens and container
+// exclusions in one transaction, unless it has an open job (ErrNodeBusy), so
+// a busy host stays enrolled. Its jobs stay and keep the hostname; its
+// conditions are left for the condition check to resolve. The caller
+// disconnects the agent afterwards. sql.ErrNoRows: unknown node.
 func DeleteNode(id string) error {
 	if DB == nil {
 		return errNoDB
@@ -64,7 +65,10 @@ func DeleteNode(id string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// The agent is disconnected by now, so Dispatch starts no new job.
+	if err := lockNode(tx, id); err != nil {
+		return err
+	}
+	// The row lock also holds CreateJob (FOR KEY SHARE) until this commits.
 	var exists int
 	if err := tx.QueryRow(`SELECT 1 FROM nodes WHERE mac_address = $1 FOR UPDATE`, id).Scan(&exists); err != nil {
 		return err
@@ -77,7 +81,7 @@ func DeleteNode(id string) error {
 		return ErrNodeBusy
 	}
 	for _, q := range []string{
-		`DELETE FROM node_conditions WHERE node_id = $1`,
+		`DELETE FROM node_enrollments WHERE mac_address = $1`,
 		`DELETE FROM container_exclusions WHERE node_id = $1`,
 		`UPDATE jobs SET hostname = (SELECT hostname FROM nodes WHERE mac_address = $1) WHERE node_id = $1`,
 		`DELETE FROM nodes WHERE mac_address = $1`,

@@ -32,6 +32,11 @@ func TestPrintStatus(t *testing.T) {
 	if code := printStatus(&out, now); code != 1 || !strings.Contains(out.String(), "not connected") {
 		t.Fatalf("stale: %d\n%s", code, out.String())
 	}
+	loadStatusFunc = func() (*state.Status, error) { return &state.Status{LastConnected: now.Unix() + 3600}, nil }
+	out.Reset()
+	if code := printStatus(&out, now); code != 1 {
+		t.Fatalf("future heartbeat: %d\n%s", code, out.String())
+	}
 	// No status file, tokens unreadable (not root).
 	loadStatusFunc = func() (*state.Status, error) { return nil, os.ErrNotExist }
 	loadTokensFunc = func() (*TokenPair, error) { return nil, errors.New("permission denied") }
