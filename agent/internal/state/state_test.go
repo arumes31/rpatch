@@ -125,3 +125,19 @@ func TestLoadStateError(t *testing.T) {
 		t.Error("LoadState should have failed for invalid JSON")
 	}
 }
+
+func TestStatus(t *testing.T) {
+	old := stateFile
+	stateFile = filepath.Join(t.TempDir(), "sub", "state.json")
+	defer func() { stateFile = old }()
+	if _, err := LoadStatus(); !os.IsNotExist(err) {
+		t.Fatalf("missing file: %v", err)
+	}
+	if err := SaveStatus(Status{ServerURL: "https://x", NodeID: "n", Version: "v", LastConnected: 42}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadStatus()
+	if err != nil || s.LastConnected != 42 || s.NodeID != "n" {
+		t.Fatalf("%+v %v", s, err)
+	}
+}

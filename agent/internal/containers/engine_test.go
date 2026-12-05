@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +75,11 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := r.URL.Path
-	f.calls = append(f.calls, r.Method+" "+p)
+	call := r.Method + " " + p
+	if r.URL.RawQuery != "" {
+		call += "?" + r.URL.RawQuery
+	}
+	f.calls = append(f.calls, call)
 	fail := func(code int, msg string) {
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
@@ -81,9 +87,11 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	seg := strings.Split(strings.Trim(p, "/"), "/")
 	switch {
 	case r.Method == "GET" && p == "/containers/json":
-		var out []map[string]string
-		for id := range f.containers {
-			out = append(out, map[string]string{"Id": id})
+		var out []map[string]any
+		for id, c := range f.containers {
+			labels, _ := c.Config["Labels"].(map[string]any)
+			out = append(out, map[string]any{"Id": id, "Names": []string{c.Name}, "Image": c.ref(), "ImageID": c.Image,
+				"State": map[bool]string{true: "running", false: "exited"}[c.State.Running], "Labels": labels})
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	case r.Method == "GET" && seg[0] == "containers" && len(seg) == 3 && seg[2] == "json":
@@ -197,6 +205,12 @@ func testClient(t *testing.T, f *fakeDocker) *client {
 	oldVerify, oldMin, oldPoll := verifyTimeout, minRunTime, pollEvery
 	t.Cleanup(func() { verifyTimeout, minRunTime, pollEvery = oldVerify, oldMin, oldPoll })
 	verifyTimeout, minRunTime, pollEvery = 50*time.Millisecond, 0, 5*time.Millisecond
+	oldFile := ImagesFile
+	ImagesFile = filepath.Join(t.TempDir(), "replaced-images.json")
+	t.Cleanup(func() { ImagesFile = oldFile })
+	availMu.Lock()
+	avail = map[string]string{}
+	availMu.Unlock()
 	return &client{http: srv.Client(), base: srv.URL}
 }
 
@@ -224,7 +238,7 @@ func TestUpdateRecreatesStaleContainers(t *testing.T) {
 	f.addContainer(hexID('d'), "db", "nginx:1", true, map[string]any{"Labels": map[string]any{labelEnable: "false"}}, map[string]any{}, nil)
 	f.addContainer(hexID('e'), "oneshot", "nginx:1", true, map[string]any{}, map[string]any{"AutoRemove": true}, nil)
 
-	rep, err := run(context.Background(), testClient(t, f), Options{Cleanup: true, StopTimeout: 300 * time.Second})
+	rep, err := run(context.Background(), testClient(t, f), Options{StopTimeout: 300 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +305,7 @@ func TestFailedStartRestoresOldContainer(t *testing.T) {
 	f.addImage("sha256:new", "", map[string]any{}, true)
 	f.failStart["sha256:new"] = true
 	f.addContainer(hexID('a'), "web", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
-	rep, _ := run(context.Background(), testClient(t, f), Options{Cleanup: true})
+	rep, _ := run(context.Background(), testClient(t, f), Options{})
 	if rep.Failed != 1 || rep.Updated != 0 || !strings.Contains(rep.String(), "restored the old container") {
 		t.Fatalf("report: %s", rep)
 	}
@@ -422,5 +436,173 @@ func TestPastRestartKeepsRollback(t *testing.T) {
 	rep, _ := run(context.Background(), testClient(t, f), Options{})
 	if rep.Updated != 0 || rep.Failed != 1 {
 		t.Fatalf("a crash-looping replacement was kept: %s", rep)
+	}
+}
+
+func TestKeepImagesRemovesOnlyOldReplacedImages(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:v1", "app:1", map[string]any{}, true)
+	f.addImage("sha256:other", "other:1", map[string]any{}, true) // never replaced by rpatch
+	f.remote["app:1"] = "sha256:v2"
+	f.addContainer(hexID('a'), "app", "app:1", true, map[string]any{}, map[string]any{}, nil)
+	c := testClient(t, f)
+	if rep, _ := run(context.Background(), c, Options{Keep: 1}); rep.Updated != 1 {
+		t.Fatalf("first update: %s", rep)
+	}
+	if _, ok := f.images["sha256:v1"]; !ok {
+		t.Fatal("keep 1 removed the only replaced image")
+	}
+	// A stopped container still uses v1: it must survive every prune.
+	f.addContainer(hexID('s'), "stopped", "app:1", false, map[string]any{}, map[string]any{}, nil).Image = "sha256:v1"
+	f.remote["app:1"] = "sha256:v3"
+	if rep, _ := run(context.Background(), c, Options{Keep: 0}); rep.Updated != 1 {
+		t.Fatalf("second update: %s", rep)
+	}
+	if _, ok := f.images["sha256:v2"]; ok {
+		t.Error("keep 0: the replaced v2 image was kept")
+	}
+	if _, ok := f.images["sha256:v1"]; !ok {
+		t.Error("an image a stopped container uses was removed")
+	}
+	if _, ok := f.images["sha256:other"]; !ok {
+		t.Error("an image rpatch never replaced was removed")
+	}
+	// Removing the stopped container frees v1 for the next prune.
+	delete(f.containers, hexID('s'))
+	f.remote["app:1"] = "sha256:v4"
+	_, _ = run(context.Background(), c, Options{Keep: 0})
+	if _, ok := f.images["sha256:v1"]; ok {
+		t.Error("a freed replaced image was not removed")
+	}
+}
+
+func TestLabelsPrecedenceExclusionAndOnly(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:new"
+	labels := func(kv ...string) map[string]any {
+		m := map[string]any{}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return map[string]any{"Labels": m}
+	}
+	f.addContainer(hexID('a'), "in", "nginx:1", true, labels(labelRpatchEnable, "true", labelEnable, "false", labelRpatchStopTimeout, "7"), map[string]any{}, nil)
+	f.addContainer(hexID('b'), "out", "nginx:1", true, labels(labelRpatchEnable, "false", labelEnable, "true"), map[string]any{}, nil)
+	f.addContainer(hexID('c'), "excl", "nginx:1", true, labels(labelRpatchEnable, "true"), map[string]any{}, nil)
+	f.addContainer(hexID('d'), "other", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
+	rep, _ := run(context.Background(), testClient(t, f), Options{LabelEnable: true, StopTimeout: 300 * time.Second, Exclude: map[string]bool{"excl": true}})
+	out := rep.String()
+	if rep.Updated != 1 || f.byName("in").ID == hexID('a') || !strings.Contains(out, "skip out: opted out (rpatch.enable=false)") ||
+		!strings.Contains(out, "skip excl: excluded in rpatch") || !strings.Contains(out, "skip other: not opted in") {
+		t.Fatalf("labels: %s", out)
+	}
+	if !strings.Contains(strings.Join(f.calls, ","), "/containers/"+hexID('a')+"/stop?t=7") {
+		t.Errorf("rpatch.stop-timeout not used: %v", f.calls)
+	}
+
+	// only= updates the named container and nothing else.
+	f2 := newFake()
+	f2.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f2.remote["nginx:1"] = "sha256:new"
+	f2.addContainer(hexID('a'), "web", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
+	f2.addContainer(hexID('b'), "api", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
+	rep, _ = run(context.Background(), testClient(t, f2), Options{Only: "api"})
+	if rep.Updated != 1 || f2.containers[hexID('a')] == nil || f2.byName("api").ID == hexID('b') {
+		t.Fatalf("only: %s", rep)
+	}
+	if rep, _ = run(context.Background(), testClient(t, f2), Options{Only: "gone"}); rep.Failed != 1 {
+		t.Fatalf("only with an unknown name must fail: %s", rep)
+	}
+}
+
+func TestServerContainerGoesLastAndRollsBack(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:s1", "rpatch:main", map[string]any{}, true)
+	f.addImage("sha256:a1", "app:1", map[string]any{}, true)
+	f.remote["rpatch:main"] = "sha256:s2"
+	f.remote["app:1"] = "sha256:a2"
+	self := map[string]any{"Labels": map[string]any{labelSelf: "true"}}
+	// "a-server" sorts first by name; the label must still put it last.
+	f.addContainer(hexID('a'), "a-server", "rpatch:main", true, self, map[string]any{}, nil)
+	f.addContainer(hexID('b'), "z-app", "app:1", true, map[string]any{}, map[string]any{}, nil)
+	old := SelfHealthy
+	t.Cleanup(func() { SelfHealthy = old })
+	healthy := true
+	SelfHealthy = func(context.Context) error {
+		if healthy {
+			return nil
+		}
+		return fmt.Errorf("connection refused")
+	}
+	c := testClient(t, f)
+	rep, _ := run(context.Background(), c, Options{})
+	if rep.Updated != 2 || len(f.created) != 2 || f.created[1]["Image"] != "rpatch:main" {
+		t.Fatalf("server not updated last: %s %v", rep, f.created)
+	}
+
+	// The next server image does not answer: the old server is restored.
+	f.remote["rpatch:main"] = "sha256:s3"
+	healthy = false
+	before := f.byName("a-server").ID
+	rep, _ = run(context.Background(), c, Options{})
+	srv := f.byName("a-server")
+	if rep.Failed != 1 || srv == nil || srv.ID != before || !srv.State.Running || !strings.Contains(rep.String(), "does not answer") {
+		t.Fatalf("server not rolled back: %s %+v", rep, srv)
+	}
+}
+
+func TestListReportsLastCheckAndLabels(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:new"
+	f.addContainer(hexID('a'), "web", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
+	f.addContainer(hexID('b'), "db", "nginx:1", false, map[string]any{"Labels": map[string]any{labelEnable: "false"}}, map[string]any{}, nil)
+	c := testClient(t, f)
+	list, total, running, ok := listContainers(context.Background(), c)
+	if !ok || total != 2 || running != 1 || len(list) != 2 || list[0].Name != "db" || list[0].Excluded != "label" || list[1].Update {
+		t.Fatalf("before a check: %+v", list)
+	}
+	if _, err := run(context.Background(), c, Options{CheckOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	list, _, _, _ = listContainers(context.Background(), c)
+	if !list[1].Update || list[1].State != "running" || list[1].Image != "nginx:1" {
+		t.Fatalf("after a check: %+v", list[1])
+	}
+	again, _, _, _ := listContainers(context.Background(), c)
+	if fmt.Sprint(again) != fmt.Sprint(list) {
+		t.Fatal("list changed between two calls")
+	}
+}
+
+func TestSocketPath(t *testing.T) {
+	dir := t.TempDir()
+	oldD, oldP := dockerSocket, podmanSocket
+	t.Cleanup(func() { dockerSocket, podmanSocket = oldD, oldP })
+	dockerSocket, podmanSocket = filepath.Join(dir, "docker.sock"), filepath.Join(dir, "podman.sock")
+	t.Setenv("DOCKER_HOST", "")
+	if got := SocketPath(); got != dockerSocket {
+		t.Fatalf("neither exists: %s", got)
+	}
+	if err := os.WriteFile(podmanSocket, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := SocketPath(); got != podmanSocket {
+		t.Fatalf("only podman: %s", got)
+	}
+	if err := os.WriteFile(dockerSocket, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := SocketPath(); got != dockerSocket {
+		t.Fatalf("both: %s", got)
+	}
+	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+	if got := SocketPath(); got != "/run/user/1000/docker.sock" {
+		t.Fatalf("DOCKER_HOST: %s", got)
+	}
+	t.Setenv("DOCKER_HOST", "tcp://10.0.0.1:2375")
+	if got := SocketPath(); got != dockerSocket {
+		t.Fatalf("tcp DOCKER_HOST must be ignored: %s", got)
 	}
 }

@@ -46,31 +46,33 @@ type HostMetrics struct {
 	Docker *DockerMetrics `json:"docker,omitempty"`
 }
 
-// DockerMetrics counts the host's containers.
+// DockerMetrics counts and lists the host's containers.
 type DockerMetrics struct {
 	Containers int `json:"containers"`
 	Running    int `json:"running"`
+	// List is sorted by name and capped (older controllers ignore it).
+	List []containers.Container `json:"list,omitempty"`
 }
 
-// Docker's /info can take many seconds on a loaded host, so heartbeats
-// report the last result and a background probe refreshes it.
+// The engine can be slow on a loaded host, so heartbeats report the last
+// result and a background probe refreshes it.
 var (
 	dockerMu      sync.Mutex
 	dockerLast    *DockerMetrics
 	dockerProbed  time.Time
 	dockerProbing bool
 	dockerProbe   = func() *DockerMetrics {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		total, running, ok := containers.Info(ctx)
+		list, total, running, ok := containers.List(ctx)
 		if !ok {
 			return nil
 		}
-		return &DockerMetrics{Containers: total, Running: running}
+		return &DockerMetrics{Containers: total, Running: running, List: list}
 	}
 )
 
-const dockerProbeEvery = time.Minute
+const dockerProbeEvery = 30 * time.Second
 
 var dockerInfoFunc = func() *DockerMetrics {
 	dockerMu.Lock()
@@ -79,7 +81,7 @@ var dockerInfoFunc = func() *DockerMetrics {
 		dockerProbing = true
 		go func() {
 			m := dockerProbe()
-			_, serr := os.Stat(containers.Socket)
+			_, serr := os.Stat(containers.SocketPath())
 			dockerMu.Lock()
 			// A slow or failed probe keeps the last value while the daemon exists.
 			if m != nil || serr != nil {

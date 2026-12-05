@@ -18,7 +18,7 @@ func TestContainerJob(t *testing.T) {
 		return &containers.Report{Scanned: 5, Stale: 2, Updated: 2}, nil
 	}
 	r := containerJob(context.Background(), CommandPayload{ID: "j1", Action: "update_containers", Packages: []string{"stop_timeout=60", "cleanup=false"}})
-	if !r.Success || r.ContainersUpdated != 2 || r.ContainersPending != 0 || r.Pending != -1 || got.CheckOnly || got.Cleanup || got.StopTimeout.Seconds() != 60 {
+	if !r.Success || r.ContainersUpdated != 2 || r.ContainersPending != 0 || r.Pending != -1 || got.CheckOnly || got.Keep != -1 || got.StopTimeout.Seconds() != 60 {
 		t.Fatalf("update: %+v opts %+v", r, got)
 	}
 	containerRunFunc = func(_ context.Context, o containers.Options) (*containers.Report, error) {

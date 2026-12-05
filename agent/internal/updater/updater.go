@@ -57,10 +57,19 @@ func isAdmin() bool {
 	return geteuidFunc() == 0
 }
 
-// SelfDestruct completely uninstalls the agent, removes its configuration, and stops the service.
-func SelfDestruct() error {
+// CanSelfDestruct reports why SelfDestruct cannot run, or nil. The agent
+// checks it before it reports the uninstall, which stops the agent itself.
+func CanSelfDestruct() error {
 	if !isAdmin() {
 		return fmt.Errorf("self destruct requires root/administrator privileges")
+	}
+	return nil
+}
+
+// SelfDestruct completely uninstalls the agent, removes its configuration, and stops the service.
+func SelfDestruct() error {
+	if err := CanSelfDestruct(); err != nil {
+		return err
 	}
 
 	var errs []error
