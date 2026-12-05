@@ -42,6 +42,9 @@ func TestSecurityHeaders(t *testing.T) {
 			t.Errorf("CSP %q missing %q", csp, directive)
 		}
 	}
+	if !strings.Contains(csp, "script-src 'self';") {
+		t.Errorf("CSP %q allows inline scripts", csp)
+	}
 	if rr.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Error("missing nosniff")
 	}

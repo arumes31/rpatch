@@ -1,0 +1,88 @@
+// Shared helpers, constants and state of the main page.
+export const ICONS = {
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  patch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v3h16v-3"/></svg>',
+  reboot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>',
+  logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>',
+  up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 15 6-6 6 6"/></svg>',
+  down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>',
+  rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13 7 4 4"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>',
+};
+export const STATUS = {
+  'up to date': 's-ok', 'updates': 's-warn', 'reboot required': 's-bad', 'patching': 's-info s-run',
+  'checking': 's-info s-run', 'checking containers': 's-info s-run', 'updating containers': 's-info s-run', 'rebooting': 's-info s-run', 'offline': 's-off', 'unknown': 's-off',
+};
+export const JOBSTATE = { ok: 's-ok', failed: 's-bad', sent: 's-info s-run', rebooting: 's-info s-run' };
+export const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update', check_containers: 'Container check', update_containers: 'Container update' };
+
+// S holds the data of the last refresh; modules read and replace its fields.
+export const S = { nodes: [], windowInfo: {}, schedules: [], stats: {} };
+export const selected = new Set();
+export const scheduleOf = (n) => S.schedules.find((s) => s.id === n.schedule_id);
+export const hostSchedules = () => S.schedules.filter((s) => s.kind !== 'containers');
+export const containerSchedules = () => S.schedules.filter((s) => s.kind === 'containers');
+export const hasDocker = (n) => !!(n.metrics && typeof n.metrics === 'object' && n.metrics.docker);
+export const windowText = (s) => `${s.window_start}–${s.window_end} ${s.timezone}`;
+export const nameOf = (n) => n.display_name || n.hostname;
+
+export function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of children) e.append(c instanceof Node ? c : document.createTextNode(c ?? ''));
+  return e;
+}
+export function pill(text, cls) { return el('span', { class: 'pill ' + (cls || 's-off') }, text); }
+export function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), 3500);
+}
+export function ago(iso) {
+  if (!iso) return 'never';
+  const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  if (s < 0 || s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+export function fmtTime(iso) { return iso ? new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : ''; }
+export function duration(a, b) {
+  if (!b) return '';
+  const s = Math.round((Date.parse(b) - Date.parse(a)) / 1000);
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+}
+// num returns v if it is a finite number, else 0 (metrics come from agents).
+export const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
+export async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+  if (res.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
+  return res;
+}
+
+export function iconButton(icon, label, onclick, disabled) {
+  const b = el('button', { class: 'icon', title: label, 'aria-label': label, onclick });
+  b.innerHTML = ICONS[icon];
+  b.disabled = !!disabled;
+  return b;
+}
+
+// keepFocus prepares a re-render of box. It returns null while the user is
+// in a control that a re-render would reset (an open select, a text field,
+// an armed reboot button); otherwise a function that puts the focus back.
+export function keepFocus(box) {
+  const a = box.contains(document.activeElement) ? document.activeElement : null;
+  if (!a) return () => {};
+  if (a.tagName === 'SELECT' || a.type === 'text' || a.classList.contains('danger-armed')) return null;
+  const label = a.getAttribute('aria-label');
+  return () => {
+    const again = label && [...box.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === label);
+    if (again) again.focus();
+  };
+}

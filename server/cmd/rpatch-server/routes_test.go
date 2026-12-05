@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/arumes31/rpatch/server/internal/auth"
@@ -72,5 +73,20 @@ func TestAssetETag(t *testing.T) {
 	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/favicon.png", nil))
 	if other := rr.Header().Get("ETag"); other == "" || other == tag {
 		t.Fatalf("favicon ETag %q (css %q)", other, tag)
+	}
+}
+
+// Module scripts must be served as JavaScript, or browsers refuse to run them.
+func TestAssetContentTypes(t *testing.T) {
+	mux := newMux()
+	for path, want := range map[string]string{
+		"/assets/js/main.js":  "text/javascript",
+		"/assets/js/theme.js": "text/javascript",
+	} {
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest("GET", path, nil))
+		if got := rr.Header().Get("Content-Type"); rr.Code != http.StatusOK || !strings.HasPrefix(got, want) {
+			t.Errorf("%s: %d %q, want %q", path, rr.Code, got, want)
+		}
 	}
 }

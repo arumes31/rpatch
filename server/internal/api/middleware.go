@@ -43,9 +43,9 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // contentSecurityPolicy restricts where pages may load from and send data to.
-// Inline scripts are still allowed because the embedded pages use inline
-// event handlers; dynamic content must therefore never be inserted as HTML.
-const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+// Scripts load only from files served by rpatch (no inline scripts or
+// event handler attributes); inline style attributes are still allowed.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
 // SecurityHeaders adds browser hardening headers to every response.

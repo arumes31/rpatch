@@ -1,0 +1,123 @@
+// Settings tab: host patch schedules and the patch order.
+import { S, el, toast, api, iconButton, nameOf, hostSchedules } from './api.js';
+import { refresh } from './main.js';
+import { renderRunSchedules, renderWindow } from './fleet.js';
+
+let editSchedule = 1; // schedule shown in Settings; 0 = a new one
+
+export async function loadSchedules() {
+  const res = await api('/api/v1/schedules');
+  if (!res.ok) return;
+  S.schedules = await res.json();
+  renderRunSchedules();
+  if (location.hash === '#settings') renderScheduleForm();
+}
+
+// The host (prefix s) and container (prefix c) schedule forms have the same fields.
+const SCHED_FIELDS = { name: 'name', window_start: 'start', window_end: 'end', timezone: 'tz' };
+export function fillSchedule(prefix, s) {
+  for (const [k, id] of Object.entries(SCHED_FIELDS)) document.getElementById(`${prefix}-${id}`).value = s[k];
+  document.getElementById(prefix + '-enabled').checked = s.enabled;
+  document.getElementById(prefix + '-blackout').value = (s.blackout_dates || []).join('\n');
+}
+export function readSchedule(prefix) {
+  const body = {
+    enabled: document.getElementById(prefix + '-enabled').checked,
+    blackout_dates: document.getElementById(prefix + '-blackout').value.split(/[\s,]+/).filter(Boolean),
+  };
+  for (const [k, id] of Object.entries(SCHED_FIELDS)) body[k] = document.getElementById(`${prefix}-${id}`).value.trim();
+  return body;
+}
+// saveSchedule creates (id 0) or updates a schedule; it returns its id, or 0 on failure.
+export async function saveSchedule(id, body) {
+  const res = id
+    ? await api(`/api/v1/schedules/${id}`, { method: 'PUT', body: JSON.stringify(body) })
+    : await api('/api/v1/schedules', { method: 'POST', body: JSON.stringify(body) });
+  toast(res.ok ? `Saved ${body.name}` : (await res.text()).trim());
+  if (!res.ok) return 0;
+  return id || (await res.json()).id;
+}
+
+// renderScheduleForm fills Settings with the schedule being edited.
+function renderScheduleForm() {
+  if (editSchedule && !hostSchedules().some((s) => s.id === editSchedule)) editSchedule = 1;
+  const sel = document.getElementById('s-schedule');
+  sel.replaceChildren(...hostSchedules().map((s) => el('option', { value: String(s.id) }, `${s.name} (${s.hosts} host${s.hosts === 1 ? '' : 's'})`)));
+  if (!editSchedule) sel.append(el('option', { value: '0' }, 'New schedule'));
+  sel.value = String(editSchedule);
+  const s = S.schedules.find((x) => x.id === editSchedule) ||
+    { name: '', enabled: true, window_start: '22:00', window_end: '23:30', timezone: (S.schedules[0] || {}).timezone || 'Europe/Vienna', blackout_dates: [] };
+  fillSchedule('s', s);
+  const del = document.getElementById('s-delete');
+  del.disabled = editSchedule === 1;
+  document.getElementById('s-delete-why').textContent = editSchedule === 1 ? 'The default schedule cannot be deleted.' : '';
+  renderOrder();
+}
+
+// renderOrder lists the hosts of the edited schedule with move buttons.
+let orderKey = '';
+export function renderOrder() {
+  const list = document.getElementById('s-order');
+  const members = S.nodes.filter((n) => n.schedule_id === editSchedule);
+  // Rebuild only on a change, so the periodic refresh never swaps a button
+  // out from under the pointer.
+  const key = editSchedule + '|' + members.map((n) => n.id + '=' + nameOf(n)).join(',');
+  if (key === orderKey) return;
+  orderKey = key;
+  const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.focus : null;
+  list.replaceChildren();
+  members.forEach((n, i) => {
+    const up = iconButton('up', `Move ${nameOf(n)} up`, () => moveHost(members, i, -1), i === 0);
+    const down = iconButton('down', `Move ${nameOf(n)} down`, () => moveHost(members, i, 1), i === members.length - 1);
+    up.dataset.focus = n.id + ':up'; down.dataset.focus = n.id + ':down';
+    list.append(el('li', {}, el('span', { class: 'mono muted' }, String(i + 1)), el('b', {}, nameOf(n)),
+      el('span', { class: 'muted' }, n.hostname !== nameOf(n) ? n.hostname : ''), el('span', { class: 'actions' }, up, down)));
+  });
+  if (!members.length) list.append(el('li', { class: 'muted' }, editSchedule ? 'No hosts on this schedule.' : 'Save the schedule, then assign hosts on the Fleet page.'));
+  if (focusedId) {
+    // Keep the keyboard on the moved host; at the top or bottom use its other button.
+    const [id, dir] = focusedId.split(/:(?=up$|down$)/);
+    const b = [dir, dir === 'up' ? 'down' : 'up'].map((d) => list.querySelector(`[data-focus="${CSS.escape(id + ':' + d)}"]`)).find((x) => x && !x.disabled);
+    if (b) b.focus();
+  }
+}
+
+async function moveHost(members, i, dir) {
+  const sched = editSchedule; // the user may switch schedules while this saves
+  const ids = members.map((n) => n.id);
+  [ids[i], ids[i + dir]] = [ids[i + dir], ids[i]];
+  const res = await api(`/api/v1/schedules/${sched}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
+  if (!res.ok) { toast(`Saving the order failed: ${(await res.text()).trim()}`); return; }
+  // Show the new order at once; the next refresh confirms it.
+  const order = new Map(ids.map((id, k) => [id, (k + 1) * 10]));
+  for (const n of S.nodes) if (order.has(n.id)) { n.slot = order.get(n.id); n.schedule_id = sched; }
+  S.nodes.sort((a, b) => a.slot - b.slot || a.hostname.localeCompare(b.hostname));
+  renderOrder();
+  renderWindow();
+}
+
+document.getElementById('s-schedule').addEventListener('change', (e) => {
+  editSchedule = parseInt(e.target.value, 10);
+  renderScheduleForm();
+});
+document.getElementById('s-new').addEventListener('click', () => {
+  editSchedule = 0;
+  renderScheduleForm();
+  document.getElementById('s-name').focus();
+});
+document.getElementById('s-delete').addEventListener('click', async () => {
+  const s = S.schedules.find((x) => x.id === editSchedule);
+  if (!s || s.id === 1) return;
+  if (!confirm(`Delete schedule "${s.name}"? Its ${s.hosts} host(s) move to the default schedule.`)) return;
+  const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
+  toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
+  if (res.ok) { editSchedule = 1; await loadSchedules(); refresh(); }
+});
+document.getElementById('settings-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = await saveSchedule(editSchedule, readSchedule('s'));
+  if (!id) return;
+  editSchedule = id;
+  await loadSchedules();
+  refresh();
+});
