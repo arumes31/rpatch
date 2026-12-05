@@ -49,7 +49,7 @@ async function openJob(id, follow) {
   if (seq !== drawerSeq) return; // another job was opened meanwhile
   if (follow && !d.classList.contains('open')) return; // closed meanwhile
   // A running job streams its output: poll until it finishes.
-  if (j.state === 'sent' || j.state === 'rebooting') liveJob = setTimeout(() => openJob(id, true), 2000);
+  if (j.state === 'sent' || j.state === 'rebooting') liveJob = setTimeout(() => openJob(id, true), 1000);
   document.getElementById('drawer-title').textContent = `${ACTION[j.action] || j.action} · ${j.hostname}`;
   document.getElementById('drawer-meta').textContent = `${j.state} · ${j.trigger} · ${fmtTime(j.created_at)}${j.finished_at ? ' · ' + duration(j.created_at, j.finished_at) : ''}${j.error ? ' · ' + j.error : ''}`;
   const out = document.getElementById('drawer-output');
@@ -74,4 +74,5 @@ document.getElementById('drawer-close').addEventListener('click', () => {
   drawerSeq++;
   const d = document.getElementById('drawer'); d.classList.remove('open'); d.setAttribute('aria-hidden', 'true');
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.getElementById('drawer-close').click(); });
+// Escape in an open dialog closes only the dialog.
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) document.getElementById('drawer-close').click(); });

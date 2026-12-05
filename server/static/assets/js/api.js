@@ -7,8 +7,6 @@ export const ICONS = {
   up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 15 6-6 6 6"/></svg>',
   down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>',
   rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13 7 4 4"/></svg>',
-  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
-  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>',
 };
 export const STATUS = {
   'up to date': 's-ok', 'updates': 's-warn', 'reboot required': 's-bad', 'patching': 's-info s-run',
@@ -74,15 +72,35 @@ export function iconButton(icon, label, onclick, disabled) {
 }
 
 // keepFocus prepares a re-render of box. It returns null while the user is
-// in a control that a re-render would reset (an open select, a text field,
-// an armed reboot button); otherwise a function that puts the focus back.
+// in a control that a re-render would reset (an open select, a text field);
+// otherwise a function that puts the focus back.
 export function keepFocus(box) {
   const a = box.contains(document.activeElement) ? document.activeElement : null;
   if (!a) return () => {};
-  if (a.tagName === 'SELECT' || a.type === 'text' || a.classList.contains('danger-armed')) return null;
+  if (a.tagName === 'SELECT' || a.type === 'text') return null;
   const label = a.getAttribute('aria-label');
   return () => {
     const again = label && [...box.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === label);
     if (again) again.focus();
   };
+}
+
+// confirmDialog asks in a modal <dialog> (the browser traps focus, Escape
+// cancels). It resolves true only when the confirm button is pressed.
+let dialogs = 0;
+export function confirmDialog({ title, text, confirm = 'OK', danger = false }) {
+  const opener = document.activeElement;
+  const label = opener && opener.getAttribute && opener.getAttribute('aria-label');
+  const id = 'dialog-title-' + ++dialogs;
+  const d = el('dialog', { class: 'dialog', 'aria-labelledby': id },
+    el('form', { method: 'dialog' }, el('h2', { id }, title), el('p', {}, text),
+      el('div', { class: 'row' }, el('button', { value: 'cancel' }, 'Cancel'), el('button', { value: 'ok', class: danger ? 'danger' : 'primary' }, confirm))));
+  document.body.append(d);
+  d.showModal();
+  return new Promise((resolve) => d.addEventListener('close', () => {
+    d.remove();
+    // A periodic re-render may have replaced the opener; focus its successor.
+    if (opener && !opener.isConnected && label) document.querySelector(`[aria-label="${CSS.escape(label)}"]`)?.focus();
+    resolve(d.returnValue === 'ok');
+  }));
 }

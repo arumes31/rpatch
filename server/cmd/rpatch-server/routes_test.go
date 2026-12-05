@@ -80,8 +80,9 @@ func TestAssetETag(t *testing.T) {
 func TestAssetContentTypes(t *testing.T) {
 	mux := newMux()
 	for path, want := range map[string]string{
-		"/assets/js/main.js":  "text/javascript",
-		"/assets/js/theme.js": "text/javascript",
+		"/assets/js/main.js":                     "text/javascript",
+		"/assets/js/theme.js":                    "text/javascript",
+		"/assets/fonts/jetbrains-mono-400.woff2": "font/woff2",
 	} {
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, httptest.NewRequest("GET", path, nil))

@@ -1,5 +1,5 @@
 // Settings tab: host patch schedules and the patch order.
-import { S, el, toast, api, iconButton, nameOf, hostSchedules } from './api.js';
+import { S, el, toast, api, iconButton, nameOf, hostSchedules, confirmDialog } from './api.js';
 import { refresh } from './main.js';
 import { renderRunSchedules, renderWindow } from './fleet.js';
 
@@ -55,7 +55,7 @@ function renderScheduleForm() {
 }
 
 // renderOrder lists the hosts of the edited schedule with move buttons.
-let orderKey = '';
+let orderKey = '', dragFrom = -1;
 export function renderOrder() {
   const list = document.getElementById('s-order');
   const members = S.nodes.filter((n) => n.schedule_id === editSchedule);
@@ -70,8 +70,21 @@ export function renderOrder() {
     const up = iconButton('up', `Move ${nameOf(n)} up`, () => moveHost(members, i, -1), i === 0);
     const down = iconButton('down', `Move ${nameOf(n)} down`, () => moveHost(members, i, 1), i === members.length - 1);
     up.dataset.focus = n.id + ':up'; down.dataset.focus = n.id + ':down';
-    list.append(el('li', {}, el('span', { class: 'mono muted' }, String(i + 1)), el('b', {}, nameOf(n)),
-      el('span', { class: 'muted' }, n.hostname !== nameOf(n) ? n.hostname : ''), el('span', { class: 'actions' }, up, down)));
+    const li = el('li', { draggable: 'true' }, el('span', { class: 'mono muted' }, String(i + 1)), el('b', {}, nameOf(n)),
+      el('span', { class: 'muted' }, n.hostname !== nameOf(n) ? n.hostname : ''), el('span', { class: 'actions' }, up, down));
+    // Drag and drop for the pointer; the buttons stay for the keyboard.
+    li.addEventListener('dragstart', (e) => { dragFrom = i; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', n.id); li.classList.add('dragging'); });
+    li.addEventListener('dragend', () => { dragFrom = -1; li.classList.remove('dragging'); });
+    li.addEventListener('dragover', (e) => { if (dragFrom >= 0) e.preventDefault(); });
+    li.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (dragFrom < 0 || dragFrom === i) return;
+      const ids = members.map((m) => m.id);
+      ids.splice(i, 0, ...ids.splice(dragFrom, 1));
+      dragFrom = -1;
+      saveOrder(ids);
+    });
+    list.append(li);
   });
   if (!members.length) list.append(el('li', { class: 'muted' }, editSchedule ? 'No hosts on this schedule.' : 'Save the schedule, then assign hosts on the Fleet page.'));
   if (focusedId) {
@@ -82,10 +95,15 @@ export function renderOrder() {
   }
 }
 
-async function moveHost(members, i, dir) {
-  const sched = editSchedule; // the user may switch schedules while this saves
+function moveHost(members, i, dir) {
   const ids = members.map((n) => n.id);
   [ids[i], ids[i + dir]] = [ids[i + dir], ids[i]];
+  saveOrder(ids);
+}
+
+// saveOrder stores ids as the patch order of the edited schedule.
+async function saveOrder(ids) {
+  const sched = editSchedule; // the user may switch schedules while this saves
   const res = await api(`/api/v1/schedules/${sched}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
   if (!res.ok) { toast(`Saving the order failed: ${(await res.text()).trim()}`); return; }
   // Show the new order at once; the next refresh confirms it.
@@ -108,7 +126,7 @@ document.getElementById('s-new').addEventListener('click', () => {
 document.getElementById('s-delete').addEventListener('click', async () => {
   const s = S.schedules.find((x) => x.id === editSchedule);
   if (!s || s.id === 1) return;
-  if (!confirm(`Delete schedule "${s.name}"? Its ${s.hosts} host(s) move to the default schedule.`)) return;
+  if (!await confirmDialog({ title: `Delete schedule "${s.name}"?`, text: `Its ${s.hosts} host(s) move to the default schedule.`, confirm: "Delete", danger: true })) return;
   const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
   toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
   if (res.ok) { editSchedule = 1; await loadSchedules(); refresh(); }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -171,6 +172,8 @@ func servePage(name string) http.HandlerFunc {
 // content, computed once) and Cache-Control: no-cache, so browsers revalidate
 // and get 304 Not Modified until a new build changes the file.
 func assetHandler() http.Handler {
+	// Not in Go's built-in table; minimal images have no /etc/mime.types.
+	_ = mime.AddExtensionType(".woff2", "font/woff2")
 	etags := map[string]string{}
 	_ = fs.WalkDir(static.FS, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

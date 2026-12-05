@@ -1,5 +1,5 @@
 // Containers tab: Docker hosts, container schedules and update options.
-import { S, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hasDocker, containerSchedules } from './api.js';
+import { S, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hasDocker, containerSchedules, confirmDialog } from './api.js';
 import { refresh } from './main.js';
 import { runAction, savePolicy } from './fleet.js';
 import { showLatestJob } from './jobs.js';
@@ -119,7 +119,7 @@ document.getElementById('c-new').addEventListener('click', () => { editCSched = 
 document.getElementById('c-schedule-form').addEventListener('input', () => { cDirty = true; });
 document.getElementById('c-delete').addEventListener('click', async () => {
   const s = containerSchedules().find((x) => x.id === editCSched);
-  if (!s || !confirm(`Delete container schedule "${s.name}"? Its ${s.hosts} host(s) go back to updating after their host patch.`)) return;
+  if (!s || !await confirmDialog({ title: `Delete container schedule "${s.name}"?`, text: `Its ${s.hosts} host(s) go back to updating after their host patch.`, confirm: "Delete", danger: true })) return;
   const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
   toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
   if (res.ok) { editCSched = null; await loadSchedules(); renderCScheduleForm(true); refresh(); }

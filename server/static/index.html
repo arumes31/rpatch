@@ -20,12 +20,13 @@
     <a href="#notifications" data-tab="notifications">Notifications</a>
     <a href="/setup">Add host</a>
   </nav>
-  <button id="theme" class="icon" title="Switch light/dark theme" aria-label="Switch light/dark theme"></button>
+  <button id="theme">Theme</button>
   <button id="logout">Sign out</button>
 </header>
 
 <main>
   <h1 class="sr-only">rpatch patch control</h1>
+  <div id="offline" class="banner hidden"><span role="status" id="offline-msg"></span> <span id="offline-retry" aria-hidden="true"></span></div>
   <section id="tab-fleet">
     <div class="tiles">
       <div class="tile"><div class="label">Online</div><div class="value" id="t-online">–</div><div class="sub" id="t-online-sub"></div></div>
@@ -48,17 +49,32 @@
     <div class="panel">
       <div class="panel-head"><h2>Hosts</h2><span class="muted" id="rollout-state"></span><button id="update-agents">Update agents</button></div>
       <div class="bulk">
+        <label for="host-search">Search</label>
+        <input type="search" id="host-search" placeholder="Name, OS or status" autocomplete="off">
         <span class="muted" id="bulk-count">No hosts selected</span>
         <button data-bulk="check_updates" disabled>Check</button>
         <button data-bulk="apply_updates" disabled>Patch</button>
+        <button data-bulk="reboot" disabled>Reboot</button>
         <button data-bulk="update_agent" disabled>Update agent</button>
+        <select id="bulk-schedule" aria-label="Move selected hosts to schedule" disabled><option value="">Set schedule…</option></select>
+        <button data-policy="auto_reboot" data-value="true" disabled>Auto-reboot on</button>
+        <button data-policy="auto_reboot" data-value="false" disabled>Auto-reboot off</button>
+        <button data-policy="excluded" data-value="true" disabled>Skip in windows on</button>
+        <button data-policy="excluded" data-value="false" disabled>Skip in windows off</button>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th><input type="checkbox" id="select-all" aria-label="Select all hosts"></th><th>Host</th><th>Status</th><th>Updates</th><th>Resources</th><th>Kernel</th><th>Last seen</th><th>Last patch</th><th>Policy</th><th><span class="sr-only">Actions</span></th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="select-all" aria-label="Select all hosts"></th><th><button class="sort" data-sort="host">Host</button></th><th><button class="sort" data-sort="status">Status</button></th><th><button class="sort" data-sort="updates">Updates</button></th><th>Resources</th><th><button class="sort" data-sort="kernel">Kernel</button></th><th><button class="sort" data-sort="seen">Last seen</button></th><th><button class="sort" data-sort="patch">Last patch</button></th><th>Policy</th><th><span class="sr-only">Actions</span></th></tr></thead>
           <tbody id="nodes"><tr><td colspan="10" class="empty">Loading hosts…</td></tr></tbody>
         </table>
       </div>
+      <nav aria-label="Pagination" class="bulk pager">
+        <button id="page-prev">Previous</button>
+        <span id="page-info" class="muted"></span>
+        <button id="page-next">Next</button>
+        <label for="page-size">Per page</label>
+        <select id="page-size"><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="0">All</option></select>
+      </nav>
       <div class="empty hidden" id="nodes-empty">No hosts yet. <a href="/setup">Add a host</a>.</div>
     </div>
   </section>
@@ -139,7 +155,7 @@
         <span></span><span class="muted help" id="blackout-help">One date (YYYY-MM-DD) per line; no window runs on these days.</span>
         <span></span><span class="row"><button class="primary" type="submit">Save</button><button type="button" id="s-delete" aria-describedby="s-delete-why">Delete schedule</button><span class="muted help" id="s-delete-why"></span></span>
       </form>
-      <div class="panel-head"><h2>Patch order</h2><span class="muted" id="order-help">First host is patched first. Move hosts to another schedule on the Fleet page.</span></div>
+      <div class="panel-head"><h2>Patch order</h2><span class="muted" id="order-help">First host is patched first. Drag hosts or use the arrow buttons to change the order. Move hosts to another schedule on the Fleet page.</span></div>
       <ol class="order" id="s-order"></ol>
       <p class="muted note">Every host belongs to one schedule; new hosts join the default schedule. Windows of different schedules never run at the same time: a window that is due while another runs waits, and is reported as missed if it closes meanwhile. A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of a window. A host whose patch fails gets one retry at the end; the host running rpatch itself is patched last within its schedule. Pause applies to all schedules.</p>
     </div>

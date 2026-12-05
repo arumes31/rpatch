@@ -57,7 +57,8 @@ control.
   - A busy dpkg lock is waited out, and an interrupted dpkg is repaired.
   - unattended-upgrades is switched off on the hosts, so it cannot race the window.
 - **Live dashboard.** Fleet health, tonight's timeline, per-host disk, memory
-  and load, live job output, 180 days of job history, light and dark theme.
+  and load, live job output, 180 days of job history, a host table with search,
+  sorting and paging, and an Auto / Light / Dark theme (Auto follows the system).
 - **One-line host install.** The Add host page shows a command with a one-time
   install token. The host never sees the admin token, and each agent gets its own credentials.
 - **Signed everything.** With command signing on (setup step 3), jobs are
@@ -274,8 +275,8 @@ more than 30 days must be installed again.
 - A window may run past midnight: an end before the start (23:00 to 02:00) is
   on the next day.
 - **Fleet page**: pick each host's schedule in its row.
-- **Settings → Patch order**: move hosts up and down within a schedule. The
-  first host is patched first.
+- **Settings → Patch order**: drag hosts, or use their up and down buttons, to
+  order them within a schedule. The first host is patched first.
 
 When a window is due while another one runs, it waits. If it closes in the
 meantime, you get a `window_missed` notification.
@@ -300,8 +301,13 @@ meantime, you get a `window_missed` notification.
   off, the host shows *reboot required* until you reboot it yourself.
 - **skip in windows**: windows leave the host alone. Manual Check, Patch and Reboot still work.
 - Row actions: **Check** (refresh the update count), **Patch** now, **Reboot**
-  (click twice to confirm), job history.
-- Bulk actions for selected hosts, and **Update agents**. The update goes one
+  (asks first), job history.
+- **Search** filters the table by name, hostname, OS and status; click a column
+  header to sort; 25, 50, 100 or all hosts per page. Search, sort and page
+  size are remembered in the browser.
+- Bulk actions for the selected hosts (on all pages; *select all* takes every
+  host that matches the search): Check, Patch, Reboot, Update agent, Set
+  schedule, Auto-reboot on / off, Skip in windows on / off. And **Update agents**. The update goes one
   host at a time, control host last, and stops at the first host that does not
   come back with the new version.
 
@@ -496,7 +502,8 @@ Bearer requests are limited to 120 per minute per client IP (`429` with
   Agents verify it against a key compiled into them and accept only newer builds.
 - **Dashboard.** Login with `ADMIN_TOKEN` gives an HttpOnly, Secure,
   SameSite=Strict cookie. State-changing requests must be same-origin, and the
-  login is rate limited.
+  login is rate limited. The Content-Security-Policy allows scripts only from
+  rpatch itself (no inline scripts), and pages load only bundled assets.
 - **Transport.** Agents require HTTPS with a trusted certificate, refuse
   redirects, and the installer pins HTTPS (`--proto '=https'`).
 
@@ -514,6 +521,10 @@ cd server && RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:54
 # Agent
 docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.4 go test ./...
 ```
+
+The web UI is plain ES modules in `server/static/assets/js` (no build step). The
+fonts are WOFF2 subsets made with fonttools + brotli: `pyftsubset <font>.ttf --flavor=woff2
+--layout-features="*" --unicodes="U+0000-024F,U+2000-206F,U+20AC,U+2122,U+2190-2193,U+2212,U+2713,U+2715"`.
 
 `e2e/run.sh` installs a real agent in a container against a real server.
 

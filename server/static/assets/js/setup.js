@@ -31,9 +31,10 @@ document.getElementById('new-token').addEventListener('click', updateCommand);
 updateCommand();
 
 document.getElementById('copy').addEventListener('click', async (e) => {
+  const btn = e.currentTarget; // currentTarget is null after the await
   await navigator.clipboard.writeText(commandEl.textContent.trim());
-  e.currentTarget.textContent = 'Copied';
-  setTimeout(() => { document.getElementById('copy').textContent = 'Copy'; }, 2000);
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
 });
 
 // Poll /api/v1/nodes until a host that was not there before comes online.

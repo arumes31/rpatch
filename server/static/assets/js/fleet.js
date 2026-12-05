@@ -1,5 +1,5 @@
 // Fleet tab: tiles, patch order timeline and the host table.
-import { S, selected, ICONS, STATUS, ACTION, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hostSchedules, windowText } from './api.js';
+import { S, selected, STATUS, ACTION, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hostSchedules, windowText, confirmDialog } from './api.js';
 import { refresh } from './main.js';
 import { loadSchedules } from './schedules.js';
 import { showLatestJob } from './jobs.js';
@@ -16,20 +16,10 @@ export async function runAction(node, action, btn) {
 }
 
 function rebootButton(node, busy) {
-  const b = el('button', { class: 'icon', title: 'Reboot', 'aria-label': `Reboot ${node.hostname}` });
-  b.innerHTML = ICONS.reboot;
-  b.disabled = busy || !node.online;
-  b.addEventListener('click', () => {
-    if (!b.classList.contains('danger-armed')) {
-      b.classList.add('danger-armed');
-      b.title = 'Click again to reboot';
-      b.setAttribute('aria-label', `Confirm reboot of ${node.hostname}`);
-      setTimeout(() => { b.classList.remove('danger-armed'); b.title = 'Reboot'; b.setAttribute('aria-label', `Reboot ${node.hostname}`); }, 4000);
-      return;
-    }
-    runAction(node, 'reboot', b);
-  });
-  return b;
+  return iconButton('reboot', `Reboot ${node.hostname}`, async (e) => {
+    const b = e.currentTarget;
+    if (await confirmDialog({ title: `Reboot ${nameOf(node)}?`, text: 'The host restarts now; its services are briefly unavailable.', confirm: 'Reboot', danger: true })) runAction(node, 'reboot', b);
+  }, busy || !node.online);
 }
 
 export async function savePolicy(node, body) {
@@ -127,27 +117,70 @@ function nameCell(n) {
   return cell;
 }
 
-function updateBulk() {
+// Search text, sort column and page size of the host table survive a reload.
+let stored = {};
+try { stored = JSON.parse(localStorage.getItem('rpatch-hosts')) || {}; } catch { /* a damaged value falls back to the defaults */ }
+const view = { q: String(stored.q ?? ''), sort: ['host', 'status', 'updates', 'kernel', 'seen', 'patch'].includes(stored.sort) ? stored.sort : '', dir: stored.dir === -1 ? -1 : 1, size: [25, 50, 100, 0].includes(stored.size) ? stored.size : 50 };
+let page = 0;
+const saveView = () => localStorage.setItem('rpatch-hosts', JSON.stringify(view));
+const SORTS = {
+  host: (n) => nameOf(n), status: (n) => n.status, updates: (n) => n.pending_updates, kernel: (n) => n.kernel || '',
+  seen: (n) => n.last_heartbeat || '', patch: (n) => n.last_patch_at || '',
+};
+// filteredNodes applies the search and the sort order to the loaded hosts.
+function filteredNodes() {
+  const q = view.q.trim().toLowerCase();
+  const list = S.nodes.filter((n) => !q || [n.display_name, n.hostname, n.os, n.os_version, n.status].some((v) => v && String(v).toLowerCase().includes(q)));
+  const key = SORTS[view.sort];
+  if (key) {
+    list.sort((a, b) => {
+      const x = key(a), y = key(b);
+      return view.dir * (typeof x === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: 'base' }));
+    });
+  }
+  return list;
+}
+
+function updateBulk(shown) {
   for (const id of [...selected]) if (!S.nodes.some((n) => n.id === id)) selected.delete(id);
-  document.getElementById('bulk-count').textContent = selected.size ? `${selected.size} host${selected.size === 1 ? '' : 's'} selected` : 'No hosts selected';
-  for (const b of document.querySelectorAll('[data-bulk]')) b.disabled = !selected.size;
+  const hidden = [...selected].filter((id) => !shown.some((n) => n.id === id)).length;
+  document.getElementById('bulk-count').textContent = selected.size
+    ? `${selected.size} host${selected.size === 1 ? '' : 's'} selected${hidden ? ` (${hidden} not matching the search)` : ''}` : 'No hosts selected';
+  for (const b of document.querySelectorAll('[data-bulk], [data-policy], #bulk-schedule')) b.disabled = !selected.size;
   const all = document.getElementById('select-all');
-  all.checked = S.nodes.length > 0 && selected.size === S.nodes.length;
-  all.indeterminate = selected.size > 0 && selected.size < S.nodes.length;
+  const picked = shown.filter((n) => selected.has(n.id)).length;
+  all.checked = shown.length > 0 && picked === shown.length;
+  all.indeterminate = picked > 0 && picked < shown.length;
 }
 
 export function renderNodes() {
   const tbody = document.getElementById('nodes');
   const refocus = keepFocus(tbody);
   if (!refocus) return;
+  const shown = filteredNodes();
+  const pages = view.size ? Math.max(1, Math.ceil(shown.length / view.size)) : 1;
+  page = Math.min(page, pages - 1);
+  const rows = view.size ? shown.slice(page * view.size, (page + 1) * view.size) : shown;
+  document.getElementById('page-info').textContent = `Page ${page + 1} of ${pages} · ${shown.length} host${shown.length === 1 ? '' : 's'}`;
+  document.getElementById('page-prev').disabled = page === 0;
+  document.getElementById('page-next').disabled = page >= pages - 1;
+  for (const th of document.querySelectorAll('th:has(> .sort)')) {
+    if (th.firstChild.dataset.sort === view.sort) th.setAttribute('aria-sort', view.dir > 0 ? 'ascending' : 'descending');
+    else th.removeAttribute('aria-sort');
+  }
+  const bulkSched = document.getElementById('bulk-schedule');
+  if (document.activeElement !== bulkSched) {
+    bulkSched.replaceChildren(el('option', { value: '' }, 'Set schedule…'), ...hostSchedules().map((s) => el('option', { value: String(s.id) }, s.name)));
+  }
   tbody.replaceChildren();
   document.getElementById('nodes-empty').classList.toggle('hidden', S.nodes.length > 0);
-  for (const n of S.nodes) {
+  if (S.nodes.length && !shown.length) tbody.append(el('tr', {}, el('td', { colspan: '10', class: 'empty' }, 'No hosts match the search.')));
+  for (const n of rows) {
     const busy = !!n.job_id;
     const pending = n.pending_updates < 0 ? '–' : String(n.pending_updates);
     const pick = el('input', { type: 'checkbox', 'aria-label': `Select ${nameOf(n)}` });
     pick.checked = selected.has(n.id);
-    pick.addEventListener('change', () => { if (pick.checked) selected.add(n.id); else selected.delete(n.id); updateBulk(); });
+    pick.addEventListener('change', () => { if (pick.checked) selected.add(n.id); else selected.delete(n.id); updateBulk(shown); });
     const auto = el('input', { type: 'checkbox', 'aria-label': `Auto-reboot ${n.hostname}` });
     auto.checked = n.auto_reboot;
 
@@ -185,7 +218,7 @@ export function renderNodes() {
     ));
   }
   refocus();
-  updateBulk();
+  updateBulk(shown);
 }
 
 export function renderTiles() {
@@ -304,15 +337,53 @@ document.getElementById('update-agents').addEventListener('click', async (e) => 
   toast(res.ok ? 'Agent update started (one host at a time)' : (await res.text()).trim());
   refresh();
 });
+// "Select all" selects every host that matches the search, on all pages.
 document.getElementById('select-all').addEventListener('change', (e) => {
-  for (const n of S.nodes) { if (e.target.checked) selected.add(n.id); else selected.delete(n.id); }
+  for (const n of filteredNodes()) { if (e.target.checked) selected.add(n.id); else selected.delete(n.id); }
   renderNodes();
+});
+const searchBox = document.getElementById('host-search');
+searchBox.value = view.q;
+searchBox.addEventListener('input', () => { view.q = searchBox.value; page = 0; saveView(); renderNodes(); });
+for (const b of document.querySelectorAll('button.sort')) {
+  b.addEventListener('click', () => {
+    view.dir = view.sort === b.dataset.sort ? -view.dir : 1;
+    view.sort = b.dataset.sort;
+    saveView(); renderNodes();
+  });
+}
+const pageSize = document.getElementById('page-size');
+pageSize.value = String(view.size);
+pageSize.addEventListener('change', () => { view.size = parseInt(pageSize.value, 10); page = 0; saveView(); renderNodes(); });
+document.getElementById('page-prev').addEventListener('click', () => { page--; renderNodes(); });
+document.getElementById('page-next').addEventListener('click', () => { page++; renderNodes(); });
+
+// bulkPolicy sends the one changed field to every selected host.
+async function bulkPolicy(body, what) {
+  const targets = S.nodes.filter((n) => selected.has(n.id));
+  const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) })));
+  const ok = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+  toast(`${what}: saved for ${ok} of ${targets.length} host${targets.length === 1 ? '' : 's'}${ok < targets.length ? `, ${targets.length - ok} failed` : ''}`);
+  if (body.schedule_id !== undefined) loadSchedules();
+  refresh();
+}
+for (const b of document.querySelectorAll('[data-policy]')) {
+  b.addEventListener('click', () => bulkPolicy({ [b.dataset.policy]: b.dataset.value === 'true' }, b.textContent));
+}
+document.getElementById('bulk-schedule').addEventListener('change', (e) => {
+  const sel = e.target;
+  if (!sel.value) return;
+  const name = sel.selectedOptions[0].textContent;
+  bulkPolicy({ schedule_id: parseInt(sel.value, 10) }, `Schedule ${name}`);
+  sel.value = '';
 });
 for (const b of document.querySelectorAll('[data-bulk]')) {
   b.addEventListener('click', async () => {
     const action = b.dataset.bulk;
     const targets = S.nodes.filter((n) => selected.has(n.id));
-    if (action === 'apply_updates' && !confirm(`Patch ${targets.length} host${targets.length === 1 ? '' : 's'} now, all at the same time? Hosts with auto-reboot may restart.`)) return;
+    const hosts = `${targets.length} host${targets.length === 1 ? '' : 's'}`;
+    if (action === 'apply_updates' && !await confirmDialog({ title: `Patch ${hosts}?`, text: 'All selected hosts are patched now, at the same time. Hosts with auto-reboot may restart.', confirm: 'Patch now', danger: true })) return;
+    if (action === 'reboot' && !await confirmDialog({ title: `Reboot ${hosts}?`, text: 'All selected hosts restart now, at the same time.', confirm: 'Reboot', danger: true })) return;
     const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) })));
     const started = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
     const unknown = results.filter((r) => r.status === 'rejected').length;
@@ -321,10 +392,11 @@ for (const b of document.querySelectorAll('[data-bulk]')) {
   });
 }
 document.getElementById('run-window').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
   const pick = document.getElementById('run-schedule');
   const id = pick.value;
-  if (!confirm(`Start the patch window for ${id ? '"' + pick.selectedOptions[0].textContent + '"' : 'all hosts'} now? Hosts are patched one after the other and may reboot.`)) return;
-  e.currentTarget.disabled = true;
+  if (!await confirmDialog({ title: 'Run the patch window now?', text: `Hosts of ${id ? '"' + pick.selectedOptions[0].textContent + '"' : 'all schedules'} are patched one after the other and may reboot.`, confirm: 'Run window' })) return;
+  btn.disabled = true;
   const res = await api('/api/v1/window/run' + (id ? `?schedule=${encodeURIComponent(id)}` : ''), { method: 'POST' });
   toast(res.ok ? 'Patch window started' : (await res.text()).trim());
   refresh();
