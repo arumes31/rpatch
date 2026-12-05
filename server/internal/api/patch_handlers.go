@@ -181,6 +181,7 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "action must be check_updates, apply_updates, reboot, update_agent, check_containers or update_containers", http.StatusBadRequest)
 		return
 	}
+	setAuditDetail(r, req.Action) // one of patching.Actions
 	id, err := dispatch(r.PathValue("id"), req.Action, "manual")
 	switch {
 	case errors.Is(err, patching.ErrOffline):
@@ -341,6 +342,7 @@ func HandleWindowPause(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "body must be {\"paused\": true|false}", http.StatusBadRequest)
 		return
 	}
+	setAuditDetail(r, map[bool]string{true: "paused", false: "resumed"}[*req.Paused])
 	if err := setPaused(*req.Paused); err != nil {
 		http.Error(w, "Failed to save", http.StatusInternalServerError)
 		return

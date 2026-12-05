@@ -244,6 +244,7 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/window", api.AuthMiddleware(api.HandleWindowStatus))
 	mux.HandleFunc("POST /api/v1/window/run", api.AuthMiddleware(api.HandleWindowRun))
 	mux.HandleFunc("POST /api/v1/window/pause", api.AuthMiddleware(api.HandleWindowPause))
+	mux.HandleFunc("GET /api/v1/audit", api.AuthMiddleware(api.HandleAudit))
 	mux.HandleFunc("GET /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 	mux.HandleFunc("POST /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 

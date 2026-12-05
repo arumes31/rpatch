@@ -46,6 +46,9 @@ const preflightPrefix = "pre-flight check failed"
 // jobRetentionDays is how long finished jobs are kept.
 const jobRetentionDays = 180
 
+// auditRetentionDays is how long audit log entries are kept.
+const auditRetentionDays = 30
+
 // Test seams.
 var (
 	sendCommand  = fleet.Registry.SendCommand
@@ -530,6 +533,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 					log.Printf("Purging old jobs failed: %v", err)
 				} else if n > 0 {
 					log.Printf("Purged %d jobs older than %d days", n, jobRetentionDays)
+				}
+				if err := db.PurgeAudit(auditRetentionDays); err != nil {
+					log.Printf("Purging the audit log failed: %v", err)
 				}
 			}
 			select {

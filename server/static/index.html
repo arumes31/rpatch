@@ -18,6 +18,7 @@
     <a href="#containers" data-tab="containers">Containers</a>
     <a href="#settings" data-tab="settings">Settings</a>
     <a href="#notifications" data-tab="notifications">Notifications</a>
+    <a href="#audit" data-tab="audit">Audit</a>
     <a href="/setup">Add host</a>
   </nav>
   <button id="theme">Theme</button>
@@ -184,6 +185,19 @@
         </fieldset>
       </form>
       <p class="muted note">Webhooks receive window summaries, stopped and missed windows, failed jobs and slow patches. Mail is sent for window summaries, stopped windows and missed windows. Webhook URLs must point to a public address.</p>
+    </div>
+  </section>
+
+  <section id="tab-audit" class="hidden">
+    <div class="panel">
+      <div class="panel-head"><h2>Audit log</h2><span class="muted">Admin actions and sign-ins of the last 30 days</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Actor</th><th>IP</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+          <tbody id="audit"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="bulk"><button id="audit-more" class="hidden">Load more</button></div>
     </div>
   </section>
 </main>

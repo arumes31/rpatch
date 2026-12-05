@@ -27,7 +27,7 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			// Scripts are limited per client IP; the UI (session cookie) is not.
-			apiLimiter.Middleware(next)(w, r)
+			apiLimiter.Middleware(audit("api", next))(w, r)
 			return
 		}
 		if !hasAdminSession(r) {
@@ -38,7 +38,7 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r)
+		audit("ui", next)(w, r)
 	}
 }
 

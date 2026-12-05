@@ -5,6 +5,7 @@ import { loadJobs } from './jobs.js';
 import { loadSchedules, renderOrder } from './schedules.js';
 import { renderContainers, loadContainerOptions } from './containers.js';
 import { loadNotifications } from './notifications.js';
+import { loadAudit } from './audit.js';
 
 const POLL_MS = 5000;
 let pollTimer = 0, nextPoll = 0;
@@ -62,7 +63,7 @@ document.addEventListener('visibilitychange', poll);
 
 function showTab() {
   const tab = (location.hash || '#fleet').slice(1);
-  for (const t of ['fleet', 'jobs', 'containers', 'settings', 'notifications']) {
+  for (const t of ['fleet', 'jobs', 'containers', 'settings', 'notifications', 'audit']) {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
     const link = document.querySelector(`nav a[data-tab="${t}"]`);
     if (t === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
@@ -71,6 +72,7 @@ function showTab() {
   if (tab === 'settings') loadSchedules();
   if (tab === 'containers') { renderContainers(); loadContainerOptions(); }
   if (tab === 'notifications') loadNotifications();
+  if (tab === 'audit') loadAudit();
 }
 
 // The theme cycles Auto (follows the system) -> Light -> Dark; theme.js applies it.
