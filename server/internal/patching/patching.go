@@ -107,8 +107,15 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 	}
 	id, err := db.CreateJob(nodeID, action, trigger, node.BootID)
 	if errors.Is(err, db.ErrNodeBusy) { // lost a race against another dispatch
-		open, _ := db.OpenJob(nodeID)
-		return open, ErrBusy
+		open, oerr := db.OpenJob(nodeID)
+		if oerr != nil {
+			return "", oerr
+		}
+		if open != "" {
+			return open, ErrBusy
+		}
+		// That job finished meanwhile: the node is free again.
+		id, err = db.CreateJob(nodeID, action, trigger, node.BootID)
 	}
 	if err != nil {
 		return "", err
@@ -557,11 +564,13 @@ func window(set db.Schedule, t time.Time) (start, end time.Time, err error) {
 	if end, err = at(set.WindowEnd, 0); err != nil {
 		return start, end, err
 	}
-	if end.Equal(start) {
-		return start, end, errors.New("window end must differ from window start")
-	}
-	if end.Before(start) {
+	// Past midnight is decided by the configured times (HH:MM compares as
+	// text), not by the instants: a DST change can move a start past its end.
+	if set.WindowEnd < set.WindowStart {
 		end, _ = at(set.WindowEnd, 1)
+	}
+	if !end.After(start) {
+		return start, end, errors.New("window is empty (equal times, or lost in a clock change)")
 	}
 	return start, end, nil
 }
@@ -820,7 +829,11 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		return false
 	}
 	start, end, open := openWindow(set, now())
-	if manual || !open {
+	if !manual && !open { // it closed in this very moment
+		log.Printf("Window %q: closed before it could start", set.Name)
+		return false
+	}
+	if manual {
 		start, end = now(), now().Add(3*time.Hour)
 	}
 	if wait := reconnectGrace - now().Sub(startedAt); wait > 0 {

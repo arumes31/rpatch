@@ -26,6 +26,7 @@ func TestRegistryAuth(t *testing.T) {
 		"library/nginx":            "hubuser/hub:pass",
 		"ghcr.io/owner/app:latest": "gh/token",
 		"registry.example:5000/a":  "",
+		"REGISTRY/team/app":        "", // an uppercase first part is a host, not Docker Hub
 		"helper.example/a":         "", // a credential helper entry holds no login
 	} {
 		got := ""

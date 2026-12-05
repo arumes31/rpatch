@@ -424,24 +424,29 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 		data, _ := json.Marshal(newHeartbeat(nodeID, pm))
 		return write(MsgTypeHeartbeat, data)
 	}
-	// sendProgress sends the job output produced since the last call.
-	sendProgress := func() error {
-		for {
+	// sendProgress sends job output produced since the last call: a few
+	// chunks at a time, so the session keeps serving heartbeats and
+	// shutdown while a long backlog drains. more: output is left.
+	sendProgress := func() (more bool, err error) {
+		for range 8 {
 			data, ok := progress.take()
 			if !ok {
-				return nil
+				return false, nil
 			}
 			if err := write(MsgTypeProgress, data); err != nil {
 				progress.resend() // send it on the next connection
-				return err
+				return false, err
 			}
 		}
+		return true, nil
 	}
+	resultsHeld := false // results wait until the rest of the output is sent
 	// Results stay queued until the controller acknowledges them; a result
 	// sent again after a reconnect is recorded only once. The rest of a
 	// job's output goes first, so the controller has the whole log.
 	flushResults := func() error {
-		if err := sendProgress(); err != nil {
+		more, err := sendProgress()
+		if resultsHeld = more; err != nil || more {
 			return err
 		}
 		for _, data := range pendingResults() {
@@ -481,7 +486,11 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 				err = sendHeartbeat()
 			}
 		case <-progressTicker.C:
-			err = sendProgress()
+			if resultsHeld {
+				err = flushResults()
+			} else {
+				_, err = sendProgress()
+			}
 		case <-resultsReady:
 			err = flushResults()
 		}

@@ -194,6 +194,10 @@ func TestWindowPastMidnight(t *testing.T) {
 	if _, _, err := window(db.Schedule{WindowStart: "03:00", WindowEnd: "03:00", Timezone: "UTC"}, time.Now()); err == nil {
 		t.Error("empty window accepted")
 	}
+	// 02:30 does not exist on 2027-03-28 in Vienna; the window must not grow to a day.
+	if _, _, err := window(db.Schedule{WindowStart: "02:30", WindowEnd: "03:00", Timezone: "Europe/Vienna"}, vienna(t, "2027-03-28 12:00")); err == nil {
+		t.Error("a window lost in the DST change became an overnight window")
+	}
 }
 
 func TestFinalOutput(t *testing.T) {

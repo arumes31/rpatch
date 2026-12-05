@@ -132,7 +132,8 @@ func registryAuth(ref string) string {
 	}
 	// The registry is the first part of a name when it looks like a host.
 	host, _, found := strings.Cut(ref, "/")
-	if !found || (!strings.ContainsAny(host, ".:") && host != "localhost") {
+	// Docker's rule: a dot, a port, "localhost" or an uppercase letter.
+	if !found || (!strings.ContainsAny(host, ".:") && host != "localhost" && host == strings.ToLower(host)) {
 		host = "docker.io"
 	}
 	keys := []string{host, "https://" + host, "https://" + host + "/v1/", "https://" + host + "/v2/"}
