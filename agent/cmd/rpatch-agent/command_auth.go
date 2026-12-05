@@ -20,7 +20,8 @@ var CommandPubKey = os.Getenv("COMMAND_PUB_KEY")
 const commandSignaturePrefix = "rpatch-command-v1\n"
 
 // commandSignedFields mirrors the server's canonical command encoding. Field
-// order and JSON names must stay identical on both sides.
+// order and JSON names must stay identical on both sides. The script fields
+// are always empty (the agent never ran scripts) but belong to the v1 format.
 type commandSignedFields struct {
 	ID                 string   `json:"id"`
 	Action             string   `json:"action"`
@@ -38,14 +39,11 @@ func commandMessage(cmd CommandPayload) ([]byte, error) {
 		pkgs = []string{}
 	}
 	data, err := json.Marshal(commandSignedFields{
-		ID:                 cmd.ID,
-		Action:             cmd.Action,
-		Packages:           pkgs,
-		PrePatchScript:     cmd.PrePatchScript,
-		PostPatchScript:    cmd.PostPatchScript,
-		HealthCheckCommand: cmd.HealthCheckCommand,
-		NodeID:             cmd.NodeID,
-		ExpiresAt:          cmd.ExpiresAt,
+		ID:        cmd.ID,
+		Action:    cmd.Action,
+		Packages:  pkgs,
+		NodeID:    cmd.NodeID,
+		ExpiresAt: cmd.ExpiresAt,
 	})
 	if err != nil {
 		return nil, err

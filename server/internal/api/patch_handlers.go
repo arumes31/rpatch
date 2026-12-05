@@ -19,18 +19,15 @@ import (
 
 // Test seams.
 var (
-	listNodes      = db.ListNodes
-	openJob        = db.OpenJob
-	getJob         = db.GetJob
-	listJobs       = db.ListJobs
-	isOnline       = fleet.Registry.IsOnline
-	dispatch       = patching.Dispatch
-	setNodePolicy  = db.SetNodePolicy
-	getSettings    = db.GetSettings
-	saveSettings   = db.SaveSettings
-	setDisplayName = db.SetDisplayName
-	setPaused      = db.SetPaused
-	startRollout   = patching.StartAgentUpdate
+	listNodes    = db.ListNodes
+	openJob      = db.OpenJob
+	getJob       = db.GetJob
+	listJobs     = db.ListJobs
+	isOnline     = fleet.Registry.IsOnline
+	dispatch     = patching.Dispatch
+	patchNode    = db.PatchNode
+	setPaused    = db.SetPaused
+	startRollout = patching.StartAgentUpdate
 )
 
 // NodeView is a node with its live state for the UI.
@@ -158,9 +155,11 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleNodePolicy sets auto_reboot, excluded and slot of a node, and its
-// display_name if given. A body with only display_name renames the node and
-// leaves the policy as it is.
+// HandleNodePolicy changes a node's policy. Every field is optional and
+// only the given ones change: auto_reboot, excluded, slot, display_name
+// ("" shows the hostname again), schedule_id, and container_mode with
+// container_schedule_id for mode "schedule". A request changes everything
+// it names or nothing.
 func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AutoReboot  *bool   `json:"auto_reboot"`
@@ -173,8 +172,6 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 		ContainerScheduleID *int    `json:"container_schedule_id"`
 	}
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req)
-	// A body with only display_name and/or schedule_id keeps the policy.
-	extrasOnly := req.AutoReboot == nil && req.Excluded == nil && req.Slot == nil && (req.DisplayName != nil || req.ScheduleID != nil || req.ContainerMode != nil)
 	if err != nil || (req.Slot != nil && (*req.Slot < 0 || *req.Slot > 10000)) ||
 		(req.DisplayName != nil && !validDisplayName(*req.DisplayName)) || (req.ScheduleID != nil && *req.ScheduleID < 1) ||
 		(req.ContainerMode == nil && req.ContainerScheduleID != nil) ||
@@ -182,60 +179,26 @@ func HandleNodePolicy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid policy", http.StatusBadRequest)
 		return
 	}
-	// Check the container schedule before any write, so an invalid one
-	// leaves the host schedule and policy untouched.
-	if req.ContainerScheduleID != nil {
-		cs, cerr := getSchedule(*req.ContainerScheduleID)
-		switch {
-		case errors.Is(cerr, sql.ErrNoRows) || (cerr == nil && cs.Kind != db.KindContainers):
-			http.Error(w, "Unknown host or container schedule", http.StatusBadRequest)
-			return
-		case cerr != nil:
-			log.Printf("Reading container schedule failed: %v", cerr)
-			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
-			return
-		}
+	if req.DisplayName != nil {
+		*req.DisplayName = strings.TrimSpace(*req.DisplayName)
 	}
-	// The schedule move goes first: it checks the schedule inside the same
-	// UPDATE, so an unknown or just deleted schedule changes nothing.
-	if req.ScheduleID != nil {
-		switch serr := setNodeSchedule(r.PathValue("id"), *req.ScheduleID); {
-		case errors.Is(serr, sql.ErrNoRows):
-			if _, gerr := getSchedule(*req.ScheduleID); errors.Is(gerr, sql.ErrNoRows) {
-				http.Error(w, "Unknown schedule", http.StatusBadRequest)
-			} else {
-				http.NotFound(w, r)
-			}
-			return
-		case serr != nil:
-			log.Printf("Saving schedule failed: %v", serr)
-			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
-			return
-		}
-	}
-	if req.ContainerMode != nil {
-		switch cerr := setContainerPolicy(r.PathValue("id"), *req.ContainerMode, req.ContainerScheduleID); {
-		case errors.Is(cerr, sql.ErrNoRows):
-			http.Error(w, "Unknown host or container schedule", http.StatusBadRequest)
-			return
-		case cerr != nil:
-			log.Printf("Saving container policy failed: %v", cerr)
-			http.Error(w, "Failed to save policy", http.StatusInternalServerError)
-			return
-		}
-	}
-	if !extrasOnly {
-		slot := 0
-		if req.Slot != nil {
-			slot = *req.Slot
-		}
-		err = setNodePolicy(r.PathValue("id"), req.AutoReboot != nil && *req.AutoReboot, req.Excluded != nil && *req.Excluded, slot)
-	}
-	if err == nil && req.DisplayName != nil {
-		err = setDisplayName(r.PathValue("id"), strings.TrimSpace(*req.DisplayName))
-	}
+	err = patchNode(r.PathValue("id"), db.NodePatch{AutoReboot: req.AutoReboot, Excluded: req.Excluded, Slot: req.Slot,
+		DisplayName: req.DisplayName, ScheduleID: req.ScheduleID, ContainerMode: req.ContainerMode, ContainerScheduleID: req.ContainerScheduleID})
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		// Nothing was changed: say whether a schedule or the host is unknown.
+		for _, want := range []struct {
+			id   *int
+			kind string
+		}{{req.ScheduleID, db.KindHosts}, {req.ContainerScheduleID, db.KindContainers}} {
+			if want.id == nil {
+				continue
+			}
+			if sch, serr := getSchedule(*want.id); errors.Is(serr, sql.ErrNoRows) || (serr == nil && sch.Kind != want.kind) {
+				http.Error(w, "Unknown schedule", http.StatusBadRequest)
+				return
+			}
+		}
 		http.NotFound(w, r)
 	case err != nil:
 		log.Printf("Saving policy failed: %v", err)
@@ -263,41 +226,26 @@ func HandleJobs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, jobs)
 }
 
-// HandleJob returns one job including its output.
+// HandleJob returns one job including its output. While the job runs,
+// ?offset=<output_offset of the last answer> returns only the output added
+// since then; output_from says where the returned output starts (0: all).
 func HandleJob(w http.ResponseWriter, r *http.Request) {
 	j, err := getJob(r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	writeJSON(w, http.StatusOK, j)
-}
-
-// HandleSettings reads (GET) or replaces (PUT) the patch window settings.
-func HandleSettings(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		s, err := getSettings()
-		if err != nil {
-			http.Error(w, "Failed to read settings", http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, http.StatusOK, s)
-		return
+	out := struct {
+		db.Job
+		OutputFrom   int `json:"output_from"`
+		OutputOffset int `json:"output_offset"`
+	}{Job: j, OutputOffset: len(j.Output)}
+	// Offsets are bytes of the stored output; a finished job is sent whole,
+	// because its result may have replaced what was streamed.
+	if off, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && off > 0 && off <= len(j.Output) && j.State == "sent" && utf8.RuneStart((j.Output + " ")[off]) {
+		out.Output, out.OutputFrom = j.Output[off:], off
 	}
-	var s db.Settings
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&s); err != nil {
-		http.Error(w, "Invalid settings", http.StatusBadRequest)
-		return
-	}
-	if msg := validateSchedule(&s.Schedule, false); msg != "" {
-		http.Error(w, msg, http.StatusBadRequest)
-		return
-	}
-	if err := saveSettings(s); err != nil {
-		scheduleSaveError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, out)
 }
 
 // HandleWindowStatus reports whether a window is running and when the next starts.

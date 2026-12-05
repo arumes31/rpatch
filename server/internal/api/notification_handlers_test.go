@@ -1,0 +1,56 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/arumes31/rpatch/server/internal/db"
+)
+
+func TestHandleNotifications(t *testing.T) {
+	oldGet, oldSave := getNotifications, saveNotifications
+	t.Cleanup(func() { getNotifications, saveNotifications = oldGet, oldSave })
+	stored := db.Notifications{SMTPHost: "mail.example.test", SMTPUser: "u", SMTPPass: "secret", MailFrom: "a@example.test", MailTo: "b@example.test"}
+	var getErr error
+	getNotifications = func() (db.Notifications, bool, error) { return stored, true, getErr }
+	saveNotifications = func(n db.Notifications) error { stored = n; return nil }
+	do := func(method, body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		HandleNotifications(rr, httptest.NewRequest(method, "/api/v1/notifications", strings.NewReader(body)))
+		return rr
+	}
+	if rr := do(http.MethodGet, ""); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "secret") || !strings.Contains(rr.Body.String(), `"smtp_pass_set":true`) {
+		t.Fatalf("GET: %d %s", rr.Code, rr.Body.String())
+	}
+	mailCfg := `"smtp_host":"mail.example.test","smtp_user":"u","mail_from":"a@example.test","mail_to":"b@example.test, c@example.test"`
+	// An empty password keeps the stored one; a new one replaces it.
+	if rr := do(http.MethodPut, `{"enabled":true,"slack_url":" https://hooks.example.com/x ",`+mailCfg+`}`); rr.Code != http.StatusNoContent || !stored.Enabled || stored.SMTPPass != "secret" || stored.SlackURL != "https://hooks.example.com/x" {
+		t.Fatalf("PUT: %d %+v", rr.Code, stored)
+	}
+	if rr := do(http.MethodPut, `{"smtp_pass":"new",`+mailCfg+`}`); rr.Code != http.StatusNoContent || stored.SMTPPass != "new" || stored.Enabled {
+		t.Fatalf("PUT password: %d %+v", rr.Code, stored)
+	}
+	for _, bad := range []string{
+		`{`,
+		`{"slack_url":"http://127.0.0.1/hook"}`,
+		`{"teams_url":"ftp://example.com"}`,
+		`{"smtp_host":"mail.example.test"}`, // no sender or recipient
+		`{"smtp_host":"mail.example.test","smtp_port":"0","mail_from":"a@example.test","mail_to":"b@example.test"}`,
+		`{"smtp_host":"mail example","mail_from":"a@example.test","mail_to":"b@example.test"}`,
+		`{"mail_from":"not an address"}`,
+		`{"mail_to":"a@example.test; b@example.test"}`,
+		`{"discord_url":"https://example.com/` + strings.Repeat("x", 2000) + `"}`,
+	} {
+		before := stored
+		if rr := do(http.MethodPut, bad); rr.Code != http.StatusBadRequest || stored != before {
+			t.Errorf("%.60s: %d", bad, rr.Code)
+		}
+	}
+	getErr = errors.New("down")
+	if rr := do(http.MethodGet, ""); rr.Code != http.StatusInternalServerError {
+		t.Fatalf("GET without database: %d", rr.Code)
+	}
+}

@@ -41,8 +41,6 @@ type PackageManager interface {
 	RebootRequired() bool
 	// PreFlightCheck verifies conditions (e.g. disk space, process locks) before patching.
 	PreFlightCheck(ctx context.Context) error
-	// Cleanup removes orphaned packages or caches.
-	Cleanup(ctx context.Context) error
 }
 
 // isAdmin checks if the current process has administrator/root privileges.

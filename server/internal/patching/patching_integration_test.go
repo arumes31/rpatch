@@ -95,9 +95,23 @@ func enroll(t *testing.T, id, host, boot string, slot int) {
 	if err := db.UpdateHeartbeat(id, host, "linux", "Debian", "6.1", boot, "test", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetNodePolicy(id, true, false, slot); err != nil {
+	if err := db.PatchNode(id, db.NodePatch{Slot: &slot}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// allDay makes the default schedule's window span the whole (UTC) day.
+func allDay() error {
+	s, err := db.GetSchedule(db.DefaultSchedule)
+	if err != nil {
+		return err
+	}
+	s.WindowStart, s.WindowEnd, s.Timezone, s.Enabled = "00:00", "23:59", "UTC", true
+	return db.SaveSchedule(s)
+}
+
+func moveTo(node string, schedule int) error {
+	return db.PatchNode(node, db.NodePatch{ScheduleID: &schedule})
 }
 
 func lastNote(f *fakeFleet, event string) string {
@@ -152,7 +166,7 @@ func TestWindowPatchesRebootsAndSkips(t *testing.T) {
 
 	// The same window again (e.g. after the control plane rebooted itself):
 	// nothing is re-patched, the hosts count as done.
-	if err := db.SaveSettings(db.Settings{Schedule: db.Schedule{WindowStart: "00:00", WindowEnd: "23:59", Timezone: "UTC", Enabled: true}}); err != nil {
+	if err := allDay(); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
@@ -515,7 +529,7 @@ func TestSchedulesRunInTurnAndReportMissedWindow(t *testing.T) {
 		oldNotify(p)
 	}
 
-	if err := db.SaveSettings(db.Settings{Schedule: db.Schedule{WindowStart: "00:00", WindowEnd: "23:59", Timezone: "UTC", Enabled: true}}); err != nil {
+	if err := allDay(); err != nil {
 		t.Fatal(err)
 	}
 	ids := map[string]int{}
@@ -531,13 +545,13 @@ func TestSchedulesRunInTurnAndReportMissedWindow(t *testing.T) {
 		}
 		ids[sch.Name] = id
 	}
-	if err := db.SetNodeSchedule("n2", ids["Late"]); err != nil {
+	if err := moveTo("n2", ids["Late"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetNodeSchedule("n3", ids["Short"]); err != nil {
+	if err := moveTo("n3", ids["Short"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetNodeSchedule("n4", ids["Inside"]); err != nil {
+	if err := moveTo("n4", ids["Inside"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -567,7 +581,7 @@ func TestSchedulesRunInTurnAndReportMissedWindow(t *testing.T) {
 			t.Errorf("%s done=%v, want %v", name, done, wantDone)
 		}
 	}
-	if s, _ := db.GetSettings(); s.LastRunDate == nil || *s.LastRunDate != date {
+	if s, _ := db.GetSchedule(db.DefaultSchedule); s.LastRunDate == nil || *s.LastRunDate != date {
 		t.Errorf("default schedule not marked done: %+v", s)
 	}
 }

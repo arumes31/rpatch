@@ -10,7 +10,7 @@ func TestSecretsInitialization(t *testing.T) {
 	oldRegistration, oldJWT := registrationSecret, jwtSecret
 	t.Cleanup(func() { registrationSecret, jwtSecret = oldRegistration, oldJWT })
 	t.Setenv("REGISTRATION_SECRET", "registration-test-value")
-	t.Setenv("JWT_SECRET", "jwt-test-value")
+	t.Setenv("JWT_SECRET", "jwt-test-value-with-32-characters")
 	InitSecrets()
 	token, err := GenerateAgentJWT("node")
 	if err != nil {
@@ -19,10 +19,10 @@ func TestSecretsInitialization(t *testing.T) {
 	if _, err := ValidateToken(token); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("JWT_SECRET", "")
+	t.Setenv("JWT_SECRET", "shorter-than-32-characters")
 	defer func() {
 		if recover() == nil {
-			t.Error("missing secret must fail startup")
+			t.Error("a short secret must fail startup")
 		}
 	}()
 	InitSecrets()

@@ -169,3 +169,45 @@ func TestNextRunAndEffectiveMode(t *testing.T) {
 		t.Errorf("summary: %q", s)
 	}
 }
+
+func TestWindowPastMidnight(t *testing.T) {
+	set := db.Schedule{WindowStart: "23:00", WindowEnd: "02:00", Timezone: "Europe/Vienna", Enabled: true}
+	for at, want := range map[string]string{
+		"2026-11-28 22:59": "",
+		"2026-11-28 23:00": "2026-11-28",
+		"2026-11-29 01:59": "2026-11-28", // still the window that started yesterday
+		"2026-11-29 02:00": "",
+	} {
+		date, ok := due(set, vienna(t, at))
+		if ok != (want != "") || (ok && date != want) {
+			t.Errorf("%s: due=%v date=%s want %q", at, ok, date, want)
+		}
+	}
+	ran := "2026-11-28"
+	set.LastRunDate = &ran
+	if _, ok := due(set, vienna(t, "2026-11-29 01:00")); ok {
+		t.Error("the window ran twice in one night")
+	}
+	if next, err := nextStart(set, vienna(t, "2026-11-29 01:00")); err != nil || !next.Equal(vienna(t, "2026-11-29 23:00")) {
+		t.Errorf("next start %v %v", next, err)
+	}
+	if _, _, err := window(db.Schedule{WindowStart: "03:00", WindowEnd: "03:00", Timezone: "UTC"}, time.Now()); err == nil {
+		t.Error("empty window accepted")
+	}
+}
+
+func TestFinalOutput(t *testing.T) {
+	stream := "line 1\nline 2\nline 3\n"
+	job := db.Job{Action: "apply_updates", Output: stream}
+	if got := finalOutput(job, Result{Output: "…line 3\n"}); got != stream {
+		t.Errorf("complete stream not kept: %q", got)
+	}
+	// The stream stops early (agent offline at the end): the result wins.
+	if got := finalOutput(job, Result{Output: "…line 4\n"}); got != "…line 4\n" {
+		t.Errorf("incomplete stream kept: %q", got)
+	}
+	job.Action = "check_updates"
+	if got := finalOutput(job, Result{Output: "3\n"}); got != "3\n" {
+		t.Errorf("check output replaced: %q", got)
+	}
+}

@@ -99,7 +99,3 @@ func (m *DnfManager) PreFlightCheck(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (m *DnfManager) Cleanup(ctx context.Context) error {
-	return execCommandContext(ctx, "dnf", "autoremove", "-y").Run()
-}

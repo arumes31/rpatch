@@ -106,7 +106,3 @@ func (m *PacmanManager) PreFlightCheck(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (m *PacmanManager) Cleanup(ctx context.Context) error {
-	return execCommandContext(ctx, "pacman", "-Sc", "--noconfirm").Run()
-}

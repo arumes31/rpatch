@@ -62,7 +62,7 @@ var (
 	// design (a bot run by its restart policy); fewer is a past failure and
 	// a restarting replacement is still rolled back.
 	restartsByDesign = 5
-	pollEvery     = 2 * time.Second
+	pollEvery        = 2 * time.Second
 )
 
 // Run updates (or with CheckOnly, checks) the containers of the local daemon.

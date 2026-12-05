@@ -17,29 +17,6 @@ const (
 // Container modes of a node.
 var ContainerModes = map[string]bool{"after_host": true, "schedule": true, "check": true, "off": true}
 
-// SetContainerPolicy sets a node's container mode; scheduleID must name a
-// container schedule for mode "schedule" and is cleared otherwise
-// (sql.ErrNoRows for an unknown node or schedule).
-func SetContainerPolicy(nodeID, mode string, scheduleID *int) error {
-	if DB == nil {
-		return errNoDB
-	}
-	if mode != "schedule" {
-		scheduleID = nil
-	} else if scheduleID == nil {
-		return sql.ErrNoRows
-	}
-	res, err := DB.Exec(`UPDATE nodes SET container_mode = $2, container_schedule_id = $3 WHERE mac_address = $1
-		AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM patch_schedules WHERE id = $3 AND kind = 'containers'))`, nodeID, mode, scheduleID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
 // ContainerSettings are the Watchtower-style options of container updates.
 type ContainerSettings struct {
 	Cleanup        bool `json:"cleanup"`
@@ -116,9 +93,14 @@ func GetSchedule(id int) (Schedule, error) {
 	return scanSchedule(DB.QueryRow(`SELECT `+scheduleColumns+` FROM patch_schedules WHERE id = $1`, id))
 }
 
-func nameErr(err error) error {
+// IsUniqueViolation reports whether err is a unique-constraint violation.
+func IsUniqueViolation(err error) bool {
 	var pg *pgconn.PgError
-	if errors.As(err, &pg) && pg.Code == "23505" {
+	return errors.As(err, &pg) && pg.Code == "23505"
+}
+
+func nameErr(err error) error {
+	if IsUniqueViolation(err) {
 		return ErrDuplicateName
 	}
 	return err
@@ -193,23 +175,6 @@ func MarkScheduleDone(id int, date string) error {
 	return err
 }
 
-// SetNodeSchedule moves a node to a schedule (sql.ErrNoRows if either is
-// unknown).
-func SetNodeSchedule(nodeID string, scheduleID int) error {
-	if DB == nil {
-		return errNoDB
-	}
-	res, err := DB.Exec(`UPDATE nodes SET schedule_id = $2 WHERE mac_address = $1
-		AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $2 AND kind = 'hosts')`, nodeID, scheduleID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
 // SetScheduleOrder puts nodeIDs on the schedule in the given patch order
 // (slots 10, 20, ...). Nodes of the schedule that are not listed keep their
 // slot. Unknown node or schedule IDs return sql.ErrNoRows and change nothing.
@@ -235,20 +200,6 @@ func SetScheduleOrder(scheduleID int, nodeIDs []string) error {
 	return tx.Commit()
 }
 
-// GetSettings returns the default schedule and the pause switch.
-func GetSettings() (Settings, error) {
-	if DB == nil {
-		return Settings{}, errNoDB
-	}
-	s, err := GetSchedule(DefaultSchedule)
-	if err != nil {
-		return Settings{Schedule: s}, err
-	}
-	set := Settings{Schedule: s}
-	err = DB.QueryRow(`SELECT paused FROM settings WHERE id = 1`).Scan(&set.Paused)
-	return set, err
-}
-
 // IsPaused reports whether the patch window is paused (all patch_schedules).
 func IsPaused() (bool, error) {
 	if DB == nil {
@@ -257,10 +208,4 @@ func IsPaused() (bool, error) {
 	var p bool
 	err := DB.QueryRow(`SELECT paused FROM settings WHERE id = 1`).Scan(&p)
 	return p, err
-}
-
-// SaveSettings stores the default schedule (not last_run_date or paused).
-func SaveSettings(s Settings) error {
-	s.ID = DefaultSchedule
-	return SaveSchedule(s.Schedule)
 }

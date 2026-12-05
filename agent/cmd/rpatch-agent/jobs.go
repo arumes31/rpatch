@@ -62,7 +62,7 @@ func actionTimeout(action string) time.Duration {
 	switch action {
 	case "apply_updates":
 		return 90 * time.Minute
-	case "check_updates", "cleanup": // longer than apt's 15-minute lock wait
+	case "check_updates": // longer than apt's 15-minute lock wait
 		return 20 * time.Minute
 	case "update_containers": // one stop timeout per container plus pulls; 322 containers took 81 min
 		return 180 * time.Minute
@@ -80,7 +80,6 @@ func tail(s string, n int) string {
 	return "…" + s[len(s)-n:]
 }
 
-// queueResult persists r and wakes the writer.
 // queueResult stores r until the controller confirmed it (see ackResult).
 // The file is written to a temporary name and renamed, so the spool never
 // holds a partial result.
@@ -201,9 +200,6 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 		return
 	}
 	res, err := runAction(ctx, pm, cmd)
-	if cmd.Action == "chaos_restart" {
-		return
-	}
 	r := ResultPayload{
 		JobID:        cmd.ID,
 		Action:       cmd.Action,
@@ -304,9 +300,6 @@ func runAction(ctx context.Context, pm updater.PackageManager, cmd CommandPayloa
 			return updater.UpdateResult{}, fmt.Errorf("refusing to reboot: %w", err)
 		}
 		return updater.UpdateResult{Success: true, Output: "rebooting"}, nil
-	case "cleanup":
-		err := pm.Cleanup(ctx)
-		return updater.UpdateResult{Success: err == nil}, err
 	case "self_destruct":
 		err := selfDestructFunc()
 		return updater.UpdateResult{Success: err == nil}, err
@@ -314,20 +307,13 @@ func runAction(ctx context.Context, pm updater.PackageManager, cmd CommandPayloa
 		log.Printf("Auto-updating agent...")
 		res := performSecureAgentUpdateFunc(ctx)
 		return res, res.Error
-	case "chaos_restart":
-		log.Printf("CHAOS MONKEY: Restarting agent...")
-		os.Exit(1)
 	}
 	return updater.UpdateResult{}, fmt.Errorf("unknown action %q", cmd.Action)
 }
 
-// applyUpdates runs the package manager only. Scripts in the command
-// (pre/post-patch, health check) are ignored: the agent never executes shell
-// code received from the network.
+// applyUpdates runs the package manager only: the agent never executes
+// shell code received from the network.
 func applyUpdates(ctx context.Context, pm updater.PackageManager, cmd CommandPayload) (updater.UpdateResult, error) {
-	if cmd.PrePatchScript != "" || cmd.PostPatchScript != "" || cmd.HealthCheckCommand != "" {
-		log.Printf("Job %q: ignoring scripts; the agent does not run remote shell code", cmd.ID)
-	}
 	if err := pm.PreFlightCheck(ctx); err != nil {
 		return updater.UpdateResult{}, fmt.Errorf("pre-flight check failed: %w", err)
 	}

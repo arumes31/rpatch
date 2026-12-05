@@ -52,7 +52,8 @@ func TestMigrationsSchedules(t *testing.T) {
 	if got[0].ID != "node-c" || got[0].Slot != 10 || got[0].ScheduleID != id || got[1].ID != "node-a" || got[1].Slot != 20 {
 		t.Fatalf("order: %+v", got)
 	}
-	if err := SetNodeSchedule("node-b", 999); !errors.Is(err, sql.ErrNoRows) {
+	unknown := 999
+	if err := PatchNode("node-b", NodePatch{ScheduleID: &unknown}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown schedule: %v", err)
 	}
 	if err := MarkScheduleDone(id, "2026-12-01"); err != nil {
@@ -61,7 +62,7 @@ func TestMigrationsSchedules(t *testing.T) {
 	if s, _ := GetSchedule(id); s.LastRunDate == nil || *s.LastRunDate != "2026-12-01" {
 		t.Fatalf("schedule: %+v", s)
 	}
-	if s, _ := GetSettings(); s.LastRunDate != nil {
+	if s, _ := GetSchedule(DefaultSchedule); s.LastRunDate != nil {
 		t.Fatal("marking one schedule done touched the default schedule")
 	}
 	if err := DeleteSchedule(DefaultSchedule); !errors.Is(err, sql.ErrNoRows) {
@@ -108,26 +109,23 @@ func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SetContainerPolicy("node-a", "schedule", nil); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("schedule mode without schedule: %v", err)
-	}
-	host := DefaultSchedule
-	if err := SetContainerPolicy("node-a", "schedule", &host); !errors.Is(err, sql.ErrNoRows) {
+	host, modeSchedule, modeCheck, modeOff := DefaultSchedule, "schedule", "check", "off"
+	if err := PatchNode("node-a", NodePatch{ContainerMode: &modeSchedule, ContainerScheduleID: &host}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("host schedule as container schedule: %v", err)
 	}
-	if err := SetContainerPolicy("node-a", "schedule", &cs); err != nil {
+	if err := PatchNode("node-a", NodePatch{ContainerMode: &modeSchedule, ContainerScheduleID: &cs}); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ = GetNode("node-a"); n.ContainerMode != "schedule" || n.ContainerScheduleID == nil || *n.ContainerScheduleID != cs {
 		t.Fatalf("policy: %+v", n)
 	}
-	if err := SetContainerPolicy("node-a", "check", &cs); err != nil {
+	if err := PatchNode("node-a", NodePatch{ContainerMode: &modeCheck}); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ = GetNode("node-a"); n.ContainerMode != "check" || n.ContainerScheduleID != nil {
 		t.Fatalf("check mode keeps no schedule: %+v", n)
 	}
-	if err := SetContainerPolicy("missing", "off", nil); !errors.Is(err, sql.ErrNoRows) {
+	if err := PatchNode("missing", NodePatch{ContainerMode: &modeOff}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown node: %v", err)
 	}
 
@@ -157,7 +155,7 @@ func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := RecordResult("node-a", id, "update_containers", true, "", "Containers: 2 scanned, 1 with updates, 1 updated, 0 failed", false, -1, 0, nil); err != nil {
+	if err := RecordResult("node-a", id, "update_containers", true, "", "Containers: 2 scanned, 1 with updates, 1 updated, 0 failed", false, -1, 0, 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ = GetNode("node-a"); n.ContainersPending != 0 || n.ContainersUpdatedAt == nil || n.PendingUpdates != -1 {

@@ -17,6 +17,7 @@
     <a href="#jobs" data-tab="jobs">Jobs</a>
     <a href="#containers" data-tab="containers">Containers</a>
     <a href="#settings" data-tab="settings">Settings</a>
+    <a href="#notifications" data-tab="notifications">Notifications</a>
     <a href="/setup">Add host</a>
   </nav>
   <button id="theme" class="icon" title="Switch light/dark theme" aria-label="Switch light/dark theme"></button>
@@ -141,6 +142,32 @@
       <div class="panel-head"><h2>Patch order</h2><span class="muted" id="order-help">First host is patched first. Move hosts to another schedule on the Fleet page.</span></div>
       <ol class="order" id="s-order"></ol>
       <p class="muted note">Every host belongs to one schedule; new hosts join the default schedule. Windows of different schedules never run at the same time: a window that is due while another runs waits, and is reported as missed if it closes meanwhile. A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of a window. A host whose patch fails gets one retry at the end; the host running rpatch itself is patched last within its schedule. Pause applies to all schedules.</p>
+    </div>
+  </section>
+
+  <section id="tab-notifications" class="hidden">
+    <div class="panel">
+      <div class="panel-head"><h2>Notifications</h2><span class="muted" id="n-state"></span></div>
+      <p class="muted help" id="n-error" role="status"></p>
+      <form id="n-form">
+        <fieldset id="n-fields" class="form" disabled>
+        <label for="n-enabled">Send notifications</label><input type="checkbox" id="n-enabled" aria-describedby="n-enabled-help">
+        <span></span><span class="muted help" id="n-enabled-help">Off: nothing is sent, the targets below are kept.</span>
+        <label for="n-slack">Slack webhook URL</label><input type="url" id="n-slack" maxlength="2000" placeholder="https://hooks.slack.com/services/…" autocomplete="off">
+        <label for="n-discord">Discord webhook URL</label><input type="url" id="n-discord" maxlength="2000" placeholder="https://discord.com/api/webhooks/…" autocomplete="off">
+        <label for="n-teams">Teams webhook URL</label><input type="url" id="n-teams" maxlength="2000" autocomplete="off">
+        <label for="n-smtp-host">SMTP server</label><input id="n-smtp-host" maxlength="255" placeholder="mail.example.com" autocomplete="off">
+        <label for="n-smtp-port">SMTP port</label><input type="number" id="n-smtp-port" min="1" max="65535" placeholder="587">
+        <label for="n-smtp-user">SMTP user</label><input id="n-smtp-user" maxlength="255" autocomplete="off" aria-describedby="n-user-help">
+        <span></span><span class="muted help" id="n-user-help">Leave empty for a server without login. A login is only sent over TLS (STARTTLS).</span>
+        <label for="n-smtp-pass">SMTP password</label><input type="password" id="n-smtp-pass" maxlength="1000" autocomplete="new-password">
+        <label for="n-from">Mail sender</label><input id="n-from" maxlength="255" placeholder="rpatch@example.com">
+        <label for="n-to">Mail recipients</label><input id="n-to" maxlength="2000" placeholder="ops@example.com, oncall@example.com" aria-describedby="n-to-help">
+        <span></span><span class="muted help" id="n-to-help">Several addresses separated by commas.</span>
+        <span></span><span class="row"><button class="primary" type="submit">Save</button></span>
+        </fieldset>
+      </form>
+      <p class="muted note">Webhooks receive window summaries, stopped and missed windows, failed jobs and slow patches. Mail is sent for window summaries, stopped windows and missed windows. Webhook URLs must point to a public address.</p>
     </div>
   </section>
 </main>
@@ -358,10 +385,24 @@ function updateBulk() {
   all.indeterminate = selected.size > 0 && selected.size < nodes.length;
 }
 
+// keepFocus prepares a re-render of box. It returns null while the user is
+// in a control that a re-render would reset (an open select, a text field,
+// an armed reboot button); otherwise a function that puts the focus back.
+function keepFocus(box) {
+  const a = box.contains(document.activeElement) ? document.activeElement : null;
+  if (!a) return () => {};
+  if (a.tagName === 'SELECT' || a.type === 'text' || a.classList.contains('danger-armed')) return null;
+  const label = a.getAttribute('aria-label');
+  return () => {
+    const again = label && [...box.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === label);
+    if (again) again.focus();
+  };
+}
+
 function renderNodes() {
   const tbody = document.getElementById('nodes');
-  const focused = document.activeElement && tbody.contains(document.activeElement);
-  if (focused) return; // do not re-render under the user's cursor
+  const refocus = keepFocus(tbody);
+  if (!refocus) return;
   tbody.replaceChildren();
   document.getElementById('nodes-empty').classList.toggle('hidden', nodes.length > 0);
   for (const n of nodes) {
@@ -406,6 +447,7 @@ function renderNodes() {
         logs)),
     ));
   }
+  refocus();
   updateBulk();
 }
 
@@ -451,17 +493,20 @@ function renderWindow() {
     tl.append(el('div', { class: 'tl-head' }, el('b', {}, s.name), el('span', { class: 'muted' }, `${windowText(s)}${next ? ' · ' + next : ''}`)));
     const row = el('div', { class: 'tl-row' });
     tl.append(row);
-    renderSegments(row, members);
+    renderSegments(row, members, s);
   }
 }
 
-function renderSegments(tl, members) {
+function renderSegments(tl, members, sched) {
+  // "patched" means since the schedule's last window began; its date is in
+  // the schedule's timezone, so allow for the largest offset (14 h).
+  const since = sched.last_run_date ? Date.parse(sched.last_run_date) - 14 * 3600 * 1000 : Date.now() - 20 * 3600 * 1000;
   for (const n of members) {
     let color = 'var(--off)', note = 'waiting';
     if (n.excluded) { note = 'excluded'; }
     else if (!n.online && n.status !== 'rebooting') { note = 'offline'; color = 'var(--bad)'; }
     else if (n.status === 'patching' || n.status === 'rebooting') { note = n.status; color = 'var(--info)'; }
-    else if (n.last_patch_at && Date.now() - Date.parse(n.last_patch_at) < 20 * 3600 * 1000) {
+    else if (n.last_patch_at && Date.parse(n.last_patch_at) >= since) {
       note = n.reboot_required ? 'reboot pending' : 'patched'; color = n.reboot_required ? 'var(--warn)' : 'var(--ok)';
     }
     const seg = el('div', { class: 'seg', title: `${nameOf(n)}: ${note} (slot ${n.slot})` }, el('b', {}, nameOf(n)), el('span', {}, note));
@@ -539,14 +584,16 @@ async function loadJobs() {
   if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet. ', el('a', { href: '#fleet' }, 'Check a host for updates'), '.')));
 }
 
-let liveJob = null, drawerSeq = 0;
+let liveJob = null, drawerSeq = 0, liveOffset = 0;
 async function openJob(id, follow) {
   clearTimeout(liveJob);
   const seq = ++drawerSeq;
   const d = document.getElementById('drawer');
+  if (!follow) liveOffset = 0;
   let j;
   try {
-    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+    // While following, ask only for the output added since the last answer.
+    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}${liveOffset ? '?offset=' + liveOffset : ''}`);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     j = await res.json();
   } catch (err) {
@@ -564,7 +611,9 @@ async function openJob(id, follow) {
   document.getElementById('drawer-meta').textContent = `${j.state} · ${j.trigger} · ${fmtTime(j.created_at)}${j.finished_at ? ' · ' + duration(j.created_at, j.finished_at) : ''}${j.error ? ' · ' + j.error : ''}`;
   const out = document.getElementById('drawer-output');
   const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 20;
-  out.textContent = j.output || (j.state === 'sent' ? '(waiting for output…)' : '(no output)');
+  if (j.output_from > 0) out.append(j.output);
+  else out.textContent = j.output || (j.state === 'sent' ? '(waiting for output…)' : '(no output)');
+  liveOffset = j.state === 'sent' ? j.output_offset : 0;
   if (follow && atEnd) out.scrollTop = out.scrollHeight;
   if (follow) return;
   d.classList.add('open'); d.setAttribute('aria-hidden', 'false');
@@ -594,6 +643,31 @@ async function loadSchedules() {
   if (location.hash === '#settings') renderScheduleForm();
 }
 
+// The host (prefix s) and container (prefix c) schedule forms have the same fields.
+const SCHED_FIELDS = { name: 'name', window_start: 'start', window_end: 'end', timezone: 'tz' };
+function fillSchedule(prefix, s) {
+  for (const [k, id] of Object.entries(SCHED_FIELDS)) document.getElementById(`${prefix}-${id}`).value = s[k];
+  document.getElementById(prefix + '-enabled').checked = s.enabled;
+  document.getElementById(prefix + '-blackout').value = (s.blackout_dates || []).join('\n');
+}
+function readSchedule(prefix) {
+  const body = {
+    enabled: document.getElementById(prefix + '-enabled').checked,
+    blackout_dates: document.getElementById(prefix + '-blackout').value.split(/[\s,]+/).filter(Boolean),
+  };
+  for (const [k, id] of Object.entries(SCHED_FIELDS)) body[k] = document.getElementById(`${prefix}-${id}`).value.trim();
+  return body;
+}
+// saveSchedule creates (id 0) or updates a schedule; it returns its id, or 0 on failure.
+async function saveSchedule(id, body) {
+  const res = id
+    ? await api(`/api/v1/schedules/${id}`, { method: 'PUT', body: JSON.stringify(body) })
+    : await api('/api/v1/schedules', { method: 'POST', body: JSON.stringify(body) });
+  toast(res.ok ? `Saved ${body.name}` : (await res.text()).trim());
+  if (!res.ok) return 0;
+  return id || (await res.json()).id;
+}
+
 // renderScheduleForm fills Settings with the schedule being edited.
 function renderScheduleForm() {
   if (editSchedule && !hostSchedules().some((s) => s.id === editSchedule)) editSchedule = 1;
@@ -603,12 +677,7 @@ function renderScheduleForm() {
   sel.value = String(editSchedule);
   const s = schedules.find((x) => x.id === editSchedule) ||
     { name: '', enabled: true, window_start: '22:00', window_end: '23:30', timezone: (schedules[0] || {}).timezone || 'Europe/Vienna', blackout_dates: [] };
-  document.getElementById('s-name').value = s.name;
-  document.getElementById('s-enabled').checked = s.enabled;
-  document.getElementById('s-start').value = s.window_start;
-  document.getElementById('s-end').value = s.window_end;
-  document.getElementById('s-tz').value = s.timezone;
-  document.getElementById('s-blackout').value = (s.blackout_dates || []).join('\n');
+  fillSchedule('s', s);
   const del = document.getElementById('s-delete');
   del.disabled = editSchedule === 1;
   document.getElementById('s-delete-why').textContent = editSchedule === 1 ? 'The default schedule cannot be deleted.' : '';
@@ -659,7 +728,7 @@ async function moveHost(members, i, dir) {
 
 function showTab() {
   const tab = (location.hash || '#fleet').slice(1);
-  for (const t of ['fleet', 'jobs', 'containers', 'settings']) {
+  for (const t of ['fleet', 'jobs', 'containers', 'settings', 'notifications']) {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
     const link = document.querySelector(`nav a[data-tab="${t}"]`);
     if (t === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
@@ -667,6 +736,7 @@ function showTab() {
   if (tab === 'jobs') loadJobs();
   if (tab === 'settings') loadSchedules();
   if (tab === 'containers') { renderContainers(); loadContainerOptions(); }
+  if (tab === 'notifications') loadNotifications();
 }
 
 document.getElementById('drawer-close').addEventListener('click', () => {
@@ -714,6 +784,7 @@ for (const b of document.querySelectorAll('[data-bulk]')) {
   b.addEventListener('click', async () => {
     const action = b.dataset.bulk;
     const targets = nodes.filter((n) => selected.has(n.id));
+    if (action === 'apply_updates' && !confirm(`Patch ${targets.length} host${targets.length === 1 ? '' : 's'} now, all at the same time? Hosts with auto-reboot may restart.`)) return;
     const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) })));
     const started = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
     const unknown = results.filter((r) => r.status === 'rejected').length;
@@ -727,8 +798,10 @@ document.getElementById('logout').addEventListener('click', async () => {
   location.href = '/login';
 });
 document.getElementById('run-window').addEventListener('click', async (e) => {
+  const pick = document.getElementById('run-schedule');
+  const id = pick.value;
+  if (!confirm(`Start the patch window for ${id ? '"' + pick.selectedOptions[0].textContent + '"' : 'all hosts'} now? Hosts are patched one after the other and may reboot.`)) return;
   e.currentTarget.disabled = true;
-  const id = document.getElementById('run-schedule').value;
   const res = await api('/api/v1/window/run' + (id ? `?schedule=${encodeURIComponent(id)}` : ''), { method: 'POST' });
   toast(res.ok ? 'Patch window started' : (await res.text()).trim());
   refresh();
@@ -752,20 +825,9 @@ document.getElementById('s-delete').addEventListener('click', async () => {
 });
 document.getElementById('settings-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const body = {
-    name: document.getElementById('s-name').value.trim(),
-    enabled: document.getElementById('s-enabled').checked,
-    window_start: document.getElementById('s-start').value,
-    window_end: document.getElementById('s-end').value,
-    timezone: document.getElementById('s-tz').value.trim(),
-    blackout_dates: document.getElementById('s-blackout').value.split(/[\s,]+/).filter(Boolean),
-  };
-  const res = editSchedule
-    ? await api(`/api/v1/schedules/${editSchedule}`, { method: 'PUT', body: JSON.stringify(body) })
-    : await api('/api/v1/schedules', { method: 'POST', body: JSON.stringify(body) });
-  toast(res.ok ? `Saved ${body.name}` : (await res.text()).trim());
-  if (!res.ok) return;
-  if (!editSchedule) editSchedule = (await res.json()).id;
+  const id = await saveSchedule(editSchedule, readSchedule('s'));
+  if (!id) return;
+  editSchedule = id;
   await loadSchedules();
   refresh();
 });
@@ -775,7 +837,8 @@ const CMODES = [['after_host', 'After host patch'], ['schedule', 'Own schedule']
 
 function renderContainers() {
   const tbody = document.getElementById('c-hosts');
-  if (tbody.contains(document.activeElement)) return; // do not re-render under the user's cursor
+  const refocus = keepFocus(tbody);
+  if (!refocus) return;
   const docker = nodes.filter(hasDocker);
   const csched = containerSchedules();
   const pending = docker.reduce((a, n) => a + Math.max(0, n.containers_pending), 0);
@@ -826,6 +889,7 @@ function renderContainers() {
         iconButton('logs', 'Job history', () => showLatestJob(n))))));
   }
   if (!docker.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No host reports Docker. Agents report it once they run this rpatch version.')));
+  refocus();
   renderCScheduleForm();
 }
 
@@ -842,12 +906,7 @@ function renderCScheduleForm(force) {
   sel.value = String(editCSched);
   const s = list.find((x) => x.id === editCSched) ||
     { name: '', enabled: true, window_start: '04:00', window_end: '05:00', timezone: (schedules[0] || {}).timezone || 'Europe/Vienna', blackout_dates: [] };
-  document.getElementById('c-name').value = s.name;
-  document.getElementById('c-enabled').checked = s.enabled;
-  document.getElementById('c-start').value = s.window_start;
-  document.getElementById('c-end').value = s.window_end;
-  document.getElementById('c-tz').value = s.timezone;
-  document.getElementById('c-blackout').value = (s.blackout_dates || []).join('\n');
+  fillSchedule('c', s);
   document.getElementById('c-delete').disabled = !editCSched;
 }
 
@@ -894,24 +953,43 @@ document.getElementById('c-delete').addEventListener('click', async () => {
 });
 document.getElementById('c-schedule-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const body = {
-    name: document.getElementById('c-name').value.trim(),
-    enabled: document.getElementById('c-enabled').checked,
-    window_start: document.getElementById('c-start').value,
-    window_end: document.getElementById('c-end').value,
-    timezone: document.getElementById('c-tz').value.trim(),
-    blackout_dates: document.getElementById('c-blackout').value.split(/[\s,]+/).filter(Boolean),
-  };
-  const res = editCSched
-    ? await api(`/api/v1/schedules/${editCSched}`, { method: 'PUT', body: JSON.stringify(body) })
-    : await api('/api/v1/schedules', { method: 'POST', body: JSON.stringify({ ...body, kind: 'containers' }) });
-  toast(res.ok ? `Saved ${body.name}` : (await res.text()).trim());
-  if (!res.ok) return;
-  if (!editCSched) editCSched = (await res.json()).id;
+  const id = await saveSchedule(editCSched, editCSched ? readSchedule('c') : { ...readSchedule('c'), kind: 'containers' });
+  if (!id) return;
+  editCSched = id;
   document.activeElement.blur();
   await loadSchedules();
   renderCScheduleForm(true);
   renderContainers();
+});
+
+// ---- Notifications ----------------------------------------------------
+const NOTIFY_FIELDS = { slack_url: 'n-slack', discord_url: 'n-discord', teams_url: 'n-teams', smtp_host: 'n-smtp-host', smtp_port: 'n-smtp-port', smtp_user: 'n-smtp-user', mail_from: 'n-from', mail_to: 'n-to' };
+async function loadNotifications() {
+  const fs = document.getElementById('n-fields');
+  const res = await api('/api/v1/notifications').catch(() => null);
+  if (!res || !res.ok) {
+    // Never let an empty form overwrite the stored settings.
+    fs.disabled = true;
+    document.getElementById('n-error').textContent = 'Could not load the notification settings. Open the tab again to retry.';
+    return;
+  }
+  document.getElementById('n-error').textContent = '';
+  const n = await res.json();
+  for (const [k, id] of Object.entries(NOTIFY_FIELDS)) document.getElementById(id).value = n[k] || '';
+  document.getElementById('n-enabled').checked = n.enabled;
+  const pass = document.getElementById('n-smtp-pass');
+  pass.value = '';
+  pass.placeholder = n.smtp_pass_set ? 'stored; leave empty to keep it' : '';
+  document.getElementById('n-state').textContent = n.enabled ? 'On' : 'Off';
+  fs.disabled = false;
+}
+document.getElementById('n-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = { enabled: document.getElementById('n-enabled').checked, smtp_pass: document.getElementById('n-smtp-pass').value };
+  for (const [k, id] of Object.entries(NOTIFY_FIELDS)) body[k] = document.getElementById(id).value.trim();
+  const res = await api('/api/v1/notifications', { method: 'PUT', body: JSON.stringify(body) });
+  toast(res.ok ? 'Notification settings saved' : (await res.text()).trim());
+  if (res.ok) loadNotifications();
 });
 
 window.addEventListener('hashchange', showTab);

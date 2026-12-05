@@ -65,7 +65,3 @@ func (m *ZypperManager) PreFlightCheck(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (m *ZypperManager) Cleanup(ctx context.Context) error {
-	return execCommandContext(ctx, "zypper", "clean", "-a").Run()
-}
