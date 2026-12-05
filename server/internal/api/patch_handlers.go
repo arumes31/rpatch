@@ -31,6 +31,7 @@ var (
 	windowStatus = patching.Default.Status
 	runNow       = patching.Default.RunNow
 	cancelQueued = patching.Default.CancelQueued
+	isPaused     = db.IsPaused
 )
 
 // NodeView is a node with its live state for the UI.
@@ -320,6 +321,9 @@ func HandleWindowRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
+	}
+	if paused, _ := isPaused(); paused {
+		queued = true // it waits for the resume
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"queued": queued})
 }
