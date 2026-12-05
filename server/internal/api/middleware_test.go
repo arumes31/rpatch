@@ -52,9 +52,9 @@ func TestSecurityHeaders(t *testing.T) {
 
 func TestBearerRequestsRateLimited(t *testing.T) {
 	t.Setenv("ADMIN_TOKEN", "secret-admin")
-	old := apiLimiter
-	apiLimiter = NewRateLimiter(1, time.Minute)
-	t.Cleanup(func() { apiLimiter = old })
+	old, oldBad := apiLimiter, badTokenLimiter
+	apiLimiter, badTokenLimiter = NewRateLimiter(1, time.Minute), NewRateLimiter(2, time.Minute)
+	t.Cleanup(func() { apiLimiter, badTokenLimiter = old, oldBad })
 	h := AuthMiddleware(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	do := func(token string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
@@ -72,6 +72,16 @@ func TestBearerRequestsRateLimited(t *testing.T) {
 	}
 	if rr := do("secret-admin"); rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") == "" {
 		t.Fatalf("over the limit: %d %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+	// Second wrong token fills the limit: after it even the right token is refused.
+	if rr := do("wrong"); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("second bad token: %d", rr.Code)
+	}
+	apiLimiter = NewRateLimiter(100, time.Minute)
+	for _, token := range []string{"wrong", "secret-admin"} {
+		if rr := do(token); rr.Code != http.StatusTooManyRequests {
+			t.Fatalf("%q after too many bad tokens: %d", token, rr.Code)
+		}
 	}
 }
 

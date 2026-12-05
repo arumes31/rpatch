@@ -25,7 +25,7 @@ import (
 
 // Actions an operator or the scheduler may start.
 var Actions = map[string]bool{"check_updates": true, "apply_updates": true, "reboot": true, "update_agent": true,
-	"check_containers": true, "update_containers": true}
+	"check_containers": true, "update_containers": true, "self_destruct": true}
 
 var (
 	ErrOffline = errors.New("node is offline")
@@ -85,6 +85,19 @@ func slowPatchAfter(nodeID string) time.Duration {
 
 // Dispatch records a job and sends it to the node.
 func Dispatch(nodeID, action, trigger string) (string, error) {
+	return dispatch(nodeID, action, trigger, "")
+}
+
+// DispatchContainer starts update_containers on a node for one container
+// ("Update now"); name must match db.ValidContainerName.
+func DispatchContainer(nodeID, name, trigger string) (string, error) {
+	if !db.ValidContainerName.MatchString(name) {
+		return "", fmt.Errorf("invalid container name %q", name)
+	}
+	return dispatch(nodeID, "update_containers", trigger, name)
+}
+
+func dispatch(nodeID, action, trigger, only string) (string, error) {
 	if !Actions[action] {
 		return "", fmt.Errorf("unknown action %q", action)
 	}
@@ -105,7 +118,7 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 		if !node.HasDocker() {
 			return "", ErrNoDocker
 		}
-		if cmd.Packages, err = containerOptions(); err != nil {
+		if cmd.Packages, err = containerOptions(nodeID, only); err != nil {
 			return "", err
 		}
 	}
@@ -324,21 +337,36 @@ func containersPending(r Result) int {
 	return -1
 }
 
-// containerOptions encodes the container settings as "key=value" entries
-// for the signed Packages field of a container command (see the agent's
-// containers.ParseOptions).
-func containerOptions() ([]string, error) {
+// containerOptions encodes the container settings, the node's excluded
+// containers and the container to update alone (only, may be "") as
+// "key=value" entries for the signed Packages field of a container command
+// (see the agent's containers.ParseOptions). Older agents ignore keep=,
+// exclude= and only= and use cleanup=. Names are validated when stored, and
+// again by the agent.
+func containerOptions(nodeID, only string) ([]string, error) {
 	c, err := db.GetContainerSettings()
 	if err != nil {
 		return nil, err
 	}
-	return []string{
-		"cleanup=" + strconv.FormatBool(c.Cleanup),
+	excl, err := db.ContainerExclusions(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	opts := []string{
+		"cleanup=" + strconv.FormatBool(c.KeepImages <= 1),
+		"keep=" + strconv.Itoa(c.KeepImages),
 		"include_stopped=" + strconv.FormatBool(c.IncludeStopped),
 		"revive_stopped=" + strconv.FormatBool(c.ReviveStopped),
 		"label_enable=" + strconv.FormatBool(c.LabelEnable),
 		"stop_timeout=" + strconv.Itoa(c.StopTimeout),
-	}, nil
+	}
+	for _, name := range excl[nodeID] {
+		opts = append(opts, "exclude="+name)
+	}
+	if only != "" {
+		opts = append(opts, "only="+only)
+	}
+	return opts, nil
 }
 
 const (

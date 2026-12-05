@@ -19,11 +19,23 @@ var ContainerModes = map[string]bool{"after_host": true, "schedule": true, "chec
 
 // ContainerSettings are the Watchtower-style options of container updates.
 type ContainerSettings struct {
-	Cleanup        bool `json:"cleanup"`
+	// KeepImages is how many images an update replaced are kept per image (0-5).
+	KeepImages     int  `json:"keep_images"`
 	IncludeStopped bool `json:"include_stopped"`
 	ReviveStopped  bool `json:"revive_stopped"`
 	LabelEnable    bool `json:"label_enable"`
 	StopTimeout    int  `json:"stop_timeout"` // seconds
+	// Cleanup is the option of older versions (and version 1 exports): it is
+	// only read, and replaces KeepImages (true: 1, false: 5). See Normalize.
+	Cleanup *bool `json:"cleanup,omitempty"`
+}
+
+// Normalize turns the legacy cleanup option into KeepImages.
+func (c *ContainerSettings) Normalize() {
+	if c.Cleanup != nil {
+		c.KeepImages = map[bool]int{true: 1, false: 5}[*c.Cleanup]
+		c.Cleanup = nil
+	}
 }
 
 // GetContainerSettings returns the container update options.
@@ -32,8 +44,8 @@ func GetContainerSettings() (ContainerSettings, error) {
 	if DB == nil {
 		return c, errNoDB
 	}
-	err := DB.QueryRow(`SELECT container_cleanup, container_include_stopped, container_revive_stopped, container_label_enable,
-		container_stop_timeout FROM settings WHERE id = 1`).Scan(&c.Cleanup, &c.IncludeStopped, &c.ReviveStopped, &c.LabelEnable, &c.StopTimeout)
+	err := DB.QueryRow(`SELECT container_keep_images, container_include_stopped, container_revive_stopped, container_label_enable,
+		container_stop_timeout FROM settings WHERE id = 1`).Scan(&c.KeepImages, &c.IncludeStopped, &c.ReviveStopped, &c.LabelEnable, &c.StopTimeout)
 	return c, err
 }
 
@@ -42,8 +54,8 @@ func SaveContainerSettings(c ContainerSettings) error {
 	if DB == nil {
 		return errNoDB
 	}
-	_, err := DB.Exec(`UPDATE settings SET container_cleanup = $1, container_include_stopped = $2, container_revive_stopped = $3,
-		container_label_enable = $4, container_stop_timeout = $5 WHERE id = 1`, c.Cleanup, c.IncludeStopped, c.ReviveStopped, c.LabelEnable, c.StopTimeout)
+	_, err := DB.Exec(`UPDATE settings SET container_keep_images = $1, container_include_stopped = $2, container_revive_stopped = $3,
+		container_label_enable = $4, container_stop_timeout = $5 WHERE id = 1`, c.KeepImages, c.IncludeStopped, c.ReviveStopped, c.LabelEnable, c.StopTimeout)
 	return err
 }
 

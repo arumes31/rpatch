@@ -531,7 +531,9 @@ fails.
 
 Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN`.
 Bearer requests are limited to 120 per minute per client IP (`429` with
-`Retry-After`); the dashboard's session requests are not limited.
+`Retry-After`); the dashboard's session requests are not limited. After 10 wrong
+tokens within a minute, every Bearer request from that IP gets `429` until
+the minute is over, a correct token included.
 
 | Method and path | Purpose |
 | :--- | :--- |

@@ -94,8 +94,12 @@ func validateConfig(c *db.Config) string {
 			return fmt.Sprintf("host %q: container_schedule must name a container schedule of the file", h.ID)
 		}
 	}
+	c.Containers.Normalize() // version 1 files of older servers have cleanup
 	if c.Containers.StopTimeout < 1 || c.Containers.StopTimeout > 3600 {
 		return "containers: stop_timeout must be 1 to 3600 seconds"
+	}
+	if c.Containers.KeepImages < 0 || c.Containers.KeepImages > 5 {
+		return "containers: keep_images must be 0 to 5"
 	}
 	if !validHHMM(c.DailyCheck.Time) {
 		return "daily_check: time must be HH:MM"

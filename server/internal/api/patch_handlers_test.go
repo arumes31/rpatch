@@ -16,8 +16,9 @@ import (
 
 func stubFleet(t *testing.T, nodes []db.Node, online map[string]bool, open map[string]db.Job) {
 	t.Helper()
-	oldList, oldOnline, oldOpen := listNodes, isOnline, listOpenJobs
-	t.Cleanup(func() { listNodes, isOnline, listOpenJobs = oldList, oldOnline, oldOpen })
+	oldList, oldOnline, oldOpen, oldExcl := listNodes, isOnline, listOpenJobs, containerExclusions
+	t.Cleanup(func() { listNodes, isOnline, listOpenJobs, containerExclusions = oldList, oldOnline, oldOpen, oldExcl })
+	containerExclusions = func(string) (map[string][]string, error) { return map[string][]string{"b": {"db"}}, nil }
 	listNodes = func() ([]db.Node, error) { return nodes, nil }
 	isOnline = func(id string) bool { return online[id] }
 	listOpenJobs = func() (map[string]db.Job, error) { return open, nil }
@@ -39,6 +40,9 @@ func TestHandleNodesStatus(t *testing.T) {
 	var got []NodeView
 	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
+	}
+	if got[1].ContainerExclusions[0] != "db" || got[0].ContainerExclusions == nil {
+		t.Errorf("exclusions: %v %v", got[0].ContainerExclusions, got[1].ContainerExclusions)
 	}
 	want := []string{"up to date", "updates", "reboot required", "offline", "patching", "unknown"}
 	for i, w := range want {
@@ -106,8 +110,11 @@ func TestHandleNodeAction(t *testing.T) {
 	if c := do("n1", `{"action":"apply_updates"}`); c != http.StatusAccepted || gotNode != "n1" || gotAction != "apply_updates" {
 		t.Errorf("patch: %d %s %s", c, gotNode, gotAction)
 	}
-	if c := do("n1", `{"action":"self_destruct"}`); c != http.StatusBadRequest {
-		t.Errorf("non-operator action must be rejected, got %d", c)
+	if c := do("n1", `{"action":"bogus"}`); c != http.StatusBadRequest {
+		t.Errorf("unknown action must be rejected, got %d", c)
+	}
+	if c := do("n1", `{"action":"self_destruct"}`); c != http.StatusAccepted || gotAction != "self_destruct" {
+		t.Errorf("uninstall: %d", c)
 	}
 	if c := do("off", `{"action":"reboot"}`); c != http.StatusConflict {
 		t.Errorf("offline: %d", c)

@@ -148,9 +148,10 @@ func ImportConfig(c Config) (int, error) {
 		hosts += int(n)
 	}
 	cs := c.Containers
-	if _, err := tx.Exec(`UPDATE settings SET container_cleanup = $1, container_include_stopped = $2, container_revive_stopped = $3,
+	cs.Normalize() // a version 1 file has cleanup instead of keep_images
+	if _, err := tx.Exec(`UPDATE settings SET container_keep_images = $1, container_include_stopped = $2, container_revive_stopped = $3,
 		container_label_enable = $4, container_stop_timeout = $5, daily_check = $6, daily_check_time = $7::time WHERE id = 1`,
-		cs.Cleanup, cs.IncludeStopped, cs.ReviveStopped, cs.LabelEnable, cs.StopTimeout, c.DailyCheck.Enabled, c.DailyCheck.Time); err != nil {
+		cs.KeepImages, cs.IncludeStopped, cs.ReviveStopped, cs.LabelEnable, cs.StopTimeout, c.DailyCheck.Enabled, c.DailyCheck.Time); err != nil {
 		return 0, err
 	}
 	data, err := json.Marshal(c.Notifications) // #nosec G117 -- the SMTP password is configuration the server must keep.

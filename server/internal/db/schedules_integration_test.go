@@ -130,7 +130,7 @@ func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
 	}
 
 	c, err := GetContainerSettings()
-	if err != nil || !c.Cleanup || !c.IncludeStopped || c.ReviveStopped || c.LabelEnable || c.StopTimeout != 300 {
+	if err != nil || c.KeepImages != 1 || !c.IncludeStopped || c.ReviveStopped || c.LabelEnable || c.StopTimeout != 300 {
 		t.Fatalf("container defaults: %+v %v", c, err)
 	}
 	c.LabelEnable, c.StopTimeout = true, 60

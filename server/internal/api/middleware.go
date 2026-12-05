@@ -22,7 +22,15 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, "Unauthorized - Server Configuration Error", http.StatusUnauthorized)
 				return
 			}
+			// After too many wrong tokens every Bearer request of that IP is
+			// refused, a right token included: guessing learns nothing.
+			ip := clientIP(r)
+			if badTokenLimiter.full(ip) {
+				tooManyRequests(w)
+				return
+			}
 			if !validAdminToken(strings.TrimPrefix(authHeader, "Bearer ")) {
+				badTokenLimiter.allow(ip)
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -77,6 +85,9 @@ type rateWindow struct {
 // apiLimiter limits requests authenticated by the admin Bearer token.
 var apiLimiter = NewRateLimiter(120, time.Minute)
 
+// badTokenLimiter counts rejected Bearer tokens per client IP.
+var badTokenLimiter = NewRateLimiter(10, time.Minute)
+
 // NewRateLimiter allows limit requests per client IP within each window.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	return &RateLimiter{limit: limit, window: window, clients: make(map[string]*rateWindow)}
@@ -106,12 +117,24 @@ func (rl *RateLimiter) allow(ip string) bool {
 	return true
 }
 
+// full reports whether ip used up its limit, without counting a request.
+func (rl *RateLimiter) full(ip string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	w, ok := rl.clients[ip]
+	return ok && time.Since(w.start) < rl.window && w.count >= rl.limit
+}
+
+func tooManyRequests(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "Too many requests", http.StatusTooManyRequests)
+}
+
 // Middleware rejects requests above the limit with 429.
 func (rl *RateLimiter) Middleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !rl.allow(clientIP(r)) {
-			w.Header().Set("Retry-After", "60")
-			http.Error(w, "Too many requests", http.StatusTooManyRequests)
+			tooManyRequests(w)
 			return
 		}
 		next.ServeHTTP(w, r)

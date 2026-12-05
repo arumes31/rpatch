@@ -399,7 +399,7 @@ func GetJob(id string) (Job, error) {
 	}
 	var j Job
 	var errText, output sql.NullString
-	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(n.hostname,''), j.action, j.state, j.trigger, j.error, j.output,
+	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(n.hostname, j.hostname, ''), j.action, j.state, j.trigger, j.error, j.output,
 			j.reboot_needed, j.containers_updated, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id WHERE j.id = $1`, id).
 		Scan(&j.ID, &j.NodeID, &j.Hostname, &j.Action, &j.State, &j.Trigger, &errText, &output, &j.RebootNeeded, &j.ContainersUpdated, &j.CreatedAt, &j.FinishedAt)
@@ -413,7 +413,7 @@ func ListJobs(nodeID string, limit int) ([]Job, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
-	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(n.hostname,''), j.action, j.state, j.trigger, COALESCE(j.error,''),
+	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(n.hostname, j.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
 			j.reboot_needed, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id
 		WHERE ($1::varchar = '' OR j.node_id = $1::varchar) ORDER BY j.created_at DESC LIMIT $2`, nodeID, limit)
@@ -480,7 +480,7 @@ func ExpireJobs() ([]Job, error) {
 		WHERE (state IN ('sent','rebooting') AND action = 'reboot' AND created_at < CURRENT_TIMESTAMP - INTERVAL '20 minutes')
 		   OR (state = 'sent' AND action = 'update_containers' AND created_at < CURRENT_TIMESTAMP - INTERVAL '190 minutes')
 		   OR (state = 'sent' AND action NOT IN ('reboot', 'update_containers') AND created_at < CURRENT_TIMESTAMP - INTERVAL '2 hours')
-		RETURNING id, node_id, action, COALESCE((SELECT hostname FROM nodes WHERE mac_address = j.node_id), '')`)
+		RETURNING id, node_id, action, COALESCE((SELECT hostname FROM nodes WHERE mac_address = j.node_id), j.hostname, '')`)
 	if err != nil {
 		return nil, err
 	}

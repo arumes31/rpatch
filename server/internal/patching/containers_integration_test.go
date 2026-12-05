@@ -297,3 +297,28 @@ func TestStartedWorkFinishesAfterTheWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestContainerOptionsCarryExclusionsAndOnly(t *testing.T) {
+	testDB(t)
+	enroll(t, "d1", "docker-1", "boot", 10)
+	withDocker(t, "d1")
+	if err := db.SetContainerExcluded("d1", "db", true); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeFleet{online: map[string]bool{"d1": true}}
+	sent := make(chan []string, 1)
+	f.respond = func(node string, cmd models.CommandPayload) {
+		sent <- cmd.Packages
+		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1})
+	}
+	installFake(t, f)
+	if _, err := DispatchContainer("d1", "web", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if s := strings.Join(<-sent, ","); s != "cleanup=true,keep=1,include_stopped=true,revive_stopped=false,label_enable=false,stop_timeout=300,exclude=db,only=web" {
+		t.Fatalf("options: %s", s)
+	}
+	if _, err := DispatchContainer("d1", "a=b", "manual"); err == nil {
+		t.Fatal("invalid name dispatched")
+	}
+}

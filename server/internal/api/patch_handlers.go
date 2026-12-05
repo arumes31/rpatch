@@ -32,6 +32,16 @@ var (
 	runNow       = patching.Default.RunNow
 	cancelQueued = patching.Default.CancelQueued
 	isPaused     = db.IsPaused
+	// Containers and node deletion.
+	containerExclusions  = db.ContainerExclusions
+	setContainerExcluded = db.SetContainerExcluded
+	dispatchContainer    = patching.DispatchContainer
+	getNode              = db.GetNode
+	openJob              = db.OpenJob
+	revokeEnrollment     = db.RevokeEnrollment
+	disconnectNode       = fleet.Registry.Disconnect
+	markNodeOffline      = db.MarkNodeOffline
+	deleteNode           = db.DeleteNode
 )
 
 // NodeView is a node with its live state for the UI.
@@ -40,6 +50,8 @@ type NodeView struct {
 	Online bool   `json:"online"`
 	Status string `json:"status"`
 	JobID  string `json:"job_id,omitempty"`
+	// ContainerExclusions names the containers excluded in rpatch.
+	ContainerExclusions []string `json:"container_exclusions"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -64,9 +76,16 @@ func nodeViewsOf(nodes []db.Node) ([]NodeView, error) {
 	if err != nil {
 		return nil, err
 	}
+	excl, err := containerExclusions("")
+	if err != nil {
+		return nil, err
+	}
 	out := make([]NodeView, 0, len(nodes))
 	for _, n := range nodes {
-		v := NodeView{Node: n, Online: isOnline(n.ID)}
+		v := NodeView{Node: n, Online: isOnline(n.ID), ContainerExclusions: excl[n.ID]}
+		if v.ContainerExclusions == nil {
+			v.ContainerExclusions = []string{}
+		}
 		if j, ok := open[n.ID]; ok {
 			v.JobID = j.ID
 			// A rebooting node is expected to be offline; other jobs of an
@@ -181,11 +200,16 @@ func HandleNodeAction(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || !patching.Actions[req.Action] {
-		http.Error(w, "action must be check_updates, apply_updates, reboot, update_agent, check_containers or update_containers", http.StatusBadRequest)
+		http.Error(w, "action must be check_updates, apply_updates, reboot, update_agent, check_containers, update_containers or self_destruct", http.StatusBadRequest)
 		return
 	}
 	setAuditDetail(r, req.Action) // one of patching.Actions
 	id, err := dispatch(r.PathValue("id"), req.Action, "manual")
+	writeDispatch(w, id, err)
+}
+
+// writeDispatch answers a request that started a job.
+func writeDispatch(w http.ResponseWriter, id string, err error) {
 	switch {
 	case errors.Is(err, patching.ErrOffline):
 		http.Error(w, "Node is offline", http.StatusConflict)

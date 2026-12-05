@@ -21,7 +21,8 @@ func TestConfigImport(t *testing.T) {
 	sch := `{"name":"Default","kind":"hosts","window_start":"22:00","window_end":"23:00","timezone":"UTC","enabled":true},
 		{"name":"Ring 2","kind":"hosts","window_start":"23:00","window_end":"23:30","timezone":"UTC","after":"Default"},
 		{"name":"Boxes","kind":"containers","window_start":"01:00","window_end":"02:00","timezone":"UTC"}`
-	rest := `"containers":{"stop_timeout":300},"daily_check":{"enabled":true,"time":"12:00"},"notifications":{"enabled":true,"slack_url":"https://evil.example.com/x"}`
+	// A version 1 file of an older server has cleanup instead of keep_images.
+	rest := `"containers":{"stop_timeout":300,"cleanup":false},"daily_check":{"enabled":true,"time":"12:00"},"notifications":{"enabled":true,"slack_url":"https://evil.example.com/x"}`
 	body := func(version, schedules, hosts string) string {
 		return `{"version":` + version + `,"schedules":[` + schedules + `],"hosts":[` + hosts + `],` + rest + `}`
 	}
@@ -33,6 +34,9 @@ func TestConfigImport(t *testing.T) {
 	host := `{"id":"n1","schedule":"Ring 2","slot":10,"container_mode":"schedule","container_schedule":"Boxes"}`
 	if rr := do(body("1", sch, host)); rr.Code != http.StatusOK || got == nil {
 		t.Fatalf("valid import: %d %s", rr.Code, rr.Body)
+	}
+	if got.Containers.KeepImages != 5 || got.Containers.Cleanup != nil {
+		t.Fatalf("legacy cleanup=false must become keep 5: %+v", got.Containers)
 	}
 	if got.Notifications.SlackURL != "https://hooks.example.com/secret" || got.Notifications.SMTPPass != "pw" || !got.Notifications.Enabled {
 		t.Fatalf("secrets must be kept: %+v", got.Notifications)
@@ -48,6 +52,7 @@ func TestConfigImport(t *testing.T) {
 		"container ring": body("1", sch+`,{"name":"C2","kind":"containers","window_start":"01:00","window_end":"02:00","timezone":"UTC","after":"Boxes"}`, ""),
 		"duplicate host": body("1", sch, `{"id":"n1","schedule":"Default","container_mode":"off"},{"id":"n1","schedule":"Default","container_mode":"off"}`),
 		"not json":       `{`,
+		"keep images":    strings.Replace(body("1", sch, ""), `"cleanup":false`, `"keep_images":9`, 1),
 		"too large":      `{"version":1,"schedules":[` + strings.Repeat(" ", maxImport) + `]}`,
 	} {
 		got = nil

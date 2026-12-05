@@ -265,8 +265,9 @@ func HandleScheduleOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleContainerSettings reads (GET) or stores (PUT) the container update
-// options: cleanup, include_stopped, revive_stopped, label_enable and
-// stop_timeout (seconds, 1-3600).
+// options: keep_images (0-5; the legacy cleanup is still accepted),
+// include_stopped, revive_stopped, label_enable and stop_timeout (seconds,
+// 1-3600).
 func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		c, err := getContainerSettings()
@@ -277,9 +278,11 @@ func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, c)
 		return
 	}
-	var c db.ContainerSettings
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&c); err != nil || c.StopTimeout < 1 || c.StopTimeout > 3600 {
-		http.Error(w, "stop_timeout must be 1 to 3600 seconds", http.StatusBadRequest)
+	c := db.ContainerSettings{KeepImages: 1}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&c)
+	c.Normalize()
+	if err != nil || c.StopTimeout < 1 || c.StopTimeout > 3600 || c.KeepImages < 0 || c.KeepImages > 5 {
+		http.Error(w, "stop_timeout must be 1 to 3600 seconds and keep_images 0 to 5", http.StatusBadRequest)
 		return
 	}
 	if err := saveContainerSettings(c); err != nil {
