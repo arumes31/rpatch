@@ -456,11 +456,14 @@ fails.
 ## Admin API
 
 Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN`.
+Bearer requests are limited to 120 per minute per client IP (`429` with
+`Retry-After`); the dashboard's session requests are not limited.
 
 | Method and path | Purpose |
 | :--- | :--- |
 | `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics |
 | `GET /api/v1/stats` | Fleet totals |
+| `GET /api/v1/overview` | `{"nodes","stats","window","schedules"}`: the bodies of `/nodes`, `/stats`, `/window` and `/schedules` in one response |
 | `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"}` |
 | `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; only the fields in the body change, and a request changes all of them or none. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
 | `POST /api/v1/nodes/revoke` | `{"id":"<node id>"}` releases a host's enrollment (`mac` is the older name of the field) |

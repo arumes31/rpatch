@@ -40,7 +40,7 @@ func containerFleet(t *testing.T, online ...string) *fakeFleet {
 
 func withDocker(t *testing.T, id string) {
 	t.Helper()
-	if err := db.SaveMetrics(id, []byte(`{"docker":{"containers":5,"running":5}}`)); err != nil {
+	if _, err := db.DB.Exec(`UPDATE nodes SET metrics = '{"docker":{"containers":5,"running":5}}' WHERE mac_address = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 }

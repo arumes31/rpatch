@@ -1,6 +1,8 @@
 package api
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,5 +44,65 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 	if rr.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Error("missing nosniff")
+	}
+}
+
+func TestBearerRequestsRateLimited(t *testing.T) {
+	t.Setenv("ADMIN_TOKEN", "secret-admin")
+	old := apiLimiter
+	apiLimiter = NewRateLimiter(1, time.Minute)
+	t.Cleanup(func() { apiLimiter = old })
+	h := AuthMiddleware(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	do := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+		req.RemoteAddr = "192.0.2.20:1234"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rr := httptest.NewRecorder()
+		h(rr, req)
+		return rr
+	}
+	if rr := do("wrong"); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("bad token: %d", rr.Code)
+	}
+	if rr := do("secret-admin"); rr.Code != http.StatusOK {
+		t.Fatalf("first request (a rejected token must not count): %d", rr.Code)
+	}
+	if rr := do("secret-admin"); rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("over the limit: %d %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+}
+
+func TestGzip(t *testing.T) {
+	body := strings.Repeat("hello rpatch ", 100)
+	h := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pre" {
+			w.Header().Set("Content-Encoding", "br")
+		}
+		_, _ = io.WriteString(w, body)
+		w.(http.Flusher).Flush()
+	}))
+	get := func(path, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Accept-Encoding", accept)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	rr := get("/api/v1/nodes", "gzip, deflate")
+	if rr.Header().Get("Content-Encoding") != "gzip" || rr.Header().Get("Vary") != "Accept-Encoding" || !strings.HasPrefix(rr.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("headers: %v", rr.Header())
+	}
+	zr, err := gzip.NewReader(rr.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := io.ReadAll(zr); string(got) != body {
+		t.Fatalf("body: %q", got)
+	}
+	for _, tc := range []struct{ path, accept string }{{"/api/v1/nodes", ""}, {"/ws", "gzip"}, {"/download/rpatch-agent", "gzip"}, {"/pre", "gzip"}} {
+		rr := get(tc.path, tc.accept)
+		if rr.Header().Get("Content-Encoding") == "gzip" || rr.Body.String() != body {
+			t.Errorf("%s (Accept-Encoding %q) was compressed", tc.path, tc.accept)
+		}
 	}
 }

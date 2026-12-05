@@ -16,19 +16,11 @@ import (
 
 func stubFleet(t *testing.T, nodes []db.Node, online map[string]bool, open map[string]db.Job) {
 	t.Helper()
-	oldList, oldOnline, oldOpen, oldGet := listNodes, isOnline, openJob, getJob
-	t.Cleanup(func() { listNodes, isOnline, openJob, getJob = oldList, oldOnline, oldOpen, oldGet })
+	oldList, oldOnline, oldOpen := listNodes, isOnline, listOpenJobs
+	t.Cleanup(func() { listNodes, isOnline, listOpenJobs = oldList, oldOnline, oldOpen })
 	listNodes = func() ([]db.Node, error) { return nodes, nil }
 	isOnline = func(id string) bool { return online[id] }
-	openJob = func(id string) (string, error) { return open[id].ID, nil }
-	getJob = func(id string) (db.Job, error) {
-		for _, j := range open {
-			if j.ID == id {
-				return j, nil
-			}
-		}
-		return db.Job{}, nil
-	}
+	listOpenJobs = func() (map[string]db.Job, error) { return open, nil }
 }
 
 func TestHandleNodesStatus(t *testing.T) {
@@ -61,6 +53,32 @@ func TestHandleNodesStatus(t *testing.T) {
 	_ = json.Unmarshal(rr.Body.Bytes(), &st)
 	if st["total"] != 6 || st["online"] != 5 || st["with_updates"] != 2 || st["pending_updates"] != 6 || st["reboot_required"] != 1 {
 		t.Errorf("stats %v", st)
+	}
+
+	oldSch, oldWin := listSchedules, windowStatus
+	t.Cleanup(func() { listSchedules, windowStatus = oldSch, oldWin })
+	listSchedules = func() ([]db.Schedule, error) { return []db.Schedule{{ID: 1, Name: "Default"}}, nil }
+	windowStatus = func() patching.Status { return patching.Status{Running: true} }
+	rr = httptest.NewRecorder()
+	HandleOverview(rr, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	var ov struct {
+		Nodes     []NodeView      `json:"nodes"`
+		Stats     map[string]any  `json:"stats"`
+		Window    patching.Status `json:"window"`
+		Schedules []ScheduleView  `json:"schedules"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &ov); err != nil || rr.Code != http.StatusOK {
+		t.Fatalf("overview: %d %v", rr.Code, err)
+	}
+	if len(ov.Nodes) != 6 || ov.Nodes[4].Status != "patching" || ov.Stats["total"] != float64(6) || !ov.Window.Running ||
+		len(ov.Schedules) != 1 || ov.Schedules[0].Hosts != 0 {
+		t.Errorf("overview: %+v", ov)
+	}
+	listSchedules = func() ([]db.Schedule, error) { return nil, sql.ErrConnDone }
+	rr = httptest.NewRecorder()
+	HandleOverview(rr, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("overview with failing schedules: %d", rr.Code)
 	}
 }
 

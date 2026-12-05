@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -66,7 +69,7 @@ func main() {
 	// WebSocket handler manages its own read deadline.
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           api.SecurityHeaders(mux),
+		Handler:           api.SecurityHeaders(api.Gzip(mux)),
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -164,6 +167,33 @@ func servePage(name string) http.HandlerFunc {
 	}
 }
 
+// assetHandler serves the embedded assets with an ETag (a hash of the
+// content, computed once) and Cache-Control: no-cache, so browsers revalidate
+// and get 304 Not Modified until a new build changes the file.
+func assetHandler() http.Handler {
+	etags := map[string]string{}
+	_ = fs.WalkDir(static.FS, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := static.FS.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		etags["/"+name] = `"` + hex.EncodeToString(sum[:16]) + `"`
+		return nil
+	})
+	files := http.FileServer(http.FS(static.FS))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tag, ok := etags[r.URL.Path]; ok {
+			w.Header().Set("ETag", tag) // http.ServeContent answers If-None-Match with 304
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		files.ServeHTTP(w, r)
+	})
+}
+
 // newMux registers every route; admin routes are wrapped in their auth checks.
 func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -172,8 +202,9 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("/health", handleHealth)
 
 	// Pages reference /assets/... and /favicon.png at the root.
-	mux.Handle("/assets/", http.FileServer(http.FS(static.FS)))
-	mux.Handle("/favicon.png", http.FileServer(http.FS(static.FS)))
+	assets := assetHandler()
+	mux.Handle("/assets/", assets)
+	mux.Handle("/favicon.png", assets)
 
 	// Dashboard UI
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +221,7 @@ func newMux() *http.ServeMux {
 	// API v1
 	mux.HandleFunc("/api/v1/nodes", api.AuthMiddleware(api.HandleNodes))
 	mux.HandleFunc("/api/v1/stats", api.AuthMiddleware(api.HandleStats))
+	mux.HandleFunc("GET /api/v1/overview", api.AuthMiddleware(api.HandleOverview))
 	mux.HandleFunc("/api/v1/setup", api.HandleSetupRoute)
 	mux.HandleFunc("/api/v1/setup/token", api.AuthMiddleware(api.HandleSetupToken))
 	mux.HandleFunc("/api/v1/nodes/revoke", api.AuthMiddleware(api.HandleRevokeEnrollment))

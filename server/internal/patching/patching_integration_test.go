@@ -92,7 +92,7 @@ func enroll(t *testing.T, id, host, boot string, slot int) {
 	if err := db.EnrollNode(id, "nonce-"+id, time.Now().Add(10*time.Minute), "tok-"+id, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateHeartbeat(id, host, "linux", "Debian", "6.1", boot, "test", false); err != nil {
+	if _, err := db.UpdateHeartbeat(id, host, "linux", "Debian", "6.1", boot, "test", false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.PatchNode(id, db.NodePatch{Slot: &slot}); err != nil {
@@ -139,8 +139,7 @@ func TestWindowPatchesRebootsAndSkips(t *testing.T) {
 		case "reboot":
 			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, RebootNeeded: true, Pending: -1})
 			// came back with a new boot ID (what the WebSocket handler does per heartbeat)
-			HandleHeartbeat(node, "boot-a2")
-			_ = db.UpdateHeartbeat(node, "alpha", "linux", "Debian", "6.2", "boot-a2", "test", false)
+			HandleHeartbeat(node, models.HeartbeatPayload{Hostname: "alpha", OS: "linux", OSVersion: "Debian", Kernel: "6.2", BootID: "boot-a2", AgentVersion: "test"})
 		}
 	}
 	installFake(t, f)
@@ -225,6 +224,56 @@ func TestDispatchBusyAndWaitTimeout(t *testing.T) {
 	}
 	if j, _ := db.GetJob(id); j.State != "failed" {
 		t.Fatalf("foreign result changed the job: %+v", j)
+	}
+	if n := watchCount(); n != 0 {
+		t.Fatalf("%d job watches left after a timeout", n)
+	}
+}
+
+func watchCount() int {
+	jobWatchMu.Lock()
+	defer jobWatchMu.Unlock()
+	return len(jobWatches)
+}
+
+// Wait is woken by the result instead of its slow safety poll, for every
+// goroutine waiting for the job.
+func TestWaitWokenByResult(t *testing.T) {
+	testDB(t)
+	enroll(t, "n1", "host", "boot", 1)
+	f := &fakeFleet{online: map[string]bool{"n1": true}}
+	installFake(t, f)
+	old := waitPoll
+	waitPoll = time.Hour
+	t.Cleanup(func() { waitPoll = old })
+
+	id, err := Dispatch("n1", "check_updates", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan db.Job, 2)
+	for range 2 {
+		go func() { j, _ := Wait(context.Background(), id, time.Hour); results <- j }()
+	}
+	for watchCount() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // let both waiters block
+	if !HandleResult("n1", Result{JobID: id, Action: "check_updates", Success: true, Pending: 0}) {
+		t.Fatal("result not stored")
+	}
+	for range 2 {
+		select {
+		case j := <-results:
+			if j.State != "ok" {
+				t.Fatalf("job: %+v", j)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Wait was not woken by the result")
+		}
+	}
+	if n := watchCount(); n != 0 {
+		t.Fatalf("%d job watches left", n)
 	}
 }
 
@@ -420,7 +469,7 @@ func TestAgentRollout(t *testing.T) {
 	f.respond = func(node string, cmd models.CommandPayload) {
 		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
 		if node != "r2" { // r2 never comes back with the new version
-			_ = db.UpdateHeartbeat(node, node, "linux", "Debian", "6.1", "boot", "v2", false)
+			_, _ = db.UpdateHeartbeat(node, node, "linux", "Debian", "6.1", "boot", "v2", false, nil)
 		}
 	}
 	installFake(t, f)

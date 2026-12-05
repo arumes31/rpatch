@@ -20,7 +20,7 @@ import (
 // Test seams.
 var (
 	listNodes    = db.ListNodes
-	openJob      = db.OpenJob
+	listOpenJobs = db.ListOpenJobs
 	getJob       = db.GetJob
 	listJobs     = db.ListJobs
 	isOnline     = fleet.Registry.IsOnline
@@ -28,6 +28,7 @@ var (
 	patchNode    = db.PatchNode
 	setPaused    = db.SetPaused
 	startRollout = patching.StartAgentUpdate
+	windowStatus = patching.Default.Status
 )
 
 // NodeView is a node with its live state for the UI.
@@ -51,14 +52,23 @@ func nodeViews() ([]NodeView, error) {
 	if err != nil {
 		return nil, err
 	}
+	return nodeViewsOf(nodes)
+}
+
+// nodeViewsOf adds the live state to nodes, with one query for all open jobs.
+func nodeViewsOf(nodes []db.Node) ([]NodeView, error) {
+	open, err := listOpenJobs()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]NodeView, 0, len(nodes))
 	for _, n := range nodes {
 		v := NodeView{Node: n, Online: isOnline(n.ID)}
-		if id, err := openJob(n.ID); err == nil && id != "" {
-			v.JobID = id
+		if j, ok := open[n.ID]; ok {
+			v.JobID = j.ID
 			// A rebooting node is expected to be offline; other jobs of an
 			// offline node only finish when it returns.
-			if j, err := getJob(id); err == nil && (v.Online || j.Action == "reboot") {
+			if v.Online || j.Action == "reboot" {
 				v.Status = map[string]string{"apply_updates": "patching", "check_updates": "checking", "reboot": "rebooting",
 					"check_containers": "checking containers", "update_containers": "updating containers"}[j.Action]
 			}
@@ -101,15 +111,22 @@ func HandleStats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to list nodes", http.StatusInternalServerError)
 		return
 	}
-	var st struct {
-		Total          int    `json:"total"`
-		Online         int    `json:"online"`
-		WithUpdates    int    `json:"with_updates"`
-		PendingUpdates int    `json:"pending_updates"`
-		RebootRequired int    `json:"reboot_required"`
-		AgentVersion   string `json:"agent_version"` // what this server rolls out
-		Outdated       int    `json:"outdated_agents"`
-	}
+	writeJSON(w, http.StatusOK, fleetStats(nodes))
+}
+
+// FleetStats is the body of GET /api/v1/stats.
+type FleetStats struct {
+	Total          int    `json:"total"`
+	Online         int    `json:"online"`
+	WithUpdates    int    `json:"with_updates"`
+	PendingUpdates int    `json:"pending_updates"`
+	RebootRequired int    `json:"reboot_required"`
+	AgentVersion   string `json:"agent_version"` // what this server rolls out
+	Outdated       int    `json:"outdated_agents"`
+}
+
+func fleetStats(nodes []NodeView) FleetStats {
+	var st FleetStats
 	st.Total = len(nodes)
 	st.AgentVersion = patching.AgentVersion
 	for _, n := range nodes {
@@ -127,7 +144,32 @@ func HandleStats(w http.ResponseWriter, r *http.Request) {
 			st.Outdated++
 		}
 	}
-	writeJSON(w, http.StatusOK, st)
+	return st
+}
+
+// HandleOverview returns everything the dashboard refreshes periodically in
+// one response: the bodies of /nodes, /stats, /window and /schedules.
+func HandleOverview(w http.ResponseWriter, r *http.Request) {
+	nodes, err := listNodes()
+	if err != nil {
+		log.Printf("Listing nodes failed: %v", err)
+		http.Error(w, "Failed to list nodes", http.StatusInternalServerError)
+		return
+	}
+	views, err := nodeViewsOf(nodes)
+	if err != nil {
+		log.Printf("Listing nodes failed: %v", err)
+		http.Error(w, "Failed to list nodes", http.StatusInternalServerError)
+		return
+	}
+	schedules, err := scheduleViews(nodes)
+	if err != nil {
+		log.Printf("Listing schedules failed: %v", err)
+		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": views, "stats": fleetStats(views),
+		"window": windowStatus(), "schedules": schedules})
 }
 
 // HandleNodeAction starts check_updates, apply_updates or reboot on a node.
@@ -250,7 +292,7 @@ func HandleJob(w http.ResponseWriter, r *http.Request) {
 
 // HandleWindowStatus reports whether a window is running and when the next starts.
 func HandleWindowStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, patching.Default.Status())
+	writeJSON(w, http.StatusOK, windowStatus())
 }
 
 // HandleWindowRun starts a patch window now: for the hosts of one schedule

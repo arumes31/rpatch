@@ -154,31 +154,48 @@ func GetNode(id string) (Node, error) {
 	return scanNode(DB.QueryRow(`SELECT `+nodeColumns+` FROM nodes WHERE mac_address = $1`, id))
 }
 
-// UpdateHeartbeat stores the agent's self-reported state.
-func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool) error {
+// UpdateHeartbeat stores a heartbeat in one round trip: the agent's
+// self-reported state, its host metrics (valid JSON; nil keeps the stored
+// ones, which are only rewritten when they differ), and the completion of
+// open reboot jobs of a node that came back with a different boot ID. It
+// returns the IDs of the completed reboot jobs.
+func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool, metrics []byte) ([]string, error) {
 	if DB == nil {
-		return errNoDB
+		return nil, errNoDB
 	}
-	_, err := DB.Exec(`INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'online', CURRENT_TIMESTAMP)
-		ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
-			os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
-			agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
-			status = 'online', last_heartbeat = CURRENT_TIMESTAMP`,
-		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired)
-	return err
-}
-
-// SaveMetrics stores the host metrics of the last heartbeat (JSON).
-func SaveMetrics(id string, metrics []byte) error {
-	if DB == nil {
-		return errNoDB
+	var m any
+	if metrics != nil {
+		m = string(metrics)
 	}
-	if !json.Valid(metrics) {
-		return errors.New("metrics are not valid JSON")
+	rows, err := DB.Query(`WITH node AS (
+			INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics)
+			VALUES ($1, $2, $3, $4, $5, $6::varchar, $7, $8, 'online', CURRENT_TIMESTAMP, $9::jsonb)
+			ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
+				os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
+				agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
+				status = 'online', last_heartbeat = CURRENT_TIMESTAMP,
+				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END
+		), confirmed AS (
+			UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
+			WHERE $6::varchar <> '' AND node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
+				AND boot_id_before IS NOT NULL AND boot_id_before <> $6::varchar
+			RETURNING id
+		)
+		SELECT id FROM confirmed`,
+		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m)
+	if err != nil {
+		return nil, err
 	}
-	_, err := DB.Exec(`UPDATE nodes SET metrics = $2::jsonb WHERE mac_address = $1`, id, string(metrics))
-	return err
+	defer func() { _ = rows.Close() }()
+	var done []string
+	for rows.Next() {
+		var jobID string
+		if err := rows.Scan(&jobID); err != nil {
+			return nil, err
+		}
+		done = append(done, jobID)
+	}
+	return done, rows.Err()
 }
 
 // MaxJobOutput caps the live output kept for a running job (bytes).
@@ -362,18 +379,6 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 	return tx.Commit()
 }
 
-// ConfirmReboots completes open reboot jobs of a node that came back with a
-// different boot ID.
-func ConfirmReboots(nodeID, bootID string) error {
-	if DB == nil || bootID == "" {
-		return nil
-	}
-	_, err := DB.Exec(`UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
-		WHERE node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
-		AND boot_id_before IS NOT NULL AND boot_id_before <> $2`, nodeID, bootID)
-	return err
-}
-
 // GetJob returns one job.
 func GetJob(id string) (Job, error) {
 	if DB == nil {
@@ -426,6 +431,29 @@ func OpenJob(nodeID string) (string, error) {
 		return "", nil
 	}
 	return id, err
+}
+
+// ListOpenJobs returns every unfinished job (ID and action) keyed by node.
+func ListOpenJobs() (map[string]Job, error) {
+	if DB == nil {
+		return nil, errNoDB
+	}
+	// DISTINCT ON keeps each node's newest open job, as OpenJob does.
+	rows, err := DB.Query(`SELECT DISTINCT ON (node_id) node_id, id, action FROM jobs
+		WHERE state IN ('sent','rebooting') ORDER BY node_id, created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]Job{}
+	for rows.Next() {
+		var j Job
+		if err := rows.Scan(&j.NodeID, &j.ID, &j.Action); err != nil {
+			return nil, err
+		}
+		out[j.NodeID] = j
+	}
+	return out, rows.Err()
 }
 
 // ExpireJobs fails jobs whose result never arrived and returns them:

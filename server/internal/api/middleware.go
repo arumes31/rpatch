@@ -1,6 +1,7 @@
 package api
 
 import (
+	"compress/gzip"
 	"net"
 	"net/http"
 	"os"
@@ -25,7 +26,8 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
-			next.ServeHTTP(w, r)
+			// Scripts are limited per client IP; the UI (session cookie) is not.
+			apiLimiter.Middleware(next)(w, r)
 			return
 		}
 		if !hasAdminSession(r) {
@@ -71,6 +73,9 @@ type rateWindow struct {
 	start time.Time
 	count int
 }
+
+// apiLimiter limits requests authenticated by the admin Bearer token.
+var apiLimiter = NewRateLimiter(120, time.Minute)
 
 // NewRateLimiter allows limit requests per client IP within each window.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -129,3 +134,74 @@ func clientIP(r *http.Request) string {
 	}
 	return ip
 }
+
+// Gzip compresses responses for clients that accept gzip. The WebSocket
+// upgrade and the agent downloads are passed through unchanged, as are
+// responses that already have a Content-Encoding.
+func Gzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" || strings.HasPrefix(r.URL.Path, "/download/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipWriter{ResponseWriter: w}
+		defer func() {
+			if gw.gz != nil {
+				_ = gw.gz.Close()
+			}
+		}()
+		next.ServeHTTP(gw, r)
+	})
+}
+
+type gzipWriter struct {
+	http.ResponseWriter
+	gz      *gzip.Writer
+	started bool
+}
+
+func (g *gzipWriter) WriteHeader(code int) {
+	if g.started {
+		return
+	}
+	g.started = true
+	h := g.Header()
+	// No body (204, 304) or a byte range of the uncompressed content (206).
+	if h.Get("Content-Encoding") == "" && code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusPartialContent {
+		h.Del("Content-Length")
+		h.Set("Content-Encoding", "gzip")
+		g.gz = gzip.NewWriter(g.ResponseWriter)
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipWriter) Write(b []byte) (int, error) {
+	if !g.started {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", http.DetectContentType(b)) // sniff the plain bytes, not the gzip stream
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.gz != nil {
+		return g.gz.Write(b)
+	}
+	return g.ResponseWriter.Write(b)
+}
+
+// Flush sends what was compressed so far.
+func (g *gzipWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (g *gzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }

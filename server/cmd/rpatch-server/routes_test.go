@@ -28,6 +28,7 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/download/agent.manifest", http.StatusNotFound},
 		{"GET", "/api/v1/nodes", http.StatusUnauthorized},
 		{"GET", "/api/v1/stats", http.StatusUnauthorized},
+		{"GET", "/api/v1/overview", http.StatusUnauthorized},
 		{"GET", "/api/v1/setup", http.StatusUnauthorized},
 		{"POST", "/api/v1/nodes/revoke", http.StatusUnauthorized},
 		{"POST", "/api/v1/nodes/n1/action", http.StatusUnauthorized},
@@ -48,5 +49,28 @@ func TestRoutes(t *testing.T) {
 		if rr.Code != tc.want {
 			t.Errorf("%s %s: got %d want %d", tc.method, tc.path, rr.Code, tc.want)
 		}
+	}
+}
+
+// Assets carry a content ETag and revalidate; a matching If-None-Match gets 304.
+func TestAssetETag(t *testing.T) {
+	mux := newMux()
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/assets/css/app.css", nil))
+	tag := rr.Header().Get("ETag")
+	if rr.Code != http.StatusOK || len(tag) != 34 || rr.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("first request: %d ETag=%q Cache-Control=%q", rr.Code, tag, rr.Header().Get("Cache-Control"))
+	}
+	req := httptest.NewRequest("GET", "/assets/css/app.css", nil)
+	req.Header.Set("If-None-Match", tag)
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotModified {
+		t.Fatalf("revalidation: %d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/favicon.png", nil))
+	if other := rr.Header().Get("ETag"); other == "" || other == tag {
+		t.Fatalf("favicon ETag %q (css %q)", other, tag)
 	}
 }

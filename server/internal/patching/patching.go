@@ -122,36 +122,102 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 	}
 	cmd.ID = id
 	if err := sendCommand(nodeID, cmd); err != nil {
-		_ = db.FailJob(id, "could not send to agent: "+err.Error())
+		failJob(id, "could not send to agent: "+err.Error())
 		return id, err
 	}
 	log.Printf("Job %s: %s sent to %s (%s)", id, action, node.Hostname, trigger)
 	return id, nil
 }
 
-// Wait polls until the job finished or timeout passed; a timed-out job is
-// marked failed.
+// waitPoll is how often Wait re-reads a job without being woken: results
+// recorded by another code path (another server process, a manual database
+// change) are noticed this late.
+var waitPoll = 30 * time.Second
+
+// jobWatch wakes the waiters of one job: ch is closed when the job finished.
+type jobWatch struct {
+	ch      chan struct{}
+	waiters int
+}
+
+var (
+	jobWatchMu sync.Mutex
+	jobWatches = map[string]*jobWatch{}
+)
+
+// watchJob returns a channel that is closed when jobDone(id) runs, and a
+// function that must be called once the caller stops waiting.
+func watchJob(id string) (<-chan struct{}, func()) {
+	jobWatchMu.Lock()
+	defer jobWatchMu.Unlock()
+	w := jobWatches[id]
+	if w == nil {
+		w = &jobWatch{ch: make(chan struct{})}
+		jobWatches[id] = w
+	}
+	w.waiters++
+	return w.ch, func() {
+		jobWatchMu.Lock()
+		defer jobWatchMu.Unlock()
+		if w.waiters--; w.waiters == 0 && jobWatches[id] == w {
+			delete(jobWatches, id)
+		}
+	}
+}
+
+// jobDone wakes everyone waiting for the given jobs.
+func jobDone(ids ...string) {
+	jobWatchMu.Lock()
+	defer jobWatchMu.Unlock()
+	for _, id := range ids {
+		if w := jobWatches[id]; w != nil {
+			close(w.ch)
+			delete(jobWatches, id)
+		}
+	}
+}
+
+// failJob marks an open job as failed and wakes its waiters.
+func failJob(id, reason string) {
+	_ = db.FailJob(id, reason)
+	jobDone(id)
+}
+
+// Wait returns when the job finished or timeout passed; a timed-out job is
+// marked failed. It is woken when a result is recorded and re-reads the job
+// every waitPoll as a safety net.
 func Wait(ctx context.Context, id string, timeout time.Duration) (db.Job, error) {
 	deadline := now().Add(timeout)
 	logged := false
 	for {
+		// Watch before reading, so a result recorded in between still wakes us.
+		woken, stop := watchJob(id)
 		j, err := db.GetJob(id)
 		if err == nil && (j.State == "ok" || j.State == "failed") {
+			stop()
 			return j, nil
 		}
 		if err != nil && !logged {
 			log.Printf("Waiting for job %s: cannot read it: %v", id, err)
 			logged = true
 		}
-		if now().After(deadline) {
-			_ = db.FailJob(id, "timeout: no result within "+timeout.String())
+		left := deadline.Sub(now())
+		if left < 0 {
+			stop()
+			failJob(id, "timeout: no result within "+timeout.String())
 			j, _ = db.GetJob(id)
 			return j, nil
 		}
+		timer := time.NewTimer(min(waitPoll, left))
 		select {
 		case <-ctx.Done():
+		case <-woken:
+		case <-timer.C:
+		}
+		timer.Stop()
+		stop()
+		if ctx.Err() != nil {
 			return j, ctx.Err()
-		case <-time.After(pollInterval):
 		}
 	}
 }
@@ -192,6 +258,7 @@ func HandleResult(nodeID string, r Result) bool {
 	}
 	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, finalOutput(job, r), r.RebootNeeded, r.Pending, containersPending(r), updated, packageList(r)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			jobDone(r.JobID)
 			return true // already completed
 		}
 		if db.IsUniqueViolation(err) {
@@ -202,6 +269,7 @@ func HandleResult(nodeID string, r Result) bool {
 		log.Printf("Recording result of job %s failed: %v", r.JobID, err)
 		return false
 	}
+	jobDone(r.JobID)
 	if !r.Success {
 		notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: %s", job.Action, job.Hostname, r.Error), JobID: r.JobID, NodeMac: nodeID})
 	}
@@ -336,11 +404,21 @@ func awaitReconnect(ctx context.Context, n db.Node) {
 	}
 }
 
-// HandleHeartbeat completes pending reboots of a node that came back.
-func HandleHeartbeat(nodeID, bootID string) {
-	if err := db.ConfirmReboots(nodeID, bootID); err != nil {
-		log.Printf("Confirming reboots of %q failed: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
+// HandleHeartbeat stores an agent's heartbeat and completes pending reboots
+// of a node that came back with a new boot ID.
+func HandleHeartbeat(nodeID string, p models.HeartbeatPayload) {
+	metrics := []byte(p.Metrics)
+	if len(metrics) == 0 {
+		metrics = nil // older agents send none: keep the stored metrics
+	} else if !json.Valid(metrics) {
+		log.Printf("Ignoring invalid metrics of %q", nodeID) // #nosec G706 -- %q escapes control characters.
+		metrics = nil
 	}
+	confirmed, err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded, metrics)
+	if err != nil {
+		log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
+	}
+	jobDone(confirmed...)
 }
 
 // Status describes the patch window for the UI.
@@ -443,6 +521,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 				log.Printf("Expiring jobs failed: %v", err)
 			}
 			for _, j := range expired {
+				jobDone(j.ID)
 				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname), JobID: j.ID, NodeMac: j.NodeID})
 			}
 			if now().Sub(lastPurge) > time.Hour {

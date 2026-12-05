@@ -110,15 +110,24 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, map[string]int{"id": id})
 		return
 	}
-	schedules, err := listSchedules()
-	if err != nil {
-		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
-		return
-	}
 	nodes, err := listNodes()
 	if err != nil {
 		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
 		return
+	}
+	out, err := scheduleViews(nodes)
+	if err != nil {
+		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// scheduleViews lists the schedules with their next start and host count.
+func scheduleViews(nodes []db.Node) ([]ScheduleView, error) {
+	schedules, err := listSchedules()
+	if err != nil {
+		return nil, err
 	}
 	hosts := map[int]int{}
 	for _, n := range nodes {
@@ -131,7 +140,7 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 	for _, s := range schedules {
 		out = append(out, ScheduleView{Schedule: s, NextRun: patching.NextRun(s), Hosts: hosts[s.ID]})
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 // HandleSchedule updates (PUT) or deletes (DELETE) one schedule. Hosts of a
