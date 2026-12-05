@@ -25,6 +25,8 @@ var (
 	setScheduleOrder      = db.SetScheduleOrder
 	getContainerSettings  = db.GetContainerSettings
 	saveContainerSettings = db.SaveContainerSettings
+	getDailyCheck         = db.GetDailyCheck
+	saveDailyCheck        = db.SaveDailyCheck
 )
 
 // ScheduleView is a schedule with its next start and host count.
@@ -58,6 +60,37 @@ func validateSchedule(s *db.Schedule, needName bool) string {
 	}
 	if s.BlackoutDates == nil {
 		s.BlackoutDates = []string{}
+	}
+	return ""
+}
+
+// checkRing validates the predecessor of schedule id (0: a new one): only
+// host schedules, an existing host schedule, and no cycle. It returns a
+// message for the client, or "".
+func checkRing(id int, s db.Schedule) string {
+	if s.AfterScheduleID == nil {
+		return ""
+	}
+	if s.Kind != db.KindHosts {
+		return "only host schedules can run after another schedule"
+	}
+	all, err := listSchedules()
+	if err != nil {
+		return "cannot read the schedules"
+	}
+	byID := map[int]db.Schedule{}
+	for _, x := range all {
+		byID[x.ID] = x
+	}
+	if p, ok := byID[*s.AfterScheduleID]; !ok || p.Kind != db.KindHosts {
+		return "after_schedule_id must be a host schedule"
+	}
+	// Follow the chain of predecessors; it must not lead back to id.
+	for next, steps := s.AfterScheduleID, 0; next != nil && steps <= len(all); steps++ {
+		if *next == id {
+			return "the schedules would wait for each other (cycle)"
+		}
+		next = byID[*next].AfterScheduleID
 	}
 	return ""
 }
@@ -100,6 +133,10 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.Kind != db.KindHosts && s.Kind != db.KindContainers {
 			http.Error(w, "kind must be hosts or containers", http.StatusBadRequest)
+			return
+		}
+		if msg := checkRing(0, s); msg != "" {
+			http.Error(w, msg, http.StatusBadRequest)
 			return
 		}
 		id, err := createSchedule(s)
@@ -172,6 +209,18 @@ func HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ID = id
+	if s.AfterScheduleID != nil {
+		cur, err := getSchedule(id)
+		if err != nil {
+			scheduleSaveError(w, r, err)
+			return
+		}
+		s.Kind = cur.Kind
+		if msg := checkRing(id, s); msg != "" {
+			http.Error(w, msg, http.StatusBadRequest)
+			return
+		}
+	}
 	if err := saveSchedule(s); err != nil {
 		scheduleSaveError(w, r, err)
 		return
@@ -239,4 +288,34 @@ func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleDailyCheck reads (GET) or stores (PUT) the daily update check:
+// {"enabled":true,"time":"12:00"} (in each schedule's timezone).
+func HandleDailyCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		d, err := getDailyCheck()
+		if err != nil {
+			http.Error(w, "Failed to read settings", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+		return
+	}
+	var d db.DailyCheck
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&d); err != nil || !validHHMM(d.Time) {
+		http.Error(w, "time must be HH:MM", http.StatusBadRequest)
+		return
+	}
+	if err := saveDailyCheck(d); err != nil {
+		log.Printf("Saving the daily check failed: %v", err)
+		http.Error(w, "Failed to save settings", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func validHHMM(s string) bool {
+	_, err := time.Parse("15:04", s)
+	return err == nil
 }

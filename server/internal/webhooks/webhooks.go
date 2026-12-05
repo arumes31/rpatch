@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/arumes31/rpatch/server/internal/db"
 )
@@ -39,40 +41,87 @@ var NotifyWebhooks = func(payload WebhookPayload) {
 	if !set.Enabled {
 		return
 	}
-	for _, send := range senders(set, payload) {
+	for _, d := range senders(set, payload) {
 		go func() {
-			if err := send(); err != nil {
+			if err := d.send(); err != nil {
 				log.Printf("Notification delivery failed: %v", err)
 			}
 		}()
 	}
 }
 
+// delivery sends one notification to one target.
+type delivery struct {
+	target string
+	send   func() error
+}
+
 // senders returns one delivery per configured target that takes this event.
-func senders(set db.Notifications, p WebhookPayload) []func() error {
+func senders(set db.Notifications, p WebhookPayload) []delivery {
 	text := "[rpatch] " + p.Message
-	var out []func() error
+	var out []delivery
 	if set.SlackURL != "" {
-		out = append(out, func() error { return postJSON("Slack", set.SlackURL, map[string]string{"text": text}) })
+		out = append(out, delivery{"Slack", func() error { return postJSON("Slack", set.SlackURL, map[string]string{"text": text}) }})
 	}
 	if set.DiscordURL != "" {
 		// Discord rejects content over 2000 characters.
-		out = append(out, func() error {
+		out = append(out, delivery{"Discord", func() error {
 			return postJSON("Discord", set.DiscordURL, map[string]string{"content": truncate(text, 1900)})
-		})
+		}})
 	}
 	if set.TeamsURL != "" {
-		out = append(out, func() error {
+		out = append(out, delivery{"Teams", func() error {
 			return postJSON("Teams", set.TeamsURL, map[string]string{
 				"@type": "MessageCard", "@context": "http://schema.org/extensions",
 				"themeColor": "0F766E", "summary": "rpatch: " + p.Event, "text": text,
 			})
-		})
+		}})
 	}
 	if subject, ok := mailSubjects[p.Event]; ok && set.SMTPHost != "" && set.MailFrom != "" && set.MailTo != "" {
-		out = append(out, func() error { return sendNotificationMail(set, subject, p.Message) })
+		out = append(out, delivery{"Mail", func() error { return sendNotificationMail(set, subject, p.Message) }})
 	}
 	return out
+}
+
+// TestResult is the outcome of a test notification to one target.
+type TestResult struct {
+	Target string `json:"target"`
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"` // never contains a webhook URL
+}
+
+// testTimeout bounds how long SendTest waits for the targets.
+var testTimeout = 30 * time.Second
+
+// SendTest sends a test notification to every target configured in set,
+// also while notifications are off, and returns the result per target.
+// A target that does not answer within testTimeout is reported as such.
+func SendTest(set db.Notifications) []TestResult {
+	list := senders(set, WebhookPayload{Event: "test", Message: "Test notification: this target receives rpatch notifications."})
+	out := make([]TestResult, len(list))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i, d := range list {
+		out[i] = TestResult{Target: d.target, Error: "no answer within " + testTimeout.String()}
+		wg.Go(func() {
+			err := d.send()
+			mu.Lock()
+			defer mu.Unlock()
+			out[i] = TestResult{Target: d.target, OK: err == nil}
+			if err != nil {
+				out[i].Error = err.Error()
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]TestResult{}, out...)
 }
 
 func truncate(s string, n int) string {

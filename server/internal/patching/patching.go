@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/arumes31/rpatch/server/internal/db"
@@ -417,7 +418,12 @@ func HandleHeartbeat(nodeID string, p models.HeartbeatPayload) {
 		log.Printf("Ignoring invalid metrics of %q", nodeID) // #nosec G706 -- %q escapes control characters.
 		metrics = nil
 	}
-	confirmed, err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded, metrics)
+	var skew *int
+	if p.Time > 0 {
+		d := int(max(min(p.Time-now().Unix(), 1<<30), -1<<30))
+		skew = &d
+	}
+	confirmed, err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded, metrics, skew)
 	if err != nil {
 		log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
 	}
@@ -434,7 +440,23 @@ type Status struct {
 	NextRun  string `json:"next_run"`
 	// NextSchedule names the schedule that starts at NextRun.
 	NextSchedule string `json:"next_schedule"`
+	// Queue lists the manual windows waiting to run, first first.
+	Queue []QueuedWindow `json:"queue"`
 }
+
+// QueuedWindow is a manual window waiting for the running one to end.
+type QueuedWindow struct {
+	ScheduleID int    `json:"schedule_id"` // 0: all hosts
+	Name       string `json:"name"`
+}
+
+// maxQueue is how many manual windows may wait.
+const maxQueue = 5
+
+var (
+	ErrQueueFull = errors.New("the window queue is full (5 windows)")
+	ErrQueued    = errors.New("this window is already queued")
+)
 
 // Scheduler runs the daily windows of all schedules, one window and one
 // host at a time.
@@ -443,12 +465,18 @@ type Scheduler struct {
 	running  bool
 	current  string
 	schedule string
-	runNow   chan int // schedule ID, or 0 for all hosts
-	done     chan struct{}
+	// shortcut: the queue is lost on a server restart; store it in the database if that matters.
+	queue []QueuedWindow
+	wake  chan struct{} // a window was queued
+	done  chan struct{}
+	// lastFailed is the number of failed hosts of the last run (read by
+	// runDue, on the scheduler's goroutine).
+	lastFailed int
+	checking   atomic.Bool // a daily update check runs
 }
 
 // Default is the process-wide scheduler.
-var Default = &Scheduler{runNow: make(chan int, 1)}
+var Default = &Scheduler{wake: make(chan struct{}, 1)}
 
 // NextRun returns the next start of an enabled schedule, or "".
 func NextRun(sch db.Schedule) string {
@@ -466,7 +494,7 @@ func NextRun(sch db.Schedule) string {
 // of any schedule that has hosts.
 func (s *Scheduler) Status() Status {
 	s.mu.Lock()
-	st := Status{Running: s.running, Current: s.current, Schedule: s.schedule}
+	st := Status{Running: s.running, Current: s.current, Schedule: s.schedule, Queue: append([]QueuedWindow{}, s.queue...)}
 	s.mu.Unlock()
 	st.Paused, _ = db.IsPaused()
 	schedules, err := db.ListSchedules()
@@ -499,15 +527,57 @@ func (s *Scheduler) Status() Status {
 	return st
 }
 
-// RunNow starts a window immediately (outside the schedule) for the hosts
-// of one schedule, or for all hosts when scheduleID is 0.
-func (s *Scheduler) RunNow(scheduleID int) bool {
-	select {
-	case s.runNow <- scheduleID:
-		return true
-	default:
-		return false
+// RunNow queues a manual window (outside the schedule) for the hosts of one
+// schedule, or for all hosts when scheduleID is 0. It starts as soon as no
+// window runs and the windows are not paused; queued reports whether it has
+// to wait.
+func (s *Scheduler) RunNow(scheduleID int, name string) (queued bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, q := range s.queue {
+		if q.ScheduleID == scheduleID {
+			return true, ErrQueued
+		}
 	}
+	if len(s.queue) >= maxQueue {
+		return true, ErrQueueFull
+	}
+	queued = s.running || len(s.queue) > 0
+	s.queue = append(s.queue, QueuedWindow{scheduleID, name})
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	return queued, nil
+}
+
+// CancelQueued removes the queued window of a schedule (0: all hosts) and
+// reports whether it was queued.
+func (s *Scheduler) CancelQueued(scheduleID int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, q := range s.queue {
+		if q.ScheduleID == scheduleID {
+			s.queue = slices.Delete(s.queue, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// nextQueued takes the first queued window, unless the windows are paused.
+func (s *Scheduler) nextQueued() (QueuedWindow, bool) {
+	if paused, err := db.IsPaused(); err != nil || paused {
+		return QueuedWindow{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return QueuedWindow{}, false
+	}
+	q := s.queue[0]
+	s.queue = s.queue[1:]
+	return q, true
 }
 
 // Start runs the scheduler until ctx ends; Done closes when it stopped.
@@ -517,7 +587,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer close(s.done)
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var lastPurge time.Time
+		var lastPurge, lastConditions time.Time
 		for {
 			expired, err := db.ExpireJobs()
 			if err != nil {
@@ -538,11 +608,20 @@ func (s *Scheduler) Start(ctx context.Context) {
 					log.Printf("Purging the audit log failed: %v", err)
 				}
 			}
+			if now().Sub(lastConditions) >= conditionInterval {
+				lastConditions = now()
+				checkConditions()
+			}
+			s.dailyCheck(ctx)
+			// Queued manual windows run when no window runs any more.
+			if q, ok := s.nextQueued(); ok && ctx.Err() == nil {
+				s.run(ctx, true, q.ScheduleID, "")
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case id := <-s.runNow:
-				s.run(ctx, true, id, "")
+			case <-s.wake:
 			case <-ticker.C:
 				s.runDue(ctx)
 			}
@@ -564,19 +643,34 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		sch  db.Schedule
 		date string
 	}
-	var list []dueWindow
+	// Windows that follow another schedule (rings) go after the others, so
+	// a predecessor due at the same time runs first.
+	var list, after []dueWindow
 	for _, sch := range schedules {
 		if date, ok := due(sch, now()); ok {
-			list = append(list, dueWindow{sch, date})
+			if sch.AfterScheduleID != nil {
+				after = append(after, dueWindow{sch, date})
+			} else {
+				list = append(list, dueWindow{sch, date})
+			}
 		}
 	}
-	for _, w := range list {
+	for _, w := range append(list, after...) {
 		sch, date := w.sch, w.date
+		if reason := ringBlocked(sch, date); reason != "" {
+			// Retried on every tick while the window is open (the predecessor
+			// may still finish); the notice goes out once per day.
+			if first, err := db.ClaimBlocked(sch.ID, date); err == nil && first {
+				log.Printf("Window %q (%s) blocked: %s", sch.Name, date, reason)
+				notify(webhooks.WebhookPayload{Event: "window_blocked", Message: fmt.Sprintf("Patch window %q of %s is not started: %s.", sch.Name, date, reason)})
+			}
+			continue
+		}
 		started := now()
 		// An aborted window (no schedule or node list) is retried on the
 		// next tick instead of being recorded as done.
 		if s.run(ctx, false, sch.ID, date) {
-			if err := db.MarkScheduleDone(sch.ID, date); err != nil {
+			if err := db.MarkScheduleDone(sch.ID, date, s.lastFailed); err != nil {
 				log.Printf("Recording window %s of %q failed: %v", date, sch.Name, err)
 			}
 		}
@@ -585,6 +679,30 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		}
 		s.reportOpenedAndClosed(started, now())
 	}
+}
+
+// ringBlocked says why a window of sch on date must not start because of
+// its predecessor (rings), or "".
+// shortcut: compares the predecessor's local date with sch's; schedules in timezones a date apart may block a day; store the window end time if that matters.
+func ringBlocked(sch db.Schedule, date string) string {
+	if sch.AfterScheduleID == nil {
+		return ""
+	}
+	pred, err := db.GetSchedule(*sch.AfterScheduleID)
+	if err != nil {
+		return "its predecessor schedule cannot be read"
+	}
+	return ringReason(pred, date)
+}
+
+func ringReason(pred db.Schedule, date string) string {
+	switch {
+	case pred.LastRunDate == nil || *pred.LastRunDate != date:
+		return fmt.Sprintf("%q has not completed a window on %s", pred.Name, date)
+	case pred.LastRunFailed > 0:
+		return fmt.Sprintf("%d host(s) failed in the window of %q", pred.LastRunFailed, pred.Name)
+	}
+	return ""
 }
 
 // reportOpenedAndClosed sends window_missed for windows that opened and
@@ -868,6 +986,7 @@ func (s *Scheduler) setCurrent(running bool, host string) {
 // reached its end (all hosts handled, the window closed or the failure limit
 // stopped it).
 func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDate string) bool {
+	s.lastFailed = 0
 	if !s.reserve(ctx) {
 		return false
 	}
@@ -1123,6 +1242,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		return false
 	}
 	msg += containerSummary(containerUpdates, containerFailed)
+	s.lastFailed = len(failed)
 	log.Print(msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
 	return true

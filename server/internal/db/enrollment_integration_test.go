@@ -68,7 +68,7 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 		t.Fatalf("placeholder node status %q err=%v", status, err)
 	}
 	// The first heartbeat replaces the placeholder; going offline keeps it.
-	if _, err := UpdateHeartbeat(mac, "host-1", "linux", "6.1", "6.1.0", "boot", "v1", false, nil); err != nil {
+	if _, err := UpdateHeartbeat(mac, "host-1", "linux", "6.1", "6.1.0", "boot", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := MarkNodeOffline(mac); err != nil {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/smtp"
 	"strings"
 	"testing"
 	"time"
@@ -36,8 +37,8 @@ func capture(t *testing.T, status int) chan map[string]string {
 func TestProviderWebhookPayloads(t *testing.T) {
 	got := capture(t, 200)
 	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack", DiscordURL: "https://hooks.example.invalid/discord", TeamsURL: "https://hooks.example.invalid/teams"}
-	for _, send := range senders(set, WebhookPayload{Event: "job_failed", Message: strings.Repeat("x", 3000)}) {
-		if err := send(); err != nil {
+	for _, d := range senders(set, WebhookPayload{Event: "job_failed", Message: strings.Repeat("x", 3000)}) {
+		if err := d.send(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -121,5 +122,27 @@ func TestFromEnv(t *testing.T) {
 	t.Setenv("SMTP_HOST", "mail.example.test")
 	if n, ok := FromEnv(); !ok || !n.Enabled || n.SMTPHost != "mail.example.test" {
 		t.Fatalf("FromEnv = %+v %v", n, ok)
+	}
+}
+
+func TestSendTest(t *testing.T) {
+	got := capture(t, 500)
+	oldMail := sendMail
+	t.Cleanup(func() { sendMail = oldMail })
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	sendMail = func(string, smtp.Auth, string, []string, []byte) error { <-block; return nil }
+	oldTimeout := testTimeout
+	t.Cleanup(func() { testTimeout = oldTimeout })
+	testTimeout = 200 * time.Millisecond
+	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack/SECRET", SMTPHost: "mail.example.test",
+		MailFrom: "rpatch@example.test", MailTo: "ops@example.test"} // off: tests are sent anyway
+	res := SendTest(set)
+	<-got
+	if len(res) != 2 || res[0].Target != "Slack" || res[0].OK || !strings.Contains(res[0].Error, "HTTP 500") || strings.Contains(res[0].Error, "SECRET") {
+		t.Fatalf("slack result %+v", res)
+	}
+	if res[1].Target != "Mail" || res[1].OK || !strings.Contains(res[1].Error, "no answer") {
+		t.Fatalf("mail result %+v", res)
 	}
 }

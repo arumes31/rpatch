@@ -208,7 +208,19 @@ func TestWindowStatusAndRun(t *testing.T) {
 	rr = httptest.NewRecorder()
 	HandleWindowRun(rr, httptest.NewRequest(http.MethodPost, "/api/v1/window/run", nil))
 	if first != http.StatusAccepted || rr.Code != http.StatusConflict {
-		t.Errorf("run now: %d then %d", first, rr.Code)
+		t.Errorf("run now: %d then %d (the same window is queued once)", first, rr.Code)
+	}
+	if q := windowStatus().Queue; len(q) != 1 || q[0].Name != "all hosts" {
+		t.Errorf("queue %+v", q)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /api/v1/window/queue/{n}", HandleWindowCancel)
+	for _, want := range []int{http.StatusNoContent, http.StatusNotFound} {
+		rr = httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/v1/window/queue/0", nil))
+		if rr.Code != want {
+			t.Errorf("cancel: %d want %d", rr.Code, want)
+		}
 	}
 }
 

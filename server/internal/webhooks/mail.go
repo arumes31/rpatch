@@ -23,6 +23,16 @@ var mailSubjects = map[string]string{
 	"window_summary": "rpatch: patch window summary",
 	"window_paused":  "rpatch: patch window stopped",
 	"window_missed":  "rpatch: patch window missed",
+	"window_blocked": "rpatch: patch window blocked by its predecessor",
+	// Host conditions (and their resolution).
+	"host_offline":        "rpatch: host offline",
+	"disk_full":           "rpatch: disk full",
+	"reboot_pending":      "rpatch: reboot pending",
+	"security_pending":    "rpatch: security updates pending",
+	"enrollment_expiring": "rpatch: enrollment expiring",
+	"agent_outdated":      "rpatch: agent outdated",
+	"clock_skew":          "rpatch: host clock off",
+	"test":                "rpatch: test notification",
 }
 
 // mailTimeout bounds the whole SMTP exchange, so an unresponsive server

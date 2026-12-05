@@ -39,6 +39,11 @@ type Node struct {
 	// PendingPackages lists the upgrades found by the last check
 	// ([{name, from, to, security}]), or null when unknown.
 	PendingPackages json.RawMessage `json:"pending_packages"`
+	// ClockSkew is the agent's clock minus the server's in seconds at the
+	// last heartbeat, or null for agents that do not send their time.
+	ClockSkew *int `json:"clock_skew"`
+	// EnrollmentExpires is when the node's enrollment claim ends.
+	EnrollmentExpires *time.Time `json:"enrollment_expires"`
 }
 
 // nullJSON passes JSON to SQL, or NULL for empty or "null" input.
@@ -101,6 +106,11 @@ type Schedule struct {
 	LastRunDate *string `json:"last_run_date"`
 	// BlackoutDates are local dates (YYYY-MM-DD) without a window.
 	BlackoutDates []string `json:"blackout_dates"`
+	// AfterScheduleID (host schedules): run only after that schedule's
+	// window of the same day had no failed host.
+	AfterScheduleID *int `json:"after_schedule_id"`
+	// LastRunFailed is the number of failed hosts of the last window.
+	LastRunFailed int `json:"last_run_failed"`
 }
 
 // DefaultSchedule is the schedule of new nodes.
@@ -110,7 +120,8 @@ const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_ve
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
 	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null'), schedule_id,
 	container_mode, container_schedule_id, containers_pending, containers_checked_at, containers_updated_at,
-	COALESCE(pending_packages::text,'null')`
+	COALESCE(pending_packages::text,'null'), clock_skew,
+	(SELECT expires_at FROM node_enrollments e WHERE e.mac_address = nodes.mac_address)`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
@@ -118,7 +129,8 @@ func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	err := row.Scan(&n.ID, &n.Hostname, &n.OS, &n.OSVersion, &n.Kernel, &n.AgentVersion, &n.LastHeartbeat,
 		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID,
 		&n.DisplayName, &metrics, &n.ScheduleID,
-		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt, &packages)
+		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt, &packages,
+		&n.ClockSkew, &n.EnrollmentExpires)
 	n.Metrics = json.RawMessage(metrics)
 	n.PendingPackages = json.RawMessage(packages)
 	return n, err
@@ -158,8 +170,9 @@ func GetNode(id string) (Node, error) {
 // self-reported state, its host metrics (valid JSON; nil keeps the stored
 // ones, which are only rewritten when they differ), and the completion of
 // open reboot jobs of a node that came back with a different boot ID. It
-// returns the IDs of the completed reboot jobs.
-func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool, metrics []byte) ([]string, error) {
+// returns the IDs of the completed reboot jobs. clockSkew is nil for agents
+// that do not send their time.
+func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool, metrics []byte, clockSkew *int) ([]string, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
@@ -168,12 +181,12 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 		m = string(metrics)
 	}
 	rows, err := DB.Query(`WITH node AS (
-			INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics)
-			VALUES ($1, $2, $3, $4, $5, $6::varchar, $7, $8, 'online', CURRENT_TIMESTAMP, $9::jsonb)
+			INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics, clock_skew)
+			VALUES ($1, $2, $3, $4, $5, $6::varchar, $7, $8, 'online', CURRENT_TIMESTAMP, $9::jsonb, $10::int)
 			ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
 				os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
 				agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
-				status = 'online', last_heartbeat = CURRENT_TIMESTAMP,
+				status = 'online', last_heartbeat = CURRENT_TIMESTAMP, clock_skew = EXCLUDED.clock_skew,
 				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END
 		), confirmed AS (
 			UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
@@ -182,7 +195,7 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 			RETURNING id
 		)
 		SELECT id FROM confirmed`,
-		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m)
+		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m, clockSkew)
 	if err != nil {
 		return nil, err
 	}

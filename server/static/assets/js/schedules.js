@@ -6,6 +6,7 @@ import { renderRunSchedules, renderWindow } from './fleet.js';
 let editSchedule = 1; // schedule shown in Settings; 0 = a new one
 
 export async function loadSchedules() {
+  loadDailyCheck();
   const res = await api('/api/v1/schedules');
   if (!res.ok) return;
   S.schedules = await res.json();
@@ -48,6 +49,10 @@ function renderScheduleForm() {
   const s = S.schedules.find((x) => x.id === editSchedule) ||
     { name: '', enabled: true, window_start: '22:00', window_end: '23:30', timezone: (S.schedules[0] || {}).timezone || 'Europe/Vienna', blackout_dates: [] };
   fillSchedule('s', s);
+  const after = document.getElementById('s-after');
+  after.replaceChildren(el('option', { value: '' }, 'None'),
+    ...hostSchedules().filter((x) => x.id !== editSchedule).map((x) => el('option', { value: String(x.id) }, x.name)));
+  after.value = s.after_schedule_id ? String(s.after_schedule_id) : '';
   const del = document.getElementById('s-delete');
   del.disabled = editSchedule === 1;
   document.getElementById('s-delete-why').textContent = editSchedule === 1 ? 'The default schedule cannot be deleted.' : '';
@@ -133,9 +138,29 @@ document.getElementById('s-delete').addEventListener('click', async () => {
 });
 document.getElementById('settings-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const id = await saveSchedule(editSchedule, readSchedule('s'));
+  const body = readSchedule('s');
+  const after = document.getElementById('s-after').value;
+  body.after_schedule_id = after ? parseInt(after, 10) : null;
+  const id = await saveSchedule(editSchedule, body);
   if (!id) return;
   editSchedule = id;
   await loadSchedules();
   refresh();
+});
+
+// The daily update check (Settings).
+async function loadDailyCheck() {
+  const fs = document.getElementById('d-fields');
+  const res = await api('/api/v1/daily-check').catch(() => null);
+  if (!res || !res.ok) { fs.disabled = true; return; }
+  const d = await res.json();
+  document.getElementById('d-enabled').checked = d.enabled;
+  document.getElementById('d-time').value = d.time;
+  fs.disabled = false;
+}
+document.getElementById('d-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = { enabled: document.getElementById('d-enabled').checked, time: document.getElementById('d-time').value };
+  const res = await api('/api/v1/daily-check', { method: 'PUT', body: JSON.stringify(body) });
+  toast(res.ok ? 'Daily update check saved' : (await res.text()).trim());
 });

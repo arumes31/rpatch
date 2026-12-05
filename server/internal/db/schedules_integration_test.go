@@ -24,7 +24,7 @@ func TestMigrationsSchedules(t *testing.T) {
 		if err := EnrollNode(n, "nonce-"+n, time.Now().Add(10*time.Minute), "tok-"+n, time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := UpdateHeartbeat(n, "host-"+string(rune('a'+i)), "linux", "Debian", "6.1", "boot", "v1", false, nil); err != nil {
+		if _, err := UpdateHeartbeat(n, "host-"+string(rune('a'+i)), "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,7 +56,7 @@ func TestMigrationsSchedules(t *testing.T) {
 	if err := PatchNode("node-b", NodePatch{ScheduleID: &unknown}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown schedule: %v", err)
 	}
-	if err := MarkScheduleDone(id, "2026-12-01"); err != nil {
+	if err := MarkScheduleDone(id, "2026-12-01", 0); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := GetSchedule(id); s.LastRunDate == nil || *s.LastRunDate != "2026-12-01" {
@@ -91,14 +91,14 @@ func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
 	if err := EnrollNode("node-a", "nonce-a", time.Now().Add(10*time.Minute), "tok-a", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := UpdateHeartbeat("node-a", "host-a", "linux", "Debian", "6.1", "boot", "v1", false, nil); err != nil {
+	if _, err := UpdateHeartbeat("node-a", "host-a", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	n, _ := GetNode("node-a")
 	if n.HasDocker() || n.ContainerMode != "after_host" || n.ContainersPending != -1 {
 		t.Fatalf("defaults: %+v", n)
 	}
-	if _, err := UpdateHeartbeat("node-a", "host-a", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"docker":{"containers":2,"running":1}}`)); err != nil {
+	if _, err := UpdateHeartbeat("node-a", "host-a", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"docker":{"containers":2,"running":1}}`), nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ = GetNode("node-a"); !n.HasDocker() {

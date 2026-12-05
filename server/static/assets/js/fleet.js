@@ -93,6 +93,8 @@ function nameCell(n) {
     const tags = el('div', { class: 'tags' });
     if (n.metrics && n.metrics.auto_updates === true) tags.append(pill('unattended-upgrades on', 's-warn'));
     if (S.stats.agent_version && n.agent_version !== S.stats.agent_version) tags.append(pill('agent ' + (n.agent_version || '?').slice(0, 7), 's-warn'));
+    // The default clock_skew threshold (5 minutes); the event's own threshold may differ.
+    if (typeof n.clock_skew === 'number' && Math.abs(n.clock_skew) > 300) tags.append(pill(`clock off ${Math.round(n.clock_skew / 60)} min`, 's-warn'));
     const rename = iconButton('rename', `Rename ${nameOf(n)}`, edit);
     cell.replaceChildren(el('div', { class: 'actions', style: 'justify-content:flex-start' }, el('b', { title: n.hostname }, nameOf(n)), rename),
       el('span', { class: 'muted' }, (n.display_name ? n.hostname + ' · ' : '') + (n.os_version || n.os)), tags);
@@ -235,7 +237,9 @@ export function renderWindow() {
   const v = document.getElementById('t-window'), sub = document.getElementById('t-window-sub');
   const state = document.getElementById('window-state');
   const runBtn = document.getElementById('run-window');
-  runBtn.disabled = !!windowInfo.running;
+  const queue = Array.isArray(windowInfo.queue) ? windowInfo.queue : [];
+  runBtn.disabled = queue.length >= 5;
+  renderQueue(queue);
   const pauseBtn = document.getElementById('pause-window');
   pauseBtn.textContent = windowInfo.paused ? 'Resume window' : 'Pause window';
   pauseBtn.classList.toggle('primary', !!windowInfo.paused);
@@ -267,6 +271,23 @@ export function renderWindow() {
     tl.append(row);
     renderSegments(row, members, s);
   }
+}
+
+// renderQueue lists the manual windows waiting for the running one.
+let queueKey = '';
+function renderQueue(queue) {
+  const list = document.getElementById('window-queue');
+  const key = JSON.stringify(queue);
+  if (key === queueKey) return; // keep the buttons under the pointer
+  queueKey = key;
+  list.classList.toggle('hidden', !queue.length);
+  list.replaceChildren(...queue.map((q, i) => el('li', {}, el('span', { class: 'mono muted' }, String(i + 1)), el('b', {}, 'Queued: ' + q.name),
+    el('span', { class: 'actions' }, el('button', { 'aria-label': 'Cancel queued window ' + q.name, onclick: () => cancelQueued(q) }, 'Cancel')))));
+}
+async function cancelQueued(q) {
+  const res = await api('/api/v1/window/queue/' + encodeURIComponent(q.schedule_id), { method: 'DELETE' });
+  toast(res.ok ? `Removed ${q.name} from the queue` : (await res.text()).trim());
+  refresh();
 }
 
 function renderSegments(tl, members, sched) {
@@ -398,6 +419,8 @@ document.getElementById('run-window').addEventListener('click', async (e) => {
   if (!await confirmDialog({ title: 'Run the patch window now?', text: `Hosts of ${id ? '"' + pick.selectedOptions[0].textContent + '"' : 'all schedules'} are patched one after the other and may reboot.`, confirm: 'Run window' })) return;
   btn.disabled = true;
   const res = await api('/api/v1/window/run' + (id ? `?schedule=${encodeURIComponent(id)}` : ''), { method: 'POST' });
-  toast(res.ok ? 'Patch window started' : (await res.text()).trim());
+  if (res.ok) toast((await res.json()).queued ? 'Patch window queued: it runs after the current one' : 'Patch window started');
+  else toast((await res.text()).trim());
+  btn.disabled = false;
   refresh();
 });

@@ -29,6 +29,8 @@ var (
 	setPaused    = db.SetPaused
 	startRollout = patching.StartAgentUpdate
 	windowStatus = patching.Default.Status
+	runNow       = patching.Default.RunNow
+	cancelQueued = patching.Default.CancelQueued
 )
 
 // NodeView is a node with its live state for the UI.
@@ -297,25 +299,40 @@ func HandleWindowStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleWindowRun starts a patch window now: for the hosts of one schedule
-// (?schedule=<id>) or for all hosts.
+// (?schedule=<id>) or for all hosts. While a window runs it is queued (at
+// most 5, each schedule once): {"queued":true}.
 func HandleWindowRun(w http.ResponseWriter, r *http.Request) {
-	id := 0
+	id, name := 0, "all hosts"
 	if q := r.URL.Query().Get("schedule"); q != "" {
 		var err error
 		if id, err = strconv.Atoi(q); err != nil || id < 1 {
 			http.Error(w, "schedule must be a schedule id", http.StatusBadRequest)
 			return
 		}
-		if _, err := getSchedule(id); err != nil {
+		sch, err := getSchedule(id)
+		if err != nil {
 			http.Error(w, "Unknown schedule", http.StatusNotFound)
 			return
 		}
+		name = sch.Name
 	}
-	if !patching.Default.RunNow(id) {
-		http.Error(w, "A window is already queued", http.StatusConflict)
+	queued, err := runNow(id, name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	w.WriteHeader(http.StatusAccepted)
+	writeJSON(w, http.StatusAccepted, map[string]bool{"queued": queued})
+}
+
+// HandleWindowCancel removes a queued window: {n} is its schedule ID (0 for
+// all hosts), which is unique in the queue, unlike a position that moves.
+func HandleWindowCancel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || id < 0 || !cancelQueued(id) {
+		http.Error(w, "Not queued", http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // validDisplayName allows up to 100 printable characters ("" resets it).

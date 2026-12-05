@@ -44,6 +44,7 @@
         <select id="run-schedule" aria-label="Hosts for Run window now"><option value="">All hosts</option></select>
         <button id="run-window" class="primary">Run window now</button>
       </div>
+      <ul class="order hidden" id="window-queue" aria-label="Queued windows"></ul>
       <div class="timeline" id="timeline"></div>
     </div>
 
@@ -152,6 +153,8 @@
         <label for="s-start">Start</label><input type="time" id="s-start" required>
         <label for="s-end">End</label><input type="time" id="s-end" required>
         <label for="s-tz">Timezone</label><input id="s-tz" required placeholder="Europe/Vienna">
+        <label for="s-after">Run only after</label><select id="s-after" aria-describedby="s-after-help"><option value="">None</option></select>
+        <span></span><span class="muted help" id="s-after-help">The window starts only if that schedule's window ran the same day without a failed host. "Run window now" ignores this.</span>
         <label for="s-blackout">Blackout dates</label><textarea id="s-blackout" rows="4" placeholder="2026-12-24&#10;2026-12-31" aria-describedby="blackout-help"></textarea>
         <span></span><span class="muted help" id="blackout-help">One date (YYYY-MM-DD) per line; no window runs on these days.</span>
         <span></span><span class="row"><button class="primary" type="submit">Save</button><button type="button" id="s-delete" aria-describedby="s-delete-why">Delete schedule</button><span class="muted help" id="s-delete-why"></span></span>
@@ -159,6 +162,17 @@
       <div class="panel-head"><h2>Patch order</h2><span class="muted" id="order-help">First host is patched first. Drag hosts or use the arrow buttons to change the order. Move hosts to another schedule on the Fleet page.</span></div>
       <ol class="order" id="s-order"></ol>
       <p class="muted note">Every host belongs to one schedule; new hosts join the default schedule. Windows of different schedules never run at the same time: a window that is due while another runs waits, and is reported as missed if it closes meanwhile. A host is rebooted after patching only when the update requires it and auto-reboot is on. No new host is started in the last 10 minutes of a window. A host whose patch fails gets one retry at the end; the host running rpatch itself is patched last within its schedule. Pause applies to all schedules.</p>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Daily update check</h2></div>
+      <form id="d-form">
+        <fieldset id="d-fields" class="form" disabled>
+        <label for="d-enabled">Check every day</label><input type="checkbox" id="d-enabled" aria-describedby="d-help">
+        <label for="d-time">Time</label><input type="time" id="d-time" required>
+        <span></span><span class="muted help" id="d-help">At this time (in each schedule's timezone) every online, idle host of an enabled host schedule checks for updates, a few at a time; not during its window and not while a window runs.</span>
+        <span></span><span class="row"><button class="primary" type="submit">Save</button></span>
+        </fieldset>
+      </form>
     </div>
   </section>
 
@@ -181,10 +195,21 @@
         <label for="n-from">Mail sender</label><input id="n-from" maxlength="255" placeholder="rpatch@example.com">
         <label for="n-to">Mail recipients</label><input id="n-to" maxlength="2000" placeholder="ops@example.com, oncall@example.com" aria-describedby="n-to-help">
         <span></span><span class="muted help" id="n-to-help">Several addresses separated by commas.</span>
-        <span></span><span class="row"><button class="primary" type="submit">Save</button></span>
         </fieldset>
+        <fieldset id="n-events-fields" class="events" disabled>
+          <legend>Host events</legend>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Event</th><th>Notify</th><th>Threshold</th></tr></thead>
+              <tbody id="n-events"></tbody>
+            </table>
+          </div>
+          <p class="muted help">Checked every 10 minutes. While a condition lasts it is notified once a day, and once more when it is resolved. These events go to webhooks and mail.</p>
+        </fieldset>
+        <div class="row"><button class="primary" type="submit" id="n-save" disabled>Save</button><button type="button" id="n-test" aria-describedby="n-test-help">Send test</button><span class="muted help" id="n-test-help">Sends to every saved target, also while notifications are off.</span></div>
+        <ul id="n-test-results" class="plain" role="status"></ul>
       </form>
-      <p class="muted note">Webhooks receive window summaries, stopped and missed windows, failed jobs and slow patches. Mail is sent for window summaries, stopped windows and missed windows. Webhook URLs must point to a public address.</p>
+      <p class="muted note">Webhooks receive window summaries, stopped, missed and blocked windows, failed jobs, slow patches and the host events above. Mail is sent for window summaries, stopped, missed and blocked windows and the host events. Webhook URLs must point to a public address.</p>
     </div>
   </section>
 

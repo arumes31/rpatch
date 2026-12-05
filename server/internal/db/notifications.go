@@ -18,6 +18,50 @@ type Notifications struct {
 	SMTPPass   string `json:"smtp_pass"`
 	MailFrom   string `json:"mail_from"`
 	MailTo     string `json:"mail_to"`
+	// Events switches the host condition events on or off and sets their
+	// thresholds (see ConditionEvents); missing entries take the defaults.
+	Events map[string]EventRule `json:"events"`
+}
+
+// EventRule is the switch and threshold of one condition event.
+type EventRule struct {
+	On        *bool `json:"on"`
+	Threshold int   `json:"threshold"`
+}
+
+// ConditionEvents are the host condition events in display order, with
+// their default threshold and its unit.
+var ConditionEvents = []struct {
+	Name, Unit string
+	Default    int
+}{
+	{"host_offline", "hours", 24},
+	{"disk_full", "percent", 90},
+	{"reboot_pending", "days", 7},
+	{"security_pending", "days", 7},
+	{"enrollment_expiring", "days", 7},
+	{"agent_outdated", "days", 7},
+	{"clock_skew", "minutes", 5},
+}
+
+// WithDefaults returns n with an entry for every condition event: a missing
+// switch is on, a missing (or non-positive) threshold is the default.
+// Unknown events are dropped.
+func (n Notifications) WithDefaults() Notifications {
+	events := make(map[string]EventRule, len(ConditionEvents))
+	for _, e := range ConditionEvents {
+		r := n.Events[e.Name]
+		if r.On == nil {
+			on := true
+			r.On = &on
+		}
+		if r.Threshold <= 0 {
+			r.Threshold = e.Default
+		}
+		events[e.Name] = r
+	}
+	n.Events = events
+	return n
 }
 
 // GetNotifications returns the stored settings; saved is false while none
@@ -28,9 +72,10 @@ func GetNotifications() (n Notifications, saved bool, err error) {
 	}
 	var raw sql.NullString
 	if err := DB.QueryRow(`SELECT notifications::text FROM settings WHERE id = 1`).Scan(&raw); err != nil || !raw.Valid {
-		return n, false, err
+		return n.WithDefaults(), false, err
 	}
-	return n, true, json.Unmarshal([]byte(raw.String), &n)
+	err = json.Unmarshal([]byte(raw.String), &n)
+	return n.WithDefaults(), true, err
 }
 
 // SaveNotifications stores the settings.

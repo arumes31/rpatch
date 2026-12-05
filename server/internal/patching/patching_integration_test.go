@@ -92,7 +92,7 @@ func enroll(t *testing.T, id, host, boot string, slot int) {
 	if err := db.EnrollNode(id, "nonce-"+id, time.Now().Add(10*time.Minute), "tok-"+id, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.UpdateHeartbeat(id, host, "linux", "Debian", "6.1", boot, "test", false, nil); err != nil {
+	if _, err := db.UpdateHeartbeat(id, host, "linux", "Debian", "6.1", boot, "test", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.PatchNode(id, db.NodePatch{Slot: &slot}); err != nil {
@@ -282,11 +282,11 @@ func TestSchedulerRunNow(t *testing.T) {
 	enroll(t, "n1", "host", "boot", 1) // offline: skipped
 	f := &fakeFleet{online: map[string]bool{}}
 	installFake(t, f)
-	s := &Scheduler{runNow: make(chan int, 1)}
+	s := &Scheduler{wake: make(chan struct{}, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.Start(ctx)
 	t.Cleanup(func() { cancel(); <-s.Done() })
-	if !s.RunNow(0) {
+	if _, err := s.RunNow(0, "all hosts"); err != nil {
 		t.Fatal("RunNow refused")
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -469,7 +469,7 @@ func TestAgentRollout(t *testing.T) {
 	f.respond = func(node string, cmd models.CommandPayload) {
 		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
 		if node != "r2" { // r2 never comes back with the new version
-			_, _ = db.UpdateHeartbeat(node, node, "linux", "Debian", "6.1", "boot", "v2", false, nil)
+			_, _ = db.UpdateHeartbeat(node, node, "linux", "Debian", "6.1", "boot", "v2", false, nil, nil)
 		}
 	}
 	installFake(t, f)

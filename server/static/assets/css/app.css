@@ -211,3 +211,9 @@ th[aria-sort=descending] .sort::after { content: " \2193"; }
 .dialog h2 { margin: 0 0 var(--s3); font-size: var(--fs-lg); }
 .dialog p { margin: 0 0 var(--s5); color: var(--muted); }
 .dialog .row { justify-content: flex-end; }
+/* Notifications: host events and test results */
+fieldset.events { border: 0; margin: 0; padding: 0 var(--s4); min-width: 0; }
+fieldset.events legend { font-weight: 600; padding: 0; margin-bottom: var(--s2); }
+input.num { width: 6rem; }
+#n-form > .row { padding: var(--s3) var(--s4); }
+ul.plain { list-style: none; margin: 0; padding: 0 var(--s4) var(--s3); }

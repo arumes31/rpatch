@@ -94,6 +94,8 @@ type HeartbeatPayload struct {
 	AgentVersion string       `json:"agent_version"`
 	RebootNeeded bool         `json:"reboot_needed"`
 	Metrics      *HostMetrics `json:"metrics,omitempty"`
+	// Time lets the server detect clock skew (older servers ignore it).
+	Time int64 `json:"time,omitempty"`
 }
 
 type CommandPayload struct {
@@ -513,6 +515,7 @@ func newHeartbeat(nodeID string, pm updater.PackageManager) HeartbeatPayload {
 		AgentVersion: Version,
 		RebootNeeded: pm.RebootRequired(),
 		Metrics:      collectMetrics(),
+		Time:         time.Now().Unix(),
 	}
 }
 

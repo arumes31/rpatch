@@ -24,7 +24,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if err := EnrollNode(node, "jobs-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := UpdateHeartbeat(node, "host-a", "linux", "Debian GNU/Linux 12 (bookworm)", "6.1.0", "boot-1", "v1", false, nil); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-a", "linux", "Debian GNU/Linux 12 (bookworm)", "6.1.0", "boot-1", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	nodes, err := ListNodes()
@@ -85,13 +85,13 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(id); j.State != "rebooting" || j.FinishedAt != nil {
 		t.Fatalf("reboot job before return: %+v", j)
 	}
-	if done, err := UpdateHeartbeat(node, "host-a", "linux", "Debian", "6.1.0", "boot-1", "v1", true, nil); err != nil || len(done) != 0 {
+	if done, err := UpdateHeartbeat(node, "host-a", "linux", "Debian", "6.1.0", "boot-1", "v1", true, nil, nil); err != nil || len(done) != 0 {
 		t.Fatalf("same boot ID confirmed a reboot: %v %v", done, err)
 	}
 	if j, _ := GetJob(id); j.State != "rebooting" {
 		t.Fatal("same boot ID confirmed a reboot")
 	}
-	if done, err := UpdateHeartbeat(node, "host-a", "linux", "Debian", "6.1.0", "boot-2", "v1", false, nil); err != nil || len(done) != 1 || done[0] != id {
+	if done, err := UpdateHeartbeat(node, "host-a", "linux", "Debian", "6.1.0", "boot-2", "v1", false, nil, nil); err != nil || len(done) != 1 || done[0] != id {
 		t.Fatalf("confirmed: %v %v", done, err)
 	}
 	if j, _ := GetJob(id); j.State != "ok" || j.FinishedAt == nil {
@@ -192,24 +192,24 @@ func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
 	if err := EnrollNode(node, "metrics-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); string(n.Metrics) != "null" || n.DisplayName != "" {
 		t.Fatalf("defaults: %q %q", n.Metrics, n.DisplayName)
 	}
-	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"load1":1.5}`)); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"load1":1.5}`), nil); err != nil {
 		t.Fatal(err)
 	}
 	// Without metrics (older agents) the stored ones stay.
-	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); !strings.Contains(string(n.Metrics), `"load1": 1.5`) {
 		t.Fatalf("node: %q", n.Metrics)
 	}
 	// Changed metrics replace the stored ones.
-	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"load1": 2}`)); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"load1": 2}`), nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); !strings.Contains(string(n.Metrics), `"load1": 2`) {
