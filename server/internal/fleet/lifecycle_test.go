@@ -47,19 +47,9 @@ func TestAgentLifecycleAndCommandDelivery(t *testing.T) {
 	manager := &AgentManager{}
 	manager.Reset()
 	peer, client := socketPair(t)
-	manager.Register("node", peer, models.HeartbeatPayload{MacAddress: "node", Hostname: "host", OS: "linux", Kernel: "6"})
-	nodes := manager.GetNodes()
-	if len(nodes) != 1 || nodes[0].Hostname != "host" || nodes[0].Status != "Online" {
-		t.Fatalf("registration missing: %+v", nodes)
-	}
-	nodes[0].Hostname = "mutated"
-	if manager.GetNodes()[0].Hostname != "host" {
-		t.Fatal("GetNodes exposed internal state")
-	}
-	manager.SetStatus("node", "patching")
-	manager.SetStatus("unknown", "offline")
-	if manager.GetNodes()[0].Status != "patching" {
-		t.Fatal("status not updated")
+	manager.Register("node", peer)
+	if !manager.IsOnline("node") {
+		t.Fatal("registration missing")
 	}
 	if err := manager.SendCommand("node", models.CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"curl"}}); err != nil {
 		t.Fatal(err)
@@ -78,7 +68,7 @@ func TestAgentLifecycleAndCommandDelivery(t *testing.T) {
 		t.Fatalf("wrong command: %+v", message)
 	}
 	replacement, _ := socketPair(t)
-	manager.Register("node", replacement, models.HeartbeatPayload{MacAddress: "node", Hostname: "replacement"})
+	manager.Register("node", replacement)
 	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -90,47 +80,8 @@ func TestAgentLifecycleAndCommandDelivery(t *testing.T) {
 			t.Fatal("old connection timed out instead of being closed")
 		}
 	}
-	if !manager.AcquireJob("node", "job") {
-		t.Fatal("could not acquire job")
-	}
-	if manager.AcquireJob("node", "conflicting-job") {
-		t.Fatal("accepted concurrent jobs for the same node")
-	}
-	manager.ReleaseJob("node")
-	if !manager.AcquireJob("node", "next-job") {
-		t.Fatal("released node remained busy")
-	}
-	manager.Unregister("node")
-	if manager.GetNodes()[0].Status != "offline" {
-		t.Fatal("unregister did not mark offline")
-	}
-	if err := manager.SendCommand("node", models.CommandPayload{}); !errors.Is(err, models.ErrAgentOffline) {
+	if err := manager.SendCommand("unknown", models.CommandPayload{}); !errors.Is(err, models.ErrAgentOffline) {
 		t.Fatalf("offline command: %v", err)
-	}
-	if !manager.AcquireJob("node", "replacement-job") {
-		t.Fatal("unregister leaked active job")
-	}
-	manager.Unregister("unknown")
-}
-
-func TestPruneRemovesOnlyStaleAndInvalidHeartbeats(t *testing.T) {
-	manager := &AgentManager{}
-	manager.Reset()
-	for id, stamp := range map[string]string{"fresh": time.Now().Format(time.RFC3339), "old": time.Now().Add(-time.Hour).Format(time.RFC3339), "invalid": "bad"} {
-		manager.details[id] = &models.AgentDetails{MacAddress: id, LastHeartbeat: stamp}
-		manager.activeJobs[id] = "job"
-	}
-	manager.PruneStaleAgents(time.Minute)
-	nodes := manager.GetNodes()
-	if len(nodes) != 1 || nodes[0].MacAddress != "fresh" {
-		t.Fatalf("incorrect remaining nodes: %+v", nodes)
-	}
-	if !manager.AcquireJob("old", "new") || !manager.AcquireJob("invalid", "new") {
-		t.Fatal("pruning leaked active jobs")
-	}
-	manager.Reset()
-	if len(manager.GetNodes()) != 0 {
-		t.Fatal("reset did not clear nodes")
 	}
 }
 
@@ -139,23 +90,23 @@ func TestUnregisterConnIgnoresReplacedConnection(t *testing.T) {
 	manager.Reset()
 	first, _ := socketPair(t)
 	second, _ := socketPair(t)
-	manager.Register("node", first, models.HeartbeatPayload{Hostname: "host"})
+	manager.Register("node", first)
 	// Re-registering the same connection (a later heartbeat) must keep it open.
-	manager.Register("node", first, models.HeartbeatPayload{Hostname: "host"})
+	manager.Register("node", first)
 	if err := manager.SendCommand("node", models.CommandPayload{ID: "job"}); err != nil {
 		t.Fatalf("heartbeat closed its own connection: %v", err)
 	}
-	manager.Register("node", second, models.HeartbeatPayload{Hostname: "host"})
+	manager.Register("node", second)
 	if manager.UnregisterConn("node", first) {
 		t.Fatal("replaced connection evicted its successor")
 	}
-	if manager.GetNodes()[0].Status != "Online" {
+	if !manager.IsOnline("node") {
 		t.Fatal("successor marked offline")
 	}
 	if !manager.UnregisterConn("node", second) {
 		t.Fatal("current connection not unregistered")
 	}
-	if manager.GetNodes()[0].Status != "offline" {
+	if manager.IsOnline("node") {
 		t.Fatal("unregister did not mark offline")
 	}
 	if manager.UnregisterConn("node", second) {
@@ -173,7 +124,7 @@ func TestSendCommandSignsWhenKeyConfigured(t *testing.T) {
 	manager := &AgentManager{}
 	manager.Reset()
 	peer, client := socketPair(t)
-	manager.Register("node", peer, models.HeartbeatPayload{Hostname: "host"})
+	manager.Register("node", peer)
 	if err := manager.SendCommand("node", models.CommandPayload{ID: "job", Action: "check_updates"}); err != nil {
 		t.Fatal(err)
 	}
@@ -198,21 +149,12 @@ func TestDisconnectClosesAndUnregistersNode(t *testing.T) {
 		t.Fatal("disconnected a node that was never registered")
 	}
 	conn, peer := socketPair(t)
-	manager.Register("node", conn, models.HeartbeatPayload{Hostname: "host"})
-	if !manager.AcquireJob("node", "job") {
-		t.Fatal("could not acquire job")
-	}
+	manager.Register("node", conn)
 	if !manager.Disconnect("node") {
 		t.Fatal("registered node was not disconnected")
 	}
 	if err := manager.SendCommand("node", models.CommandPayload{ID: "after"}); err != models.ErrAgentOffline {
 		t.Fatalf("disconnected node still reachable: %v", err)
-	}
-	if manager.GetNodes()[0].Status != "offline" {
-		t.Fatal("disconnect did not mark the node offline")
-	}
-	if !manager.AcquireJob("node", "next") {
-		t.Fatal("disconnect did not release the active job")
 	}
 	_ = peer.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, _, err := peer.ReadMessage(); err == nil {

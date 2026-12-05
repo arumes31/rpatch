@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coreos/go-systemd/v22/daemon"
 )
@@ -90,26 +91,42 @@ func TestJobProgress(t *testing.T) {
 	if _, ok := p.take(); ok {
 		t.Fatal("progress without a job")
 	}
+	chunk := func() string {
+		t.Helper()
+		data, ok := p.take()
+		if !ok {
+			t.Fatal("no progress after output")
+		}
+		var raw map[string]any
+		_ = json.Unmarshal(data, &raw)
+		if raw["job_id"] != "job-1" || raw["append"] != true {
+			t.Fatalf("progress message: %v", raw)
+		}
+		return raw["output"].(string)
+	}
 	p.start("job-1")
-	_, _ = p.Write([]byte(strings.Repeat("x", maxResultOutput)))
-	_, _ = p.Write([]byte("tail"))
-	data, ok := p.take()
-	if !ok {
-		t.Fatal("no progress after output")
+	want := strings.Repeat("ä", progressChunk) + "tail" // 2 bytes each: chunks must not split one
+	_, _ = p.Write([]byte(want))
+	first := chunk()
+	if len(first) > progressChunk || !utf8.ValidString(first) {
+		t.Fatalf("first chunk: %d bytes, valid UTF-8 %v", len(first), utf8.ValidString(first))
 	}
-	var msg map[string]string
-	if err := json.Unmarshal(data, &msg); err != nil || msg["job_id"] != "job-1" || len(msg["output"]) != maxResultOutput || !strings.HasSuffix(msg["output"], "tail") {
-		t.Fatalf("progress message: %v %d", err, len(msg["output"]))
-	}
-	if _, ok := p.take(); ok {
-		t.Fatal("unchanged output sent again")
-	}
-	p.resend() // a failed send keeps the snapshot for the next connection
-	if _, ok := p.take(); !ok {
-		t.Fatal("snapshot lost after a failed send")
-	}
-	p.stop()
+	p.resend() // a failed send keeps the chunk for the next connection
+	got := ""
+	p.stop() // output written before the job ended is still handed out
 	_, _ = p.Write([]byte("late"))
+	for {
+		data, ok := p.take()
+		if !ok {
+			break
+		}
+		var raw map[string]any
+		_ = json.Unmarshal(data, &raw)
+		got += raw["output"].(string)
+	}
+	if got != want {
+		t.Fatalf("output lost or repeated: %d bytes, want %d", len(got), len(want))
+	}
 	if _, ok := p.take(); ok {
 		t.Fatal("progress after the job ended")
 	}

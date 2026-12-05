@@ -99,35 +99,16 @@ func TestHandleNodeAction(t *testing.T) {
 	}
 }
 
-func TestHandleSettingsValidation(t *testing.T) {
-	old := saveSettings
-	t.Cleanup(func() { saveSettings = old })
-	var saved *db.Settings
-	saveSettings = func(s db.Settings) error { saved = &s; return nil }
-	for body, want := range map[string]int{
-		`{"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true}`: http.StatusNoContent,
-		`{"window_start":"05:00","window_end":"03:00","timezone":"Europe/Vienna","enabled":true}`: http.StatusBadRequest,
-		`{"window_start":"3am","window_end":"05:30","timezone":"Europe/Vienna","enabled":true}`:   http.StatusBadRequest,
-		`{"window_start":"03:00","window_end":"05:30","timezone":"Mars/Base","enabled":true}`:     http.StatusBadRequest,
-	} {
-		saved = nil
-		rr := httptest.NewRecorder()
-		HandleSettings(rr, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
-		if rr.Code != want || (want == http.StatusNoContent) != (saved != nil) {
-			t.Errorf("%s: got %d (saved=%v)", body, rr.Code, saved != nil)
-		}
-	}
-}
-
 func TestHandleNodePolicy(t *testing.T) {
-	old := setNodePolicy
-	t.Cleanup(func() { setNodePolicy = old })
-	var got [3]any
-	setNodePolicy = func(id string, autoReboot, excluded bool, slot int) error {
+	old, oldGet := patchNode, getSchedule
+	t.Cleanup(func() { patchNode, getSchedule = old, oldGet })
+	getSchedule = func(int) (db.Schedule, error) { return db.Schedule{}, sql.ErrNoRows }
+	var got db.NodePatch
+	patchNode = func(id string, p db.NodePatch) error {
 		if id == "missing" {
 			return sql.ErrNoRows
 		}
-		got = [3]any{autoReboot, excluded, slot}
+		got = p
 		return nil
 	}
 	mux := http.NewServeMux()
@@ -137,8 +118,12 @@ func TestHandleNodePolicy(t *testing.T) {
 		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPut, "/api/v1/nodes/"+id+"/policy", strings.NewReader(body)))
 		return rr.Code
 	}
-	if c := do("n1", `{"auto_reboot":false,"excluded":true,"slot":999}`); c != http.StatusNoContent || got != [3]any{false, true, 999} {
-		t.Errorf("save: %d %v", c, got)
+	if c := do("n1", `{"auto_reboot":false,"excluded":true,"slot":999}`); c != http.StatusNoContent || *got.AutoReboot || !*got.Excluded || *got.Slot != 999 {
+		t.Errorf("save: %d %+v", c, got)
+	}
+	// Only the named fields change.
+	if c := do("n1", `{"excluded":false}`); c != http.StatusNoContent || got.AutoReboot != nil || got.Slot != nil || *got.Excluded {
+		t.Errorf("partial: %d %+v", c, got)
 	}
 	if c := do("n1", `{"slot":-1}`); c != http.StatusBadRequest {
 		t.Errorf("negative slot: %d", c)
@@ -177,20 +162,24 @@ func TestHandleJobsAndJob(t *testing.T) {
 	if rr.Code != http.StatusNotFound {
 		t.Errorf("missing job: %d", rr.Code)
 	}
+	// A running job answers ?offset= with the output added since then.
+	getJob = func(string) (db.Job, error) { return db.Job{ID: "j1", State: "sent", Output: "aä-new"}, nil }
+	for query, want := range map[string]string{
+		"?offset=3":  `"output":"-new","reboot_needed":null,"containers_updated":0`,
+		"?offset=2":  `"output":"aä-new"`, // inside a character: everything
+		"?offset=99": `"output":"aä-new"`,
+		"":           `"output_from":0,"output_offset":7`,
+	} {
+		rr = httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v1/jobs/j1"+query, nil))
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("job%s: %s", query, rr.Body.String())
+		}
+	}
 }
 
-func TestHandleSettingsGetAndWindow(t *testing.T) {
-	old := getSettings
-	t.Cleanup(func() { getSettings = old })
-	getSettings = func() (db.Settings, error) {
-		return db.Settings{Schedule: db.Schedule{WindowStart: "03:00", WindowEnd: "05:30", Timezone: "Europe/Vienna", Enabled: true}}, nil
-	}
+func TestWindowStatusAndRun(t *testing.T) {
 	rr := httptest.NewRecorder()
-	HandleSettings(rr, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
-	if !strings.Contains(rr.Body.String(), `"timezone":"Europe/Vienna"`) {
-		t.Errorf("settings: %s", rr.Body.String())
-	}
-	rr = httptest.NewRecorder()
 	HandleWindowStatus(rr, httptest.NewRequest(http.MethodGet, "/api/v1/window", nil))
 	if !strings.Contains(rr.Body.String(), `"running":false`) {
 		t.Errorf("window: %s", rr.Body.String())
@@ -232,12 +221,11 @@ func TestHandleAgentDownload(t *testing.T) {
 }
 
 func TestHandleNodePolicyDisplayName(t *testing.T) {
-	oldPolicy, oldName := setNodePolicy, setDisplayName
-	t.Cleanup(func() { setNodePolicy, setDisplayName = oldPolicy, oldName })
-	policyCalls := 0
-	setNodePolicy = func(string, bool, bool, int) error { policyCalls++; return nil }
+	old := patchNode
+	t.Cleanup(func() { patchNode = old })
 	var name *string
-	setDisplayName = func(_ string, n string) error { name = &n; return nil }
+	var last db.NodePatch
+	patchNode = func(_ string, p db.NodePatch) error { name, last = p.DisplayName, p; return nil }
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", HandleNodePolicy)
 	do := func(body string) int {
@@ -251,37 +239,14 @@ func TestHandleNodePolicyDisplayName(t *testing.T) {
 	if c := do(`{"slot":1,"display_name":"  Mail server  "}`); c != http.StatusNoContent || name == nil || *name != "Mail server" {
 		t.Fatalf("name: %d %v", c, name)
 	}
-	before := policyCalls
-	if c := do(`{"display_name":"Renamed"}`); c != http.StatusNoContent || *name != "Renamed" || policyCalls != before {
-		t.Fatalf("a rename changed the policy: %d calls %d->%d", c, before, policyCalls)
+	if c := do(`{"display_name":"Renamed"}`); c != http.StatusNoContent || *name != "Renamed" || last.Slot != nil || last.AutoReboot != nil || last.Excluded != nil {
+		t.Fatalf("a rename changed the policy: %d %+v", c, last)
 	}
 	if c := do(`{"slot":1,"display_name":"bad\u0007"}`); c != http.StatusBadRequest {
 		t.Fatalf("control character accepted: %d", c)
 	}
 	if c := do(`{"slot":1,"display_name":"` + strings.Repeat("x", 101) + `"}`); c != http.StatusBadRequest {
 		t.Fatalf("long name accepted: %d", c)
-	}
-}
-
-func TestHandleSettingsBlackout(t *testing.T) {
-	old := saveSettings
-	t.Cleanup(func() { saveSettings = old })
-	var saved db.Settings
-	saveSettings = func(s db.Settings) error { saved = s; return nil }
-	do := func(body string) int {
-		rr := httptest.NewRecorder()
-		HandleSettings(rr, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
-		return rr.Code
-	}
-	base := `"window_start":"03:00","window_end":"05:30","timezone":"Europe/Vienna","enabled":true`
-	if c := do(`{` + base + `,"blackout_dates":["2026-12-24","2026-12-31"]}`); c != http.StatusNoContent || len(saved.BlackoutDates) != 2 {
-		t.Fatalf("save: %d %v", c, saved.BlackoutDates)
-	}
-	if c := do(`{` + base + `}`); c != http.StatusNoContent || saved.BlackoutDates == nil || len(saved.BlackoutDates) != 0 {
-		t.Fatalf("default blackout dates: %d %v", c, saved.BlackoutDates)
-	}
-	if c := do(`{` + base + `,"blackout_dates":["24.12.2026"]}`); c != http.StatusBadRequest {
-		t.Fatalf("bad date accepted: %d", c)
 	}
 }
 

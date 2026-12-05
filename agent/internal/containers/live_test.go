@@ -4,9 +4,21 @@ package containers
 
 import (
 	"context"
+	"net/http"
+	"os"
 	"testing"
 	"time"
 )
+
+// Available reports whether a Docker daemon answers on Socket.
+func Available() bool {
+	if _, err := os.Stat(Socket); err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return newSocketClient().do(ctx, http.MethodGet, "/_ping", nil, nil) == nil
+}
 
 // TestLive runs against the real daemon on Socket; only containers labelled
 // com.centurylinklabs.watchtower.enable=true are touched.

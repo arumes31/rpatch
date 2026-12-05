@@ -15,8 +15,8 @@ import (
 	"github.com/arumes31/rpatch/server/internal/auth"
 	"github.com/arumes31/rpatch/server/internal/cmdsign"
 	"github.com/arumes31/rpatch/server/internal/db"
-	"github.com/arumes31/rpatch/server/internal/orchestration"
 	"github.com/arumes31/rpatch/server/internal/patching"
+	"github.com/arumes31/rpatch/server/internal/webhooks"
 	"github.com/arumes31/rpatch/server/internal/websocket"
 	"github.com/arumes31/rpatch/server/static"
 )
@@ -29,7 +29,6 @@ func main() {
 	patching.AgentVersion = Version
 	log.Println("Starting rpatch Server (Control Plane)...")
 	auth.InitSecrets()
-	websocket.InitSecrets()
 	if err := cmdsign.Init(); err != nil {
 		log.Fatalf("Invalid command signing key: %v", err)
 	}
@@ -39,22 +38,18 @@ func main() {
 		log.Println("WARNING: COMMAND_SIGNING_KEY is not set; agent commands are sent unsigned.")
 	}
 
-	// Initialize Worker Pool
-	pool := orchestration.NewWorkerPool(10)
-	pool.Start()
-	log.Println("Worker pool started.")
-
 	dbURL := os.Getenv("DB_URL")
-	if dbURL != "" {
-		log.Printf("Connecting to DB...")
-		if err := db.Init(dbURL); err != nil {
-			log.Fatalf("DB Init failed: %v", err)
-		}
-		schedCtx, stopScheduler := context.WithCancel(context.Background())
-		defer stopScheduler()
-		patching.Default.Start(schedCtx)
-		log.Println("Patch scheduler started.")
+	if dbURL == "" {
+		log.Fatal("DB_URL is not set; rpatch needs its PostgreSQL database")
 	}
+	log.Printf("Connecting to DB...")
+	if err := db.Init(dbURL); err != nil {
+		log.Fatalf("DB Init failed: %v", err)
+	}
+	importNotifications()
+	schedCtx, stopScheduler := context.WithCancel(context.Background())
+	patching.Default.Start(schedCtx)
+	log.Println("Patch scheduler started.")
 
 	mux := newMux()
 
@@ -110,16 +105,38 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	pool.Stop()
-	pool.Wait()
-	if db.DB != nil {
-		_ = db.DB.Close()
+	// The scheduler stops at its next poll; the database closes last, after
+	// the requests that still use it.
+	stopScheduler()
+	select {
+	case <-patching.Default.Done():
+	case <-ctx.Done():
 	}
-
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+		log.Printf("Server forced to shutdown: %v", err)
 	}
+	_ = db.DB.Close()
 	log.Println("Server stopped")
+}
+
+// importNotifications stores the notification targets of the environment
+// (SLACK_WEBHOOK_URL, SMTP_HOST, ...) once, for installations from before
+// the Notifications page. Without them notifications stay off.
+func importNotifications() {
+	_, saved, err := db.GetNotifications()
+	if err != nil {
+		log.Printf("Reading notification settings failed: %v", err)
+		return
+	}
+	n, found := webhooks.FromEnv()
+	if saved || !found {
+		return
+	}
+	if err := db.SaveNotifications(n); err != nil {
+		log.Printf("Importing notification settings from the environment failed: %v", err)
+		return
+	}
+	log.Println("Notification settings imported from the environment; change them on the Notifications page.")
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -154,8 +171,6 @@ func newMux() *http.ServeMux {
 	// Health check
 	mux.HandleFunc("/health", handleHealth)
 
-	// Use embedded FS for static files
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(static.FS))))
 	// Pages reference /assets/... and /favicon.png at the root.
 	mux.Handle("/assets/", http.FileServer(http.FS(static.FS)))
 	mux.Handle("/favicon.png", http.FileServer(http.FS(static.FS)))
@@ -182,8 +197,8 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", api.AuthMiddleware(api.HandleNodePolicy))
 	mux.HandleFunc("GET /api/v1/jobs", api.AuthMiddleware(api.HandleJobs))
 	mux.HandleFunc("GET /api/v1/jobs/{id}", api.AuthMiddleware(api.HandleJob))
-	mux.HandleFunc("GET /api/v1/settings", api.AuthMiddleware(api.HandleSettings))
-	mux.HandleFunc("PUT /api/v1/settings", api.AuthMiddleware(api.HandleSettings))
+	mux.HandleFunc("GET /api/v1/notifications", api.AuthMiddleware(api.HandleNotifications))
+	mux.HandleFunc("PUT /api/v1/notifications", api.AuthMiddleware(api.HandleNotifications))
 	mux.HandleFunc("GET /api/v1/schedules", api.AuthMiddleware(api.HandleSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", api.AuthMiddleware(api.HandleSchedules))
 	mux.HandleFunc("PUT /api/v1/schedules/{id}", api.AuthMiddleware(api.HandleSchedule))

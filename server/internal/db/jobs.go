@@ -54,6 +54,14 @@ func IsContainerAction(action string) bool {
 	return action == "check_containers" || action == "update_containers"
 }
 
+// Name is the name shown to people: the display name, or the hostname.
+func (n Node) Name() string {
+	if n.DisplayName != "" {
+		return n.DisplayName
+	}
+	return n.Hostname
+}
+
 // HasDocker reports whether the node's agent reported a Docker daemon.
 func (n Node) HasDocker() bool {
 	var m struct {
@@ -64,17 +72,19 @@ func (n Node) HasDocker() bool {
 
 // Job is one command sent to an agent.
 type Job struct {
-	ID           string     `json:"id"`
-	NodeID       string     `json:"node_id"`
-	Hostname     string     `json:"hostname"`
-	Action       string     `json:"action"`
-	State        string     `json:"state"`
-	Trigger      string     `json:"trigger"`
-	Error        string     `json:"error,omitempty"`
-	Output       string     `json:"output,omitempty"`
-	RebootNeeded *bool      `json:"reboot_needed"`
-	CreatedAt    time.Time  `json:"created_at"`
-	FinishedAt   *time.Time `json:"finished_at"`
+	ID           string `json:"id"`
+	NodeID       string `json:"node_id"`
+	Hostname     string `json:"hostname"`
+	Action       string `json:"action"`
+	State        string `json:"state"`
+	Trigger      string `json:"trigger"`
+	Error        string `json:"error,omitempty"`
+	Output       string `json:"output,omitempty"`
+	RebootNeeded *bool  `json:"reboot_needed"`
+	// ContainersUpdated is what a container job reported (0 for other jobs).
+	ContainersUpdated int        `json:"containers_updated"`
+	CreatedAt         time.Time  `json:"created_at"`
+	FinishedAt        *time.Time `json:"finished_at"`
 }
 
 // Schedule is a daily patch window. Every node belongs to one schedule;
@@ -95,12 +105,6 @@ type Schedule struct {
 
 // DefaultSchedule is the schedule of new nodes.
 const DefaultSchedule = 1
-
-// Settings is the default schedule plus the global pause switch.
-type Settings struct {
-	Schedule
-	Paused bool `json:"paused"`
-}
 
 const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_version,''), COALESCE(kernel_version,''),
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
@@ -177,27 +181,21 @@ func SaveMetrics(id string, metrics []byte) error {
 	return err
 }
 
-// SetDisplayName sets the name the UI shows for a node ("" shows the hostname).
-func SetDisplayName(id, name string) error {
-	if DB == nil {
-		return errNoDB
-	}
-	res, err := DB.Exec(`UPDATE nodes SET display_name = NULLIF($2::varchar,'') WHERE mac_address = $1`, id, name)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
+// MaxJobOutput caps the live output kept for a running job (bytes).
+const MaxJobOutput = 1 << 20
 
-// UpdateJobProgress stores the live output of a job that is still running.
-func UpdateJobProgress(nodeID, jobID, output string) error {
+// UpdateJobProgress stores live output of a job that is still running:
+// appended to what is stored (until MaxJobOutput), or replacing it for
+// agents that send their whole output tail each time.
+func UpdateJobProgress(nodeID, jobID, output string, appendChunk bool) error {
 	if DB == nil {
 		return errNoDB
 	}
-	_, err := DB.Exec(`UPDATE jobs SET output = $3 WHERE id = $1 AND node_id = $2 AND state = 'sent'`, jobID, nodeID, output)
+	_, err := DB.Exec(`UPDATE jobs SET output = CASE
+			WHEN NOT $4::bool THEN $3::text
+			WHEN octet_length(COALESCE(output,'')) < $5::int THEN COALESCE(output,'') || $3::text
+			ELSE output END
+		WHERE id = $1 AND node_id = $2 AND state = 'sent'`, jobID, nodeID, output, appendChunk, MaxJobOutput)
 	return err
 }
 
@@ -239,12 +237,35 @@ func SetPaused(paused bool) error {
 	return err
 }
 
-// SetNodePolicy updates the per-node patch policy.
-func SetNodePolicy(id string, autoReboot, excluded bool, slot int) error {
+// NodePatch holds the node settings to change; nil fields keep their value.
+// DisplayName "" shows the hostname again. ContainerScheduleID belongs to
+// ContainerMode: it is stored (or cleared) whenever the mode is set.
+type NodePatch struct {
+	AutoReboot          *bool
+	Excluded            *bool
+	Slot                *int
+	DisplayName         *string
+	ScheduleID          *int
+	ContainerMode       *string
+	ContainerScheduleID *int
+}
+
+// PatchNode applies p in one statement, so a request changes everything or
+// nothing. sql.ErrNoRows: unknown node, or a schedule of the wrong kind.
+func PatchNode(id string, p NodePatch) error {
 	if DB == nil {
 		return errNoDB
 	}
-	res, err := DB.Exec(`UPDATE nodes SET auto_reboot = $2, excluded = $3, slot = $4 WHERE mac_address = $1`, id, autoReboot, excluded, slot)
+	res, err := DB.Exec(`UPDATE nodes SET
+			auto_reboot = COALESCE($2::bool, auto_reboot), excluded = COALESCE($3::bool, excluded), slot = COALESCE($4::int, slot),
+			display_name = CASE WHEN $5::varchar IS NULL THEN display_name ELSE NULLIF($5::varchar,'') END,
+			schedule_id = COALESCE($6::int, schedule_id),
+			container_mode = COALESCE($7::varchar, container_mode),
+			container_schedule_id = CASE WHEN $7::varchar IS NULL THEN container_schedule_id ELSE $8::int END
+		WHERE mac_address = $1
+			AND ($6::int IS NULL OR EXISTS (SELECT 1 FROM patch_schedules WHERE id = $6::int AND kind = 'hosts'))
+			AND ($8::int IS NULL OR EXISTS (SELECT 1 FROM patch_schedules WHERE id = $8::int AND kind = 'containers'))`,
+		id, p.AutoReboot, p.Excluded, p.Slot, p.DisplayName, p.ScheduleID, p.ContainerMode, p.ContainerScheduleID)
 	if err != nil {
 		return err
 	}
@@ -254,8 +275,12 @@ func SetNodePolicy(id string, autoReboot, excluded bool, slot int) error {
 	return nil
 }
 
+// ErrNodeBusy is returned by CreateJob when the node already has an open job.
+var ErrNodeBusy = errors.New("node already has an open job")
+
 // CreateJob records a job before it is sent. bootID is the node's boot ID at
-// that moment, used to confirm a reboot.
+// that moment, used to confirm a reboot. A node has one open job at a time
+// (ErrNodeBusy).
 func CreateJob(nodeID, action, trigger, bootID string) (string, error) {
 	if DB == nil {
 		return "", errNoDB
@@ -263,6 +288,9 @@ func CreateJob(nodeID, action, trigger, bootID string) (string, error) {
 	var id string
 	err := DB.QueryRow(`INSERT INTO jobs (node_id, action, trigger, boot_id_before) VALUES ($1, $2, $3, NULLIF($4::varchar,'')) RETURNING id`,
 		nodeID, action, trigger, bootID).Scan(&id)
+	if IsUniqueViolation(err) { // idx_jobs_one_open
+		return "", ErrNodeBusy
+	}
 	return id, err
 }
 
@@ -282,7 +310,7 @@ func FailJob(id, reason string) error {
 // packages is the pending package list (JSON) of a check, nil to keep the
 // stored one, or "null" to mark it unknown; a successful apply_updates
 // clears it.
-func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending, containersPending int, packages []byte) error {
+func RecordResult(nodeID, jobID, action string, success bool, errText, output string, rebootNeeded bool, pending, containersPending, containersUpdated int, packages []byte) error {
 	if DB == nil {
 		return errNoDB
 	}
@@ -300,8 +328,9 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 		state = "ok"
 	}
 	res, err := tx.Exec(`UPDATE jobs SET state = $3::varchar, error = NULLIF($4::text,''), output = $5::text, reboot_needed = $6::bool,
+			containers_updated = $7::int,
 			finished_at = CASE WHEN $3::varchar = 'rebooting' THEN NULL ELSE CURRENT_TIMESTAMP END
-		WHERE id = $1 AND node_id = $2 AND state <> 'ok'`, jobID, nodeID, state, errText, output, rebootNeeded)
+		WHERE id = $1 AND node_id = $2 AND state <> 'ok'`, jobID, nodeID, state, errText, output, rebootNeeded, containersUpdated)
 	if err != nil {
 		return err
 	}
@@ -353,9 +382,9 @@ func GetJob(id string) (Job, error) {
 	var j Job
 	var errText, output sql.NullString
 	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(n.hostname,''), j.action, j.state, j.trigger, j.error, j.output,
-			j.reboot_needed, j.created_at, j.finished_at
+			j.reboot_needed, j.containers_updated, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id WHERE j.id = $1`, id).
-		Scan(&j.ID, &j.NodeID, &j.Hostname, &j.Action, &j.State, &j.Trigger, &errText, &output, &j.RebootNeeded, &j.CreatedAt, &j.FinishedAt)
+		Scan(&j.ID, &j.NodeID, &j.Hostname, &j.Action, &j.State, &j.Trigger, &errText, &output, &j.RebootNeeded, &j.ContainersUpdated, &j.CreatedAt, &j.FinishedAt)
 	j.Error, j.Output = errText.String, output.String
 	return j, err
 }
@@ -399,14 +428,29 @@ func OpenJob(nodeID string) (string, error) {
 	return id, err
 }
 
-// ExpireJobs fails jobs whose result never arrived: reboots after 20
-// minutes, everything else after 2 hours.
-func ExpireJobs() error {
+// ExpireJobs fails jobs whose result never arrived and returns them:
+// reboots after 20 minutes, container updates after 190 minutes (the agent
+// may take 180), everything else after 2 hours.
+func ExpireJobs() ([]Job, error) {
 	if DB == nil {
-		return errNoDB
+		return nil, errNoDB
 	}
-	_, err := DB.Exec(`UPDATE jobs SET state = 'failed', error = 'timeout: no result from the agent', finished_at = CURRENT_TIMESTAMP
+	rows, err := DB.Query(`UPDATE jobs j SET state = 'failed', error = 'timeout: no result from the agent', finished_at = CURRENT_TIMESTAMP
 		WHERE (state IN ('sent','rebooting') AND action = 'reboot' AND created_at < CURRENT_TIMESTAMP - INTERVAL '20 minutes')
-		   OR (state = 'sent' AND created_at < CURRENT_TIMESTAMP - INTERVAL '2 hours')`)
-	return err
+		   OR (state = 'sent' AND action = 'update_containers' AND created_at < CURRENT_TIMESTAMP - INTERVAL '190 minutes')
+		   OR (state = 'sent' AND action NOT IN ('reboot', 'update_containers') AND created_at < CURRENT_TIMESTAMP - INTERVAL '2 hours')
+		RETURNING id, node_id, action, COALESCE((SELECT hostname FROM nodes WHERE mac_address = j.node_id), '')`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Job
+	for rows.Next() {
+		var j Job
+		if err := rows.Scan(&j.ID, &j.NodeID, &j.Action, &j.Hostname); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
 }

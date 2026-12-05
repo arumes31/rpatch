@@ -61,15 +61,6 @@ func TestAptManagerFull(t *testing.T) {
 			t.Errorf("PreFlightCheck failed: %v", err)
 		}
 	})
-
-	t.Run("Cleanup", func(t *testing.T) {
-		execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-			return getMockCommand(ctx, name, arg...)
-		}
-		if err := m.Cleanup(ctx); err != nil {
-			t.Errorf("Cleanup failed: %v", err)
-		}
-	})
 }
 
 func TestAptWaitsForTheDpkgLock(t *testing.T) {
@@ -84,8 +75,7 @@ func TestAptWaitsForTheDpkgLock(t *testing.T) {
 	}
 	m := &AptManager{}
 	_, _ = m.ApplyUpdates(context.Background(), nil)
-	_ = m.Cleanup(context.Background())
-	if len(calls) != 3 {
+	if len(calls) != 2 {
 		t.Fatalf("calls: %v", calls)
 	}
 	for _, c := range calls {

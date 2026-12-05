@@ -213,56 +213,6 @@ func TestServeSetupUI(t *testing.T) {
 	})
 }
 
-func TestHandleStream(t *testing.T) {
-	setupHandlers(t)
-
-	req, err := http.NewRequest("GET", "/api/v1/stream", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	rr := httptest.NewRecorder()
-
-	ctx, cancel := context.WithCancel(req.Context())
-	req = req.WithContext(ctx)
-
-	go func() {
-		cancel()
-	}()
-
-	HandleStream(rr, req)
-
-	if rr.Header().Get("Content-Type") != "text/event-stream" {
-		t.Errorf("expected Content-Type text/event-stream, got %s", rr.Header().Get("Content-Type"))
-	}
-
-	if !strings.Contains(rr.Body.String(), "System stream initialized") {
-		t.Error("Expected initial data in stream")
-	}
-}
-
-type noFlusher struct {
-	http.ResponseWriter
-}
-
-func TestHandleStreamNoFlusher(t *testing.T) {
-	setupHandlers(t)
-
-	req, err := http.NewRequest("GET", "/api/v1/stream", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(req.Context())
-	req = req.WithContext(ctx)
-	cancel()
-
-	rr := httptest.NewRecorder()
-	nf := &noFlusher{rr}
-
-	HandleStream(nf, req)
-}
-
 func TestSetupURLTrust(t *testing.T) {
 	for _, tc := range []struct {
 		name, base, proxy, remote, proto, want string
@@ -314,7 +264,7 @@ func TestHandlersDisconnectedClient(t *testing.T) {
 		name    string
 		handler http.HandlerFunc
 	}{
-		{"nodes", HandleNodes}, {"stats", HandleStats}, {"setup", HandleSetup}, {"setup UI", ServeSetupUI}, {"stream", HandleStream},
+		{"nodes", HandleNodes}, {"stats", HandleStats}, {"setup", HandleSetup}, {"setup UI", ServeSetupUI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &failingResponseWriter{header: make(http.Header)}

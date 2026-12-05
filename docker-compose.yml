@@ -31,7 +31,9 @@ services:
       - TRUSTED_PROXY=${TRUSTED_PROXY:-}
       # Hostname of the host running rpatch; it is patched after all others.
       - RPATCH_CONTROL_HOST=${RPATCH_CONTROL_HOST:-}
-      # Mail for window summaries, stops and missed windows.
+      # Legacy: notifications are set up on the Notifications page. These (and
+      # the webhook URLs below) are copied there once, at the first start of
+      # a version that has the page, and are ignored afterwards.
       - SMTP_HOST=${SMTP_HOST:-}
       - SMTP_PORT=${SMTP_PORT:-}
       - SMTP_USER=${SMTP_USER:-}

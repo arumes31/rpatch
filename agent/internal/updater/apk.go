@@ -65,8 +65,3 @@ func (m *ApkManager) PreFlightCheck(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (m *ApkManager) Cleanup(ctx context.Context) error {
-	cmd := execCommandContext(ctx, "apk", "cache", "clean")
-	return cmd.Run()
-}

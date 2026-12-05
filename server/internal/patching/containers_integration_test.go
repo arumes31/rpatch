@@ -54,10 +54,11 @@ func TestContainersFollowTheHostPatch(t *testing.T) {
 	for _, id := range []string{"d1", "d2", "d3"} {
 		withDocker(t, id)
 	}
-	if err := db.SetContainerPolicy("d2", "check", nil); err != nil {
+	check, off := "check", "off"
+	if err := db.PatchNode("d2", db.NodePatch{ContainerMode: &check}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetContainerPolicy("d3", "off", nil); err != nil {
+	if err := db.PatchNode("d3", db.NodePatch{ContainerMode: &off}); err != nil {
 		t.Fatal(err)
 	}
 	f := containerFleet(t, "d1", "d2", "d3", "p1")
@@ -127,10 +128,11 @@ func TestContainerScheduleWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetContainerPolicy("d2", "schedule", &id); err != nil {
+	mode := "schedule"
+	if err := db.PatchNode("d2", db.NodePatch{ContainerMode: &mode, ContainerScheduleID: &id}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetNodeSchedule("d1", id); err == nil {
+	if err := db.PatchNode("d1", db.NodePatch{ScheduleID: &id}); err == nil {
 		t.Fatal("a container schedule was accepted as host schedule")
 	}
 	f := containerFleet(t, "d1", "d2")
@@ -197,7 +199,7 @@ func TestSlowContainerStepDoesNotBlockOtherHosts(t *testing.T) {
 	f.respond = func(node string, cmd models.CommandPayload) {
 		if cmd.Action == "update_containers" {
 			<-release // a long container step on d1
-			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, Output: "Containers: 1 scanned, 1 with updates, 1 updated, 0 failed"})
+			_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, ContainersUpdated: 1, Output: "Containers: 1 scanned"})
 			return
 		}
 		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: 0})
@@ -268,7 +270,7 @@ func TestStartedWorkFinishesAfterTheWindow(t *testing.T) {
 					defer f.wg.Done()
 					<-decided
 					advance(3 * time.Hour)
-					_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, Output: "Containers: 1 scanned, 1 with updates, 1 updated, 0 failed"})
+					_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1, ContainersUpdated: 1, Output: "Containers: 1 scanned"})
 				}()
 				return nil
 			}

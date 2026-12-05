@@ -86,16 +86,3 @@ func (m *WindowsManager) PreFlightCheck(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (m *WindowsManager) Cleanup(ctx context.Context) error {
-	script := `
-$ErrorActionPreference = 'Stop'
-try {
-	Stop-Service wuauserv -Force
-	Remove-Item -Recurse -Force "C:\Windows\SoftwareDistribution\Download\*"
-} finally {
-	Start-Service wuauserv
-}
-`
-	return execCommandContext(ctx, "powershell", "-NoProfile", "-Command", script).Run()
-}

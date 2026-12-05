@@ -26,7 +26,7 @@ func TestSignProducesVerifiableSignature(t *testing.T) {
 	SetKey(priv)
 	t.Cleanup(func() { SetKey(nil) })
 
-	signed, err := Sign(models.CommandPayload{ID: "job", Action: "apply_updates", PrePatchScript: "echo hi"}, "node-1")
+	signed, err := Sign(models.CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"curl"}}, "node-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestSignProducesVerifiableSignature(t *testing.T) {
 	if !ed25519.Verify(pub, msg, sig) {
 		t.Fatal("signature does not verify")
 	}
-	signed.PrePatchScript = "echo tampered"
+	signed.Packages = []string{"tampered"}
 	tampered, err := Message(signed)
 	if err != nil {
 		t.Fatal(err)
@@ -81,11 +81,11 @@ func TestInit(t *testing.T) {
 // TestMessageWireFormat pins the canonical encoding shared with the agent
 // (agent/cmd/rpatch-agent/command_auth.go); both sides must produce identical bytes.
 func TestMessageWireFormat(t *testing.T) {
-	msg, err := Message(models.CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"a"}, PrePatchScript: "pre", PostPatchScript: "post", HealthCheckCommand: "hc", NodeID: "n", ExpiresAt: 42})
+	msg, err := Message(models.CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"a"}, NodeID: "n", ExpiresAt: 42})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "rpatch-command-v1\n" + `{"id":"job","action":"apply_updates","packages":["a"],"pre_patch_script":"pre","post_patch_script":"post","health_check_command":"hc","node_id":"n","expires_at":42}`
+	want := "rpatch-command-v1\n" + `{"id":"job","action":"apply_updates","packages":["a"],"pre_patch_script":"","post_patch_script":"","health_check_command":"","node_id":"n","expires_at":42}`
 	if string(msg) != want {
 		t.Fatalf("got %q\nwant %q", msg, want)
 	}

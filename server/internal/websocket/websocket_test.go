@@ -22,7 +22,6 @@ import (
 
 func init() {
 	auth.SetTestSecrets()
-	SetTestSecrets()
 	for _, mac := range []string{"test-mac", "node", "attacker-node", "bound-node"} {
 		if err := enroll(mac); err != nil {
 			panic(err)
@@ -155,31 +154,6 @@ func FuzzMessage(f *testing.F) {
 	})
 }
 
-func TestInitSecrets(t *testing.T) {
-	original := append([]byte(nil), jwtSecret...)
-	t.Cleanup(func() { jwtSecret = original })
-	for _, tc := range []struct {
-		name, secret  string
-		panicExpected bool
-	}{
-		{"missing", "", true}, {"short", "short", true}, {"valid", "0123456789abcdef", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("JWT_SECRET", tc.secret)
-			defer func() {
-				panicked := recover() != nil
-				if panicked != tc.panicExpected {
-					t.Errorf("panicked=%v want=%v", panicked, tc.panicExpected)
-				}
-			}()
-			InitSecrets()
-			if string(jwtSecret) != tc.secret {
-				t.Error("configured secret not loaded")
-			}
-		})
-	}
-}
-
 func TestOriginPolicy(t *testing.T) {
 	t.Setenv("TRUSTED_PROXY", "192.0.2.1")
 	for _, tc := range []struct {
@@ -225,7 +199,7 @@ func TestHandleWebSocketAuthentication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "node", "exp": time.Now().Add(time.Hour).Unix()}).SignedString(jwtSecret)
+	legacy, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "node", "exp": time.Now().Add(time.Hour).Unix()}).SignedString([]byte("test-jwt-secret-that-is-long-enough"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +229,6 @@ func TestHandleWebSocketAuthentication(t *testing.T) {
 }
 
 func TestHandleWebSocketIgnoresMalformedHeartbeat(t *testing.T) {
-	before := len(fleet.Registry.GetNodes())
 	done := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(done); HandleWebSocket(w, r) }))
 	defer server.Close()
@@ -280,8 +253,8 @@ func TestHandleWebSocketIgnoresMalformedHeartbeat(t *testing.T) {
 	}
 	select {
 	case <-done:
-		if got := len(fleet.Registry.GetNodes()); got != before {
-			t.Fatalf("malformed heartbeat changed node count: got %d want %d", got, before)
+		if fleet.Registry.IsOnline("node") {
+			t.Fatal("malformed heartbeat registered the node")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("handler did not process malformed message and close")
@@ -315,10 +288,8 @@ func TestHandleWebSocketRejectsForeignNodeID(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("handler did not close the impersonating connection")
 	}
-	for _, n := range fleet.Registry.GetNodes() {
-		if n.MacAddress == "victim-node" {
-			t.Fatal("impersonated node was registered")
-		}
+	if fleet.Registry.IsOnline("victim-node") {
+		t.Fatal("impersonated node was registered")
 	}
 }
 
@@ -349,8 +320,7 @@ func TestHandleWebSocketBindsNodeToTokenSubject(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		nodes := fleet.Registry.GetNodes()
-		if len(nodes) == 1 && nodes[0].MacAddress == "bound-node" && nodes[0].Status == "Online" {
+		if fleet.Registry.IsOnline("bound-node") {
 			if err := fleet.Registry.SendCommand("bound-node", models.CommandPayload{ID: "job", Action: "check_updates"}); err != nil {
 				t.Fatalf("connection was not kept registered: %v", err)
 			}
@@ -358,7 +328,7 @@ func TestHandleWebSocketBindsNodeToTokenSubject(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("node not registered under token subject: %+v", fleet.Registry.GetNodes())
+	t.Fatal("node not registered under token subject")
 }
 
 func TestHandleWebSocketRejectsUnenrolledNode(t *testing.T) {

@@ -88,11 +88,3 @@ func (m *YumManager) PreFlightCheck(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (m *YumManager) Cleanup(ctx context.Context) error {
-	cmd := execCommandContext(ctx, "sh", "-c", "yum help | grep -q autoremove")
-	if err := cmd.Run(); err == nil {
-		return execCommandContext(ctx, "yum", "autoremove", "-y").Run()
-	}
-	return execCommandContext(ctx, "yum", "clean", "all").Run()
-}

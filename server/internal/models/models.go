@@ -3,19 +3,9 @@ package models
 import (
 	"encoding/json"
 	"errors"
-	"time"
 )
 
 var ErrAgentOffline = errors.New("agent is offline")
-
-type AgentDetails struct {
-	Hostname      string `json:"hostname"`
-	MacAddress    string `json:"mac_address"`
-	OS            string `json:"os"`
-	Kernel        string `json:"kernel"`
-	Status        string `json:"status"`
-	LastHeartbeat string `json:"last_heartbeat"`
-}
 
 type HeartbeatPayload struct {
 	MacAddress   string `json:"mac_address"`
@@ -31,33 +21,12 @@ type HeartbeatPayload struct {
 }
 
 type CommandPayload struct {
-	ID                 string   `json:"id"`
-	Action             string   `json:"action"` // e.g., "patch", "reboot", "chaos_restart"
-	Packages           []string `json:"packages,omitempty"`
-	PrePatchScript     string   `json:"pre_patch_script,omitempty"`
-	PostPatchScript    string   `json:"post_patch_script,omitempty"`
-	HealthCheckCommand string   `json:"health_check_command,omitempty"`
+	ID       string   `json:"id"`
+	Action   string   `json:"action"` // see patching.Actions
+	Packages []string `json:"packages,omitempty"`
 	// NodeID, ExpiresAt and Signature are set when COMMAND_SIGNING_KEY is
 	// configured (see package cmdsign).
 	NodeID    string `json:"node_id,omitempty"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 	Signature string `json:"signature,omitempty"`
-}
-
-type Job struct {
-	ID                 string
-	NodeMac            string
-	GroupID            int
-	Action             string
-	Packages           []string
-	PrePatchScript     string
-	PostPatchScript    string
-	HealthCheckCommand string
-	MaintenanceWindow  *MaintenanceWindow
-	StartTime          time.Time
-}
-
-type MaintenanceWindow struct {
-	StartTime time.Time
-	EndTime   time.Time
 }

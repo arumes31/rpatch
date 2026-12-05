@@ -2,10 +2,8 @@ package websocket
 
 import (
 	"encoding/json"
-	"errors"
 	"log"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,13 +14,11 @@ import (
 	"github.com/arumes31/rpatch/server/internal/models"
 	"github.com/arumes31/rpatch/server/internal/patching"
 	"github.com/arumes31/rpatch/server/internal/proxy"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
 )
 
-var jwtSecret []byte
-
-// maxProgressOutput caps the live output stored for a running job.
+// maxProgressOutput caps the live output of agents that send their whole
+// output tail in every progress message.
 const maxProgressOutput = 16 << 10
 
 // tailUTF8 returns at most the last n bytes of s, starting on a character
@@ -36,28 +32,6 @@ func tailUTF8(s string, n int) string {
 		s = s[1:]
 	}
 	return s
-}
-
-func init() {
-	secret := os.Getenv("JWT_SECRET")
-	if secret != "" && len(secret) >= 16 {
-		jwtSecret = []byte(secret)
-	}
-}
-
-// InitSecrets loads the JWT secret from the environment. Called by the
-// server main at startup; panics if the secret is missing or too short.
-func InitSecrets() {
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" || len(secret) < 16 {
-		panic("JWT_SECRET environment variable is required and must be at least 16 characters")
-	}
-	jwtSecret = []byte(secret)
-}
-
-// SetTestSecrets sets a dummy JWT secret for unit tests.
-func SetTestSecrets() {
-	jwtSecret = []byte("test-jwt-secret-that-is-long-enough")
 }
 
 const (
@@ -91,22 +65,10 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
 
-	token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("unexpected signing method")
-		}
-		return jwtSecret, nil
-	}, jwt.WithAudience(auth.TokenAudience), jwt.WithExpirationRequired())
-
-	if err != nil || !token.Valid {
-		http.Error(w, "Unauthorized - Invalid Token", http.StatusUnauthorized)
-		return
-	}
-
 	// Only access tokens are accepted, and the node identity is bound to the
 	// token subject for the lifetime of the connection.
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok || claims["typ"] != auth.TokenTypeAccess {
+	claims, err := auth.ValidateAccessToken(tokenStr)
+	if err != nil {
 		http.Error(w, "Unauthorized - Invalid Token", http.StatusUnauthorized)
 		return
 	}
@@ -189,7 +151,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p.MacAddress = nodeID
-			fleet.Registry.Register(nodeID, conn, p)
+			fleet.Registry.Register(nodeID, conn)
 			if !registered {
 				// Re-check after the first registration: a revocation that
 				// ran between the upgrade and the registration found nothing
@@ -222,11 +184,17 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			var pr struct {
 				JobID  string `json:"job_id"`
 				Output string `json:"output"`
+				// Append: output is what came after the last message (agents
+				// before that sent their whole output tail each time).
+				Append bool `json:"append"`
 			}
 			if err := json.Unmarshal(wsMsg.Payload, &pr); err != nil {
 				continue
 			}
-			if err := db.UpdateJobProgress(nodeID, pr.JobID, tailUTF8(pr.Output, maxProgressOutput)); err != nil {
+			if !pr.Append {
+				pr.Output = tailUTF8(pr.Output, maxProgressOutput)
+			}
+			if err := db.UpdateJobProgress(nodeID, pr.JobID, pr.Output, pr.Append); err != nil {
 				log.Printf("Storing progress of job %q failed: %v", pr.JobID, err) // #nosec G706 -- %q escapes control characters.
 			}
 

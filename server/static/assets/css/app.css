@@ -154,7 +154,6 @@ tbody tr:has(td.empty):hover td { background: none; }
 .card h1 img { width: 36px; height: 36px; }
 .brand img, .card h1 img { background: #0b1220; border-radius: var(--r); padding: 2px; }
 .field { display: grid; gap: var(--s1); margin-bottom: var(--s4); }
-.field.short { max-width: 260px; }
 .field label { color: var(--muted); font-size: var(--fs-sm); font-weight: 700; }
 .field input, .field select { width: 100%; }
 .err { color: var(--bad); min-height: 1.2em; margin: 0 0 var(--s3); font-size: var(--fs-sm); }
