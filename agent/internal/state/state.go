@@ -80,6 +80,8 @@ func SaveStatus(s Status) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- the status holds no secrets and is meant to be read without root.
 		return err
 	}
+	// The job state may have created the directory 0750; its files stay 0600.
+	_ = os.Chmod(dir, 0o755) // #nosec G302 -- see above.
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err

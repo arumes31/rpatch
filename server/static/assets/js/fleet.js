@@ -22,6 +22,45 @@ function rebootButton(node, busy) {
   }, busy || !node.online);
 }
 
+// uninstallButton removes a host: an online agent uninstalls itself first
+// (self_destruct, then its result is awaited); an offline host is only
+// removed from rpatch and its agent stays installed.
+function uninstallButton(node, busy) {
+  return iconButton('remove', `Uninstall or remove ${nameOf(node)}`, async (e) => {
+    const b = e.currentTarget;
+    const ok = node.online
+      ? await confirmDialog({ title: `Uninstall the agent on ${nameOf(node)}?`, text: 'The agent removes itself from the host, then the host is removed from rpatch. Its job history stays.', confirm: 'Uninstall', danger: true })
+      : await confirmDialog({ title: `Remove ${nameOf(node)} from rpatch?`, text: 'The host is offline, so the agent stays installed on it: uninstall it there by hand, or it cannot connect again until it is enrolled anew. Its job history stays.', confirm: 'Remove from rpatch only', danger: true });
+    if (!ok) return;
+    b.disabled = true;
+    try {
+      if (node.online) {
+        const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/action`, { method: 'POST', body: JSON.stringify({ action: 'self_destruct' }) });
+        if (!res.ok) { toast(`${nameOf(node)}: ${(await res.text()).trim()}`); return; }
+        toast(`Uninstalling the agent on ${nameOf(node)}…`);
+        const job = await waitForJob((await res.json()).job_id);
+        if (!job || job.state !== 'ok') { toast(`Uninstall on ${nameOf(node)} failed: ${job ? job.error || job.state : 'no result within 2 minutes'}. The host was not removed.`); return; }
+      }
+      const del = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' });
+      toast(del.ok ? `Removed ${nameOf(node)}` : `${nameOf(node)}: ${(await del.text()).trim()}`);
+    } finally {
+      refresh();
+    }
+  }, busy);
+}
+
+// waitForJob polls a job until it finished, or gives up after two minutes.
+async function waitForJob(id) {
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+    if (!res.ok) continue;
+    const j = await res.json();
+    if (j.state === 'ok' || j.state === 'failed') return j;
+  }
+  return null;
+}
+
 export async function savePolicy(node, body) {
   const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
   const what = body.display_name !== undefined ? 'name' : body.schedule_id !== undefined ? 'schedule' : 'policy';
@@ -216,7 +255,8 @@ export function renderNodes() {
         iconButton('check', `Check ${n.hostname} for updates`, (e) => runAction(n, 'check_updates', e.currentTarget), busy || !n.online),
         iconButton('patch', `Patch ${n.hostname} now`, (e) => runAction(n, 'apply_updates', e.currentTarget), busy || !n.online),
         rebootButton(n, busy),
-        logs)),
+        logs,
+        uninstallButton(n, busy))),
     ));
   }
   refocus();

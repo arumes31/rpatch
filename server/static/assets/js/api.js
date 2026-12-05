@@ -6,6 +6,7 @@ export const ICONS = {
   logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>',
   up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 15 6-6 6 6"/></svg>',
   down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>',
+  remove: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
   rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13 7 4 4"/></svg>',
 };
 export const STATUS = {
@@ -13,7 +14,7 @@ export const STATUS = {
   'checking': 's-info s-run', 'checking containers': 's-info s-run', 'updating containers': 's-info s-run', 'rebooting': 's-info s-run', 'offline': 's-off', 'unknown': 's-off',
 };
 export const JOBSTATE = { ok: 's-ok', failed: 's-bad', sent: 's-info s-run', rebooting: 's-info s-run' };
-export const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update', check_containers: 'Container check', update_containers: 'Container update' };
+export const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update', check_containers: 'Container check', update_containers: 'Container update', self_destruct: 'Uninstall' };
 
 // S holds the data of the last refresh; modules read and replace its fields.
 export const S = { nodes: [], windowInfo: {}, schedules: [], stats: {} };

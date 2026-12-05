@@ -217,3 +217,8 @@ fieldset.events legend { font-weight: 600; padding: 0; margin-bottom: var(--s2);
 input.num { width: 6rem; }
 #n-form > .row { padding: var(--s3) var(--s4); }
 ul.plain { list-style: none; margin: 0; padding: 0 var(--s4) var(--s3); }
+/* Containers: the expandable list of a host's containers. */
+button.linkish { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline dotted; cursor: pointer; }
+tr.c-list > td { background: var(--bg); padding-top: 0; }
+table.inner { width: 100%; font-size: 0.85rem; }
+table.inner td, table.inner th { overflow-wrap: anywhere; }
