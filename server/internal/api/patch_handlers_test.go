@@ -16,19 +16,12 @@ import (
 
 func stubFleet(t *testing.T, nodes []db.Node, online map[string]bool, open map[string]db.Job) {
 	t.Helper()
-	oldList, oldOnline, oldOpen, oldGet := listNodes, isOnline, openJob, getJob
-	t.Cleanup(func() { listNodes, isOnline, openJob, getJob = oldList, oldOnline, oldOpen, oldGet })
+	oldList, oldOnline, oldOpen, oldExcl := listNodes, isOnline, listOpenJobs, containerExclusions
+	t.Cleanup(func() { listNodes, isOnline, listOpenJobs, containerExclusions = oldList, oldOnline, oldOpen, oldExcl })
+	containerExclusions = func(string) (map[string][]string, error) { return map[string][]string{"b": {"db"}}, nil }
 	listNodes = func() ([]db.Node, error) { return nodes, nil }
 	isOnline = func(id string) bool { return online[id] }
-	openJob = func(id string) (string, error) { return open[id].ID, nil }
-	getJob = func(id string) (db.Job, error) {
-		for _, j := range open {
-			if j.ID == id {
-				return j, nil
-			}
-		}
-		return db.Job{}, nil
-	}
+	listOpenJobs = func() (map[string]db.Job, error) { return open, nil }
 }
 
 func TestHandleNodesStatus(t *testing.T) {
@@ -48,6 +41,9 @@ func TestHandleNodesStatus(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
+	if got[1].ContainerExclusions[0] != "db" || got[0].ContainerExclusions == nil {
+		t.Errorf("exclusions: %v %v", got[0].ContainerExclusions, got[1].ContainerExclusions)
+	}
 	want := []string{"up to date", "updates", "reboot required", "offline", "patching", "unknown"}
 	for i, w := range want {
 		if got[i].Status != w {
@@ -61,6 +57,32 @@ func TestHandleNodesStatus(t *testing.T) {
 	_ = json.Unmarshal(rr.Body.Bytes(), &st)
 	if st["total"] != 6 || st["online"] != 5 || st["with_updates"] != 2 || st["pending_updates"] != 6 || st["reboot_required"] != 1 {
 		t.Errorf("stats %v", st)
+	}
+
+	oldSch, oldWin := listSchedules, windowStatus
+	t.Cleanup(func() { listSchedules, windowStatus = oldSch, oldWin })
+	listSchedules = func() ([]db.Schedule, error) { return []db.Schedule{{ID: 1, Name: "Default"}}, nil }
+	windowStatus = func() patching.Status { return patching.Status{Running: true} }
+	rr = httptest.NewRecorder()
+	HandleOverview(rr, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	var ov struct {
+		Nodes     []NodeView      `json:"nodes"`
+		Stats     map[string]any  `json:"stats"`
+		Window    patching.Status `json:"window"`
+		Schedules []ScheduleView  `json:"schedules"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &ov); err != nil || rr.Code != http.StatusOK {
+		t.Fatalf("overview: %d %v", rr.Code, err)
+	}
+	if len(ov.Nodes) != 6 || ov.Nodes[4].Status != "patching" || ov.Stats["total"] != float64(6) || !ov.Window.Running ||
+		len(ov.Schedules) != 1 || ov.Schedules[0].Hosts != 0 {
+		t.Errorf("overview: %+v", ov)
+	}
+	listSchedules = func() ([]db.Schedule, error) { return nil, sql.ErrConnDone }
+	rr = httptest.NewRecorder()
+	HandleOverview(rr, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("overview with failing schedules: %d", rr.Code)
 	}
 }
 
@@ -88,8 +110,11 @@ func TestHandleNodeAction(t *testing.T) {
 	if c := do("n1", `{"action":"apply_updates"}`); c != http.StatusAccepted || gotNode != "n1" || gotAction != "apply_updates" {
 		t.Errorf("patch: %d %s %s", c, gotNode, gotAction)
 	}
-	if c := do("n1", `{"action":"self_destruct"}`); c != http.StatusBadRequest {
-		t.Errorf("non-operator action must be rejected, got %d", c)
+	if c := do("n1", `{"action":"bogus"}`); c != http.StatusBadRequest {
+		t.Errorf("unknown action must be rejected, got %d", c)
+	}
+	if c := do("n1", `{"action":"self_destruct"}`); c != http.StatusAccepted || gotAction != "self_destruct" {
+		t.Errorf("uninstall: %d", c)
 	}
 	if c := do("off", `{"action":"reboot"}`); c != http.StatusConflict {
 		t.Errorf("offline: %d", c)
@@ -190,7 +215,19 @@ func TestWindowStatusAndRun(t *testing.T) {
 	rr = httptest.NewRecorder()
 	HandleWindowRun(rr, httptest.NewRequest(http.MethodPost, "/api/v1/window/run", nil))
 	if first != http.StatusAccepted || rr.Code != http.StatusConflict {
-		t.Errorf("run now: %d then %d", first, rr.Code)
+		t.Errorf("run now: %d then %d (the same window is queued once)", first, rr.Code)
+	}
+	if q := windowStatus().Queue; len(q) != 1 || q[0].Name != "all hosts" {
+		t.Errorf("queue %+v", q)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /api/v1/window/queue/{n}", HandleWindowCancel)
+	for _, want := range []int{http.StatusNoContent, http.StatusNotFound} {
+		rr = httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/v1/window/queue/0", nil))
+		if rr.Code != want {
+			t.Errorf("cancel: %d want %d", rr.Code, want)
+		}
 	}
 }
 

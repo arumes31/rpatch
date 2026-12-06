@@ -29,6 +29,9 @@ func Init(dbURL string) error {
 	if err != nil {
 		return fmt.Errorf("failed to open database: %w", err)
 	}
+	DB.SetMaxOpenConns(10)
+	DB.SetMaxIdleConns(5)
+	DB.SetConnMaxLifetime(30 * time.Minute)
 
 	if err := DB.Ping(); err != nil {
 		return fmt.Errorf("failed to ping database: %w", err)

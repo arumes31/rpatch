@@ -65,6 +65,7 @@ func HandleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validAdminToken(req.Token) {
+		recordAudit(r, "ui", "sign-in failed", "", "") // never the submitted token
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -73,6 +74,7 @@ func HandleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
+	recordAudit(r, "ui", "sign-in", "", "")
 	setSessionCookie(w, session, int(auth.AdminSessionDuration.Seconds()))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -88,6 +90,9 @@ func HandleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// shortcut: the session JWT stays valid until expiry (12h) if copied; add a server-side revocation list if sessions must die on logout.
+	if hasAdminSession(r) { // no audit entries for sessionless requests
+		recordAudit(r, "ui", "sign-out", "", "")
+	}
 	setSessionCookie(w, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }

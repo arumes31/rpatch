@@ -61,3 +61,59 @@ func ClearState() error {
 	}
 	return nil
 }
+
+// Status is what the running agent last knew about its connection; it is
+// readable by everyone, so `rpatch-agent --status` works without root.
+type Status struct {
+	ServerURL string `json:"server_url"`
+	NodeID    string `json:"node_id"`
+	Version   string `json:"version"`
+	// LastConnected is the Unix time of the last heartbeat sent.
+	LastConnected int64 `json:"last_connected"`
+}
+
+func statusFile() string { return filepath.Join(filepath.Dir(stateFile), "status.json") }
+
+// SaveStatus replaces the status file atomically.
+func SaveStatus(s Status) error {
+	dir := filepath.Dir(stateFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- the status holds no secrets and is meant to be read without root.
+		return err
+	}
+	// The job state may have created the directory 0750; its files stay 0600.
+	_ = os.Chmod(dir, 0o755) // #nosec G302 -- see above.
+	data, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".status-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// shortcut: on Windows the file inherits the token directory's admin-only ACL (Chmod does not change it), so --status needs an administrator shell; add an explicit read ACE if users need it.
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil { // #nosec G302 -- no secrets, see above.
+		return err
+	}
+	return os.Rename(tmp.Name(), statusFile())
+}
+
+// LoadStatus reads the status file.
+func LoadStatus() (*Status, error) {
+	data, err := os.ReadFile(statusFile())
+	if err != nil {
+		return nil, err
+	}
+	var s Status
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}

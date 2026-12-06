@@ -4,10 +4,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/arumes31/rpatch/server/internal/db"
+	"github.com/arumes31/rpatch/server/internal/webhooks"
 )
 
 func TestHandleNotifications(t *testing.T) {
@@ -43,13 +45,37 @@ func TestHandleNotifications(t *testing.T) {
 		`{"mail_from":"not an address"}`,
 		`{"mail_to":"a@example.test; b@example.test"}`,
 		`{"discord_url":"https://example.com/` + strings.Repeat("x", 2000) + `"}`,
+		`{"events":{"disk_full":{"threshold":101}}}`,
+		`{"events":{"host_offline":{"threshold":-1}}}`,
 	} {
 		before := stored
-		if rr := do(http.MethodPut, bad); rr.Code != http.StatusBadRequest || stored != before {
+		if rr := do(http.MethodPut, bad); rr.Code != http.StatusBadRequest || !reflect.DeepEqual(stored, before) {
 			t.Errorf("%.60s: %d", bad, rr.Code)
 		}
 	}
+	// Events: missing ones take the defaults, given ones are kept.
+	if rr := do(http.MethodPut, `{"events":{"disk_full":{"on":false,"threshold":80}}}`); rr.Code != http.StatusNoContent ||
+		*stored.Events["disk_full"].On || stored.Events["disk_full"].Threshold != 80 || stored.Events["host_offline"].Threshold != 24 {
+		t.Fatalf("PUT events: %d %+v", rr.Code, stored.Events)
+	}
+
+	oldTest := sendTest
+	t.Cleanup(func() { sendTest = oldTest })
+	sendTest = func(n db.Notifications) []webhooks.TestResult {
+		return []webhooks.TestResult{{Target: "Mail", OK: n.Events["disk_full"].Threshold == 80}} // the saved settings
+	}
+	rr := httptest.NewRecorder()
+	HandleNotificationTest(rr, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/test", nil))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"target":"Mail","ok":true`) {
+		t.Fatalf("test: %d %s", rr.Code, rr.Body)
+	}
+
 	getErr = errors.New("down")
+	rr = httptest.NewRecorder()
+	HandleNotificationTest(rr, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/test", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("test without database: %d", rr.Code)
+	}
 	if rr := do(http.MethodGet, ""); rr.Code != http.StatusInternalServerError {
 		t.Fatalf("GET without database: %d", rr.Code)
 	}

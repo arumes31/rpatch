@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/arumes31/rpatch/server/internal/db"
@@ -24,7 +25,7 @@ import (
 
 // Actions an operator or the scheduler may start.
 var Actions = map[string]bool{"check_updates": true, "apply_updates": true, "reboot": true, "update_agent": true,
-	"check_containers": true, "update_containers": true}
+	"check_containers": true, "update_containers": true, "self_destruct": true}
 
 var (
 	ErrOffline = errors.New("node is offline")
@@ -32,6 +33,9 @@ var (
 	// ErrNoDocker: container jobs go only to agents that report Docker
 	// (older agents would fail the unknown action).
 	ErrNoDocker = errors.New("node has no Docker (or its agent is too old)")
+	// ErrUnknownContainer: the agent did not list the container; an agent
+	// too old to list containers would ignore only= and update them all.
+	ErrUnknownContainer = errors.New("the host's agent does not report this container (or is too old to update one container)")
 )
 
 // ControlHost is the hostname of the node that runs rpatch itself
@@ -45,6 +49,9 @@ const preflightPrefix = "pre-flight check failed"
 
 // jobRetentionDays is how long finished jobs are kept.
 const jobRetentionDays = 180
+
+// auditRetentionDays is how long audit log entries are kept.
+const auditRetentionDays = 30
 
 // Test seams.
 var (
@@ -81,6 +88,24 @@ func slowPatchAfter(nodeID string) time.Duration {
 
 // Dispatch records a job and sends it to the node.
 func Dispatch(nodeID, action, trigger string) (string, error) {
+	return dispatch(nodeID, action, trigger, "")
+}
+
+// DispatchContainer starts update_containers on a node for one container
+// ("Update now"); name must match db.ValidContainerName.
+func DispatchContainer(nodeID, name, trigger string) (string, error) {
+	if !db.ValidContainerName.MatchString(name) {
+		return "", fmt.Errorf("invalid container name %q", name)
+	}
+	if n, err := db.GetNode(nodeID); err != nil {
+		return "", err
+	} else if !n.HasContainer(name) {
+		return "", ErrUnknownContainer
+	}
+	return dispatch(nodeID, "update_containers", trigger, name)
+}
+
+func dispatch(nodeID, action, trigger, only string) (string, error) {
 	if !Actions[action] {
 		return "", fmt.Errorf("unknown action %q", action)
 	}
@@ -101,7 +126,7 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 		if !node.HasDocker() {
 			return "", ErrNoDocker
 		}
-		if cmd.Packages, err = containerOptions(); err != nil {
+		if cmd.Packages, err = containerOptions(nodeID, only); err != nil {
 			return "", err
 		}
 	}
@@ -122,36 +147,102 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 	}
 	cmd.ID = id
 	if err := sendCommand(nodeID, cmd); err != nil {
-		_ = db.FailJob(id, "could not send to agent: "+err.Error())
+		failJob(id, "could not send to agent: "+err.Error())
 		return id, err
 	}
 	log.Printf("Job %s: %s sent to %s (%s)", id, action, node.Hostname, trigger)
 	return id, nil
 }
 
-// Wait polls until the job finished or timeout passed; a timed-out job is
-// marked failed.
+// waitPoll is how often Wait re-reads a job without being woken: results
+// recorded by another code path (another server process, a manual database
+// change) are noticed this late.
+var waitPoll = 30 * time.Second
+
+// jobWatch wakes the waiters of one job: ch is closed when the job finished.
+type jobWatch struct {
+	ch      chan struct{}
+	waiters int
+}
+
+var (
+	jobWatchMu sync.Mutex
+	jobWatches = map[string]*jobWatch{}
+)
+
+// watchJob returns a channel that is closed when jobDone(id) runs, and a
+// function that must be called once the caller stops waiting.
+func watchJob(id string) (<-chan struct{}, func()) {
+	jobWatchMu.Lock()
+	defer jobWatchMu.Unlock()
+	w := jobWatches[id]
+	if w == nil {
+		w = &jobWatch{ch: make(chan struct{})}
+		jobWatches[id] = w
+	}
+	w.waiters++
+	return w.ch, func() {
+		jobWatchMu.Lock()
+		defer jobWatchMu.Unlock()
+		if w.waiters--; w.waiters == 0 && jobWatches[id] == w {
+			delete(jobWatches, id)
+		}
+	}
+}
+
+// jobDone wakes everyone waiting for the given jobs.
+func jobDone(ids ...string) {
+	jobWatchMu.Lock()
+	defer jobWatchMu.Unlock()
+	for _, id := range ids {
+		if w := jobWatches[id]; w != nil {
+			close(w.ch)
+			delete(jobWatches, id)
+		}
+	}
+}
+
+// failJob marks an open job as failed and wakes its waiters.
+func failJob(id, reason string) {
+	_ = db.FailJob(id, reason)
+	jobDone(id)
+}
+
+// Wait returns when the job finished or timeout passed; a timed-out job is
+// marked failed. It is woken when a result is recorded and re-reads the job
+// every waitPoll as a safety net.
 func Wait(ctx context.Context, id string, timeout time.Duration) (db.Job, error) {
 	deadline := now().Add(timeout)
 	logged := false
 	for {
+		// Watch before reading, so a result recorded in between still wakes us.
+		woken, stop := watchJob(id)
 		j, err := db.GetJob(id)
 		if err == nil && (j.State == "ok" || j.State == "failed") {
+			stop()
 			return j, nil
 		}
 		if err != nil && !logged {
 			log.Printf("Waiting for job %s: cannot read it: %v", id, err)
 			logged = true
 		}
-		if now().After(deadline) {
-			_ = db.FailJob(id, "timeout: no result within "+timeout.String())
+		left := deadline.Sub(now())
+		if left < 0 {
+			stop()
+			failJob(id, "timeout: no result within "+timeout.String())
 			j, _ = db.GetJob(id)
 			return j, nil
 		}
+		timer := time.NewTimer(min(waitPoll, left))
 		select {
 		case <-ctx.Done():
+		case <-woken:
+		case <-timer.C:
+		}
+		timer.Stop()
+		stop()
+		if ctx.Err() != nil {
 			return j, ctx.Err()
-		case <-time.After(pollInterval):
 		}
 	}
 }
@@ -192,6 +283,7 @@ func HandleResult(nodeID string, r Result) bool {
 	}
 	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, finalOutput(job, r), r.RebootNeeded, r.Pending, containersPending(r), updated, packageList(r)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			jobDone(r.JobID)
 			return true // already completed
 		}
 		if db.IsUniqueViolation(err) {
@@ -202,6 +294,7 @@ func HandleResult(nodeID string, r Result) bool {
 		log.Printf("Recording result of job %s failed: %v", r.JobID, err)
 		return false
 	}
+	jobDone(r.JobID)
 	if !r.Success {
 		notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: %s", job.Action, job.Hostname, r.Error), JobID: r.JobID, NodeMac: nodeID})
 	}
@@ -256,21 +349,36 @@ func containersPending(r Result) int {
 	return -1
 }
 
-// containerOptions encodes the container settings as "key=value" entries
-// for the signed Packages field of a container command (see the agent's
-// containers.ParseOptions).
-func containerOptions() ([]string, error) {
+// containerOptions encodes the container settings, the node's excluded
+// containers and the container to update alone (only, may be "") as
+// "key=value" entries for the signed Packages field of a container command
+// (see the agent's containers.ParseOptions). Older agents ignore keep=,
+// exclude= and only= and use cleanup=. Names are validated when stored, and
+// again by the agent.
+func containerOptions(nodeID, only string) ([]string, error) {
 	c, err := db.GetContainerSettings()
 	if err != nil {
 		return nil, err
 	}
-	return []string{
-		"cleanup=" + strconv.FormatBool(c.Cleanup),
+	excl, err := db.ContainerExclusions(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	opts := []string{
+		"cleanup=" + strconv.FormatBool(c.KeepImages <= 1),
+		"keep=" + strconv.Itoa(c.KeepImages),
 		"include_stopped=" + strconv.FormatBool(c.IncludeStopped),
 		"revive_stopped=" + strconv.FormatBool(c.ReviveStopped),
 		"label_enable=" + strconv.FormatBool(c.LabelEnable),
 		"stop_timeout=" + strconv.Itoa(c.StopTimeout),
-	}, nil
+	}
+	for _, name := range excl[nodeID] {
+		opts = append(opts, "exclude="+name)
+	}
+	if only != "" {
+		opts = append(opts, "only="+only)
+	}
+	return opts, nil
 }
 
 const (
@@ -340,11 +448,26 @@ func awaitReconnect(ctx context.Context, n db.Node) {
 	}
 }
 
-// HandleHeartbeat completes pending reboots of a node that came back.
-func HandleHeartbeat(nodeID, bootID string) {
-	if err := db.ConfirmReboots(nodeID, bootID); err != nil {
-		log.Printf("Confirming reboots of %q failed: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
+// HandleHeartbeat stores an agent's heartbeat and completes pending reboots
+// of a node that came back with a new boot ID.
+func HandleHeartbeat(nodeID string, p models.HeartbeatPayload) {
+	metrics := []byte(p.Metrics)
+	if len(metrics) == 0 {
+		metrics = nil // older agents send none: keep the stored metrics
+	} else if !json.Valid(metrics) {
+		log.Printf("Ignoring invalid metrics of %q", nodeID) // #nosec G706 -- %q escapes control characters.
+		metrics = nil
 	}
+	var skew *int
+	if p.Time > 0 {
+		d := int(max(min(p.Time-now().Unix(), 1<<30), -1<<30))
+		skew = &d
+	}
+	confirmed, err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded, metrics, skew)
+	if err != nil {
+		log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
+	}
+	jobDone(confirmed...)
 }
 
 // Status describes the patch window for the UI.
@@ -357,7 +480,23 @@ type Status struct {
 	NextRun  string `json:"next_run"`
 	// NextSchedule names the schedule that starts at NextRun.
 	NextSchedule string `json:"next_schedule"`
+	// Queue lists the manual windows waiting to run, first first.
+	Queue []QueuedWindow `json:"queue"`
 }
+
+// QueuedWindow is a manual window waiting for the running one to end.
+type QueuedWindow struct {
+	ScheduleID int    `json:"schedule_id"` // 0: all hosts
+	Name       string `json:"name"`
+}
+
+// maxQueue is how many manual windows may wait.
+const maxQueue = 5
+
+var (
+	ErrQueueFull = errors.New("the window queue is full (5 windows)")
+	ErrQueued    = errors.New("this window is already queued")
+)
 
 // Scheduler runs the daily windows of all schedules, one window and one
 // host at a time.
@@ -366,12 +505,18 @@ type Scheduler struct {
 	running  bool
 	current  string
 	schedule string
-	runNow   chan int // schedule ID, or 0 for all hosts
-	done     chan struct{}
+	// shortcut: the queue is lost on a server restart; store it in the database if that matters.
+	queue []QueuedWindow
+	wake  chan struct{} // a window was queued
+	done  chan struct{}
+	// lastFailed is the number of failed hosts of the last run (read by
+	// runDue, on the scheduler's goroutine).
+	lastFailed int
+	checking   atomic.Bool // a daily update check runs
 }
 
 // Default is the process-wide scheduler.
-var Default = &Scheduler{runNow: make(chan int, 1)}
+var Default = &Scheduler{wake: make(chan struct{}, 1)}
 
 // NextRun returns the next start of an enabled schedule, or "".
 func NextRun(sch db.Schedule) string {
@@ -389,7 +534,7 @@ func NextRun(sch db.Schedule) string {
 // of any schedule that has hosts.
 func (s *Scheduler) Status() Status {
 	s.mu.Lock()
-	st := Status{Running: s.running, Current: s.current, Schedule: s.schedule}
+	st := Status{Running: s.running, Current: s.current, Schedule: s.schedule, Queue: append([]QueuedWindow{}, s.queue...)}
 	s.mu.Unlock()
 	st.Paused, _ = db.IsPaused()
 	schedules, err := db.ListSchedules()
@@ -422,15 +567,57 @@ func (s *Scheduler) Status() Status {
 	return st
 }
 
-// RunNow starts a window immediately (outside the schedule) for the hosts
-// of one schedule, or for all hosts when scheduleID is 0.
-func (s *Scheduler) RunNow(scheduleID int) bool {
-	select {
-	case s.runNow <- scheduleID:
-		return true
-	default:
-		return false
+// RunNow queues a manual window (outside the schedule) for the hosts of one
+// schedule, or for all hosts when scheduleID is 0. It starts as soon as no
+// window runs and the windows are not paused; queued reports whether it has
+// to wait.
+func (s *Scheduler) RunNow(scheduleID int, name string) (queued bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, q := range s.queue {
+		if q.ScheduleID == scheduleID {
+			return true, ErrQueued
+		}
 	}
+	if len(s.queue) >= maxQueue {
+		return true, ErrQueueFull
+	}
+	queued = s.running || len(s.queue) > 0
+	s.queue = append(s.queue, QueuedWindow{scheduleID, name})
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	return queued, nil
+}
+
+// CancelQueued removes the queued window of a schedule (0: all hosts) and
+// reports whether it was queued.
+func (s *Scheduler) CancelQueued(scheduleID int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, q := range s.queue {
+		if q.ScheduleID == scheduleID {
+			s.queue = slices.Delete(s.queue, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// nextQueued takes the first queued window, unless the windows are paused.
+func (s *Scheduler) nextQueued() (QueuedWindow, bool) {
+	if paused, err := db.IsPaused(); err != nil || paused {
+		return QueuedWindow{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return QueuedWindow{}, false
+	}
+	q := s.queue[0]
+	s.queue = s.queue[1:]
+	return q, true
 }
 
 // Start runs the scheduler until ctx ends; Done closes when it stopped.
@@ -440,13 +627,14 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer close(s.done)
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var lastPurge time.Time
+		var lastPurge, lastConditions time.Time
 		for {
 			expired, err := db.ExpireJobs()
 			if err != nil {
 				log.Printf("Expiring jobs failed: %v", err)
 			}
 			for _, j := range expired {
+				jobDone(j.ID)
 				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname), JobID: j.ID, NodeMac: j.NodeID})
 			}
 			if now().Sub(lastPurge) > time.Hour {
@@ -456,12 +644,24 @@ func (s *Scheduler) Start(ctx context.Context) {
 				} else if n > 0 {
 					log.Printf("Purged %d jobs older than %d days", n, jobRetentionDays)
 				}
+				if err := db.PurgeAudit(auditRetentionDays); err != nil {
+					log.Printf("Purging the audit log failed: %v", err)
+				}
+			}
+			if now().Sub(lastConditions) >= conditionInterval {
+				lastConditions = now()
+				checkConditions()
+			}
+			s.dailyCheck(ctx)
+			// Queued manual windows run when no window runs any more.
+			if q, ok := s.nextQueued(); ok && ctx.Err() == nil {
+				s.run(ctx, true, q.ScheduleID, "")
+				continue
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case id := <-s.runNow:
-				s.run(ctx, true, id, "")
+			case <-s.wake:
 			case <-ticker.C:
 				s.runDue(ctx)
 			}
@@ -483,19 +683,25 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		sch  db.Schedule
 		date string
 	}
-	var list []dueWindow
+	// Windows that follow another schedule (rings) go after the others, so
+	// a predecessor due at the same time runs first.
+	var list, after []dueWindow
 	for _, sch := range schedules {
 		if date, ok := due(sch, now()); ok {
-			list = append(list, dueWindow{sch, date})
+			if sch.AfterScheduleID != nil {
+				after = append(after, dueWindow{sch, date})
+			} else {
+				list = append(list, dueWindow{sch, date})
+			}
 		}
 	}
-	for _, w := range list {
+	for _, w := range append(list, after...) {
 		sch, date := w.sch, w.date
 		started := now()
 		// An aborted window (no schedule or node list) is retried on the
 		// next tick instead of being recorded as done.
 		if s.run(ctx, false, sch.ID, date) {
-			if err := db.MarkScheduleDone(sch.ID, date); err != nil {
+			if err := db.MarkScheduleDone(sch.ID, date, s.lastFailed); err != nil {
 				log.Printf("Recording window %s of %q failed: %v", date, sch.Name, err)
 			}
 		}
@@ -504,6 +710,30 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		}
 		s.reportOpenedAndClosed(started, now())
 	}
+}
+
+// ringBlocked says why a window of sch on date must not start because of
+// its predecessor (rings), or "".
+// shortcut: compares the predecessor's local date with sch's; schedules in timezones a date apart may block a day; store the window end time if that matters.
+func ringBlocked(sch db.Schedule, date string) string {
+	if sch.AfterScheduleID == nil {
+		return ""
+	}
+	pred, err := db.GetSchedule(*sch.AfterScheduleID)
+	if err != nil {
+		return "its predecessor schedule cannot be read"
+	}
+	return ringReason(pred, date)
+}
+
+func ringReason(pred db.Schedule, date string) string {
+	switch {
+	case pred.LastRunDate == nil || *pred.LastRunDate != date:
+		return fmt.Sprintf("%q has not completed a window on %s", pred.Name, date)
+	case pred.LastRunFailed > 0:
+		return fmt.Sprintf("%d host(s) failed in the window of %q", pred.LastRunFailed, pred.Name)
+	}
+	return ""
 }
 
 // reportOpenedAndClosed sends window_missed for windows that opened and
@@ -790,6 +1020,7 @@ func (s *Scheduler) setCurrent(running bool, host string) {
 // reached its end (all hosts handled, the window closed or the failure limit
 // stopped it).
 func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDate string) bool {
+	s.lastFailed = 0
 	if !s.reserve(ctx) {
 		return false
 	}
@@ -800,6 +1031,19 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		var err error
 		if set, err = db.GetSchedule(scheduleID); err != nil {
 			log.Printf("Window: cannot read schedule %d: %v", scheduleID, err)
+			return false
+		}
+	}
+	// Checked on the schedule as it is now: its predecessor may have changed
+	// while earlier windows ran. Manual windows ignore rings.
+	if !manual {
+		if reason := ringBlocked(set, wantDate); reason != "" {
+			// Retried on every tick while the window is open (the predecessor
+			// may still finish); the notice goes out once per day.
+			if first, err := db.ClaimBlocked(set.ID, wantDate); err == nil && first {
+				log.Printf("Window %q (%s) blocked: %s", set.Name, wantDate, reason)
+				notify(webhooks.WebhookPayload{Event: "window_blocked", Message: fmt.Sprintf("Patch window %q of %s is not started: %s.", set.Name, wantDate, reason)})
+			}
 			return false
 		}
 	}
@@ -1045,6 +1289,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		return false
 	}
 	msg += containerSummary(containerUpdates, containerFailed)
+	s.lastFailed = len(failed)
 	log.Print(msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
 	return true

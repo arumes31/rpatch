@@ -16,6 +16,7 @@ import (
 var (
 	getNotifications  = db.GetNotifications
 	saveNotifications = db.SaveNotifications
+	sendTest          = webhooks.SendTest
 )
 
 // notificationView is db.Notifications without the SMTP password.
@@ -58,6 +59,12 @@ func validateNotifications(n *db.Notifications) string {
 	if n.SMTPHost != "" && (n.MailFrom == "" || n.MailTo == "") {
 		return "Mail needs a sender and at least one recipient"
 	}
+	for name, r := range n.Events {
+		if r.Threshold < 0 || r.Threshold > 10000 || (name == "disk_full" && r.Threshold > 100) {
+			return name + ": threshold out of range"
+		}
+	}
+	*n = n.WithDefaults()
 	return ""
 }
 
@@ -96,4 +103,16 @@ func HandleNotifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleNotificationTest sends a test notification to every target of the
+// saved settings, also while notifications are off, and returns the result
+// per target: [{"target":"Slack","ok":false,"error":"..."}].
+func HandleNotificationTest(w http.ResponseWriter, r *http.Request) {
+	stored, _, err := getNotifications()
+	if err != nil {
+		http.Error(w, "Failed to read the notification settings", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, sendTest(stored))
 }

@@ -172,8 +172,9 @@ func TestServeSetupUI(t *testing.T) {
 		if status := rr.Code; status != http.StatusOK {
 			t.Errorf("handler returned wrong status code: got %v want %v", status, http.StatusOK)
 		}
-		if body := rr.Body.String(); !strings.Contains(body, "--proto") {
-			t.Error("HTTPS install command should pin the protocol")
+		// setup.js builds the install command (with --proto for HTTPS) from this attribute.
+		if body := rr.Body.String(); !strings.Contains(body, `data-base-url="https://custom.base.url"`) {
+			t.Error("setup page should carry the base URL in data-base-url")
 		}
 	})
 

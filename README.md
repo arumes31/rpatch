@@ -40,7 +40,9 @@ control.
 - **Nightly patch windows.** Hosts belong to patch schedules (window, timezone,
   blackout dates). New hosts join the *Default* schedule (03:00–05:30
   Europe/Vienna). Within a schedule hosts are patched one at a time in the
-  order you set, and windows of different schedules never overlap.
+  order you set, and windows of different schedules never overlap. Rings: a
+  schedule can run only after another one succeeded the same day. A daily
+  update check keeps the update counts fresh between windows.
 - **Reboots only when needed.** A host reboots after patching only if the
   update requires it (`/var/run/reboot-required`, a replaced Alpine kernel) and
   its auto-reboot policy is on. rpatch waits for it to come back with a new
@@ -50,6 +52,8 @@ control.
   keeping their configuration, networks and volumes. A container that does not
   start or turns unhealthy is rolled back. Hosts can instead use their own
   container schedule, only check, or opt out; Watchtower's labels keep working.
+  Each container can be updated alone or excluded, Podman works too, and the
+  rpatch server container updates itself last, with rollback.
 - **Safe by default.**
   - A failed host gets one retry at the end of the window, and two failures in
     a row stop the window.
@@ -57,14 +61,21 @@ control.
   - A busy dpkg lock is waited out, and an interrupted dpkg is repaired.
   - unattended-upgrades is switched off on the hosts, so it cannot race the window.
 - **Live dashboard.** Fleet health, tonight's timeline, per-host disk, memory
-  and load, live job output, 180 days of job history, light and dark theme.
+  and load, live job output, 180 days of job history, a host table with search,
+  sorting and paging, and an Auto / Light / Dark theme (Auto follows the system).
 - **One-line host install.** The Add host page shows a command with a one-time
   install token. The host never sees the admin token, and each agent gets its own credentials.
 - **Signed everything.** With command signing on (setup step 3), jobs are
   Ed25519-signed per host and expire after 15 minutes. Agent self-updates are signed by a key only CI holds, and agents run
   fixed package-manager and Docker steps, never shell code from the network.
-- **Notifications.** Window summaries, stops, missed windows, failed and slow
-  jobs to Discord, Slack, Teams and mail, set up on the Notifications page (off by default).
+- **Notifications.** Window summaries, stops, missed and blocked windows, failed and slow
+  jobs, and host events (offline, disk full, reboot or security updates pending,
+  enrollment expiring, outdated agent, clock off) to Discord, Slack, Teams and
+  mail, set up on the Notifications page (off by default), with a **Send test** button.
+- **Audit log.** Every admin change, sign-in and failed sign-in, with actor and
+  IP, kept 30 days.
+- **Config export / import.** Schedules, host policies and settings as one JSON
+  file, without secrets.
 
 Supported hosts: Debian, Ubuntu and Alpine (apt, apk), systemd or OpenRC,
 amd64 and arm64.
@@ -253,8 +264,25 @@ Re-running the installer upgrades the agent and keeps the enrollment. Scripts
 can create install tokens with `POST /api/v1/setup/token?group=<group>` (admin
 login) or fetch the installer directly with `Authorization: Bearer $ADMIN_TOKEN`.
 
-**Remove a host:** run `sudo rpatch-uninstall` on it, then release its
-enrollment:
+**Remove a host:** use the trash button in its row on the Fleet page. For an
+online host rpatch first tells the agent to uninstall itself (`self_destruct`)
+and waits for its result; only when that succeeded is the host removed. The
+agent reports success once its checks pass and removes itself right after: if
+the check fails, the host stays and the error is shown, but a failure during
+the removal itself (after the report) leaves the agent installed while the
+host is gone from rpatch (run `sudo rpatch-uninstall` there). An offline host
+can only be removed from rpatch: its agent stays installed (run
+`sudo rpatch-uninstall` there). Removing revokes the enrollment, deletes the
+host's container exclusions and disconnects the agent; its job history stays,
+and its host events get their `Resolved` notice at the next check. It is
+refused while the host has a running job (the host then stays enrolled and
+connected). By hand:
+
+```bash
+curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" https://patch.example.com/api/v1/nodes/<node id>
+```
+
+To only release the enrollment (the host stays listed until it enrolls again):
 
 ```bash
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -274,15 +302,32 @@ more than 30 days must be installed again.
 - A window may run past midnight: an end before the start (23:00 to 02:00) is
   on the next day.
 - **Fleet page**: pick each host's schedule in its row.
-- **Settings → Patch order**: move hosts up and down within a schedule. The
-  first host is patched first.
+- **Settings → Patch order**: drag hosts, or use their up and down buttons, to
+  order them within a schedule. The first host is patched first.
+- **Rings** (optional): *Run only after* in a host schedule makes its window
+  start only if the chosen schedule's window ran the same day without a failed
+  host. Until then the window is retried every minute while it is open, and a
+  `window_blocked` notification (once a day) says why. Container schedules
+  cannot be part of a ring, cycles are refused, and deleting the predecessor
+  removes the link. *Run window now* ignores rings. The dates are compared as
+  local dates of each schedule, so put the schedules of a ring in the same
+  timezone.
+- **Settings → Daily update check** (on by default, 12:00): at that time in
+  each schedule's timezone every online, idle host of an enabled host schedule
+  checks for updates, three at a time. Not during that schedule's window (then
+  after it) and not while a window runs; once per schedule and day, also
+  across restarts.
 
 When a window is due while another one runs, it waits. If it closes in the
 meantime, you get a `window_missed` notification.
 
 ### During a window
 
-- **Run window now** starts a window immediately, for all hosts or for one schedule.
+- **Run window now** starts a window immediately, for all hosts or for one
+  schedule. While a window runs (or the windows are paused) the request is
+  queued: up to 5 windows, each schedule once. The Fleet page lists the queue
+  with a **Cancel** button per entry. The queue is kept in memory and lost on
+  a server restart.
 - **Pause window** stops before the next host; the running host finishes. It
   applies to all schedules and survives restarts.
 - No new host starts in the last 10 minutes of a window. Work that already
@@ -300,8 +345,14 @@ meantime, you get a `window_missed` notification.
   off, the host shows *reboot required* until you reboot it yourself.
 - **skip in windows**: windows leave the host alone. Manual Check, Patch and Reboot still work.
 - Row actions: **Check** (refresh the update count), **Patch** now, **Reboot**
-  (click twice to confirm), job history.
-- Bulk actions for selected hosts, and **Update agents**. The update goes one
+  (asks first), job history, **Uninstall / remove** (asks first, see
+  *Remove a host*).
+- **Search** filters the table by name, hostname, OS and status; click a column
+  header to sort; 25, 50, 100 or all hosts per page. Search, sort and page
+  size are remembered in the browser.
+- Bulk actions for the selected hosts (on all pages; *select all* takes every
+  host that matches the search): Check, Patch, Reboot, Update agent, Set
+  schedule, Auto-reboot on / off, Skip in windows on / off. And **Update agents**. The update goes one
   host at a time, control host last, and stops at the first host that does not
   come back with the new version.
 
@@ -316,13 +367,43 @@ The **Containers** tab lists every host whose agent reports Docker.
   - *Check only*: report available updates, change nothing.
   - *Off*.
 - **Check** and **Update now** per host.
-- **Update options** (the Watchtower flags): remove old images, update stopped
+- **Per container**: click a host's container count to see its containers
+  (name, image, state, *update available* from the last check, excluded by
+  label or in rpatch). **Update now** updates that one container (as a normal
+  job: one job per host at a time); **Exclude** / **Include** keeps rpatch
+  away from it on that host. An exclusion wins over every label.
+- **Update options** (the Watchtower flags): keep old images, update stopped
   containers, start them afterwards, only opted-in containers, stop timeout.
-  The defaults match a typical Watchtower setup (`--cleanup
-  --stop-timeout 300s`, stopped containers included).
-- **Labels**: `com.centurylinklabs.watchtower.enable=false` excludes a container;
-  with *only opted-in* enabled, only `=true` containers are updated.
-  `com.centurylinklabs.watchtower.stop-signal` sets the stop signal.
+  The defaults match a typical Watchtower setup (`--stop-timeout 300s`,
+  stopped containers included).
+- **Keep old images** (0–5, default 1): after an update the agent removes the
+  images it replaced beyond the newest N per image, so you can go back by hand.
+  It only removes images it replaced itself (listed in
+  `/var/lib/rpatch/replaced-images.json`) and never one that any container,
+  running or stopped, still uses. Agents older than this version get the old
+  *remove old images* switch instead (on for keep 0 or 1).
+- **Labels** (an `rpatch.*` label wins over the Watchtower label):
+
+  | Label | Effect |
+  |---|---|
+  | `rpatch.enable=false` / `com.centurylinklabs.watchtower.enable=false` | never update this container |
+  | `rpatch.enable=true` / `com.centurylinklabs.watchtower.enable=true` | opted in (needed when *only opted-in* is on) |
+  | `rpatch.stop-timeout=<seconds>` | stop timeout for this container (1–3600) |
+  | `com.centurylinklabs.watchtower.stop-signal=<signal>` | stop signal |
+  | `rpatch.self=true` | the rpatch server: updated last, see below |
+
+- **Podman**: when `/var/run/docker.sock` does not exist, the agent uses the
+  rootful Podman socket `/run/podman/podman.sock` (enable it with
+  `systemctl enable --now podman.socket`). `DOCKER_HOST=unix:///path` in
+  `/etc/rpatch/agent.env` overrides both. Rootless Podman is not supported.
+- **Self-update of the rpatch server**: `docker-compose.yml` labels the server
+  container `rpatch.self=true` and `rpatch.enable=true`. The agent on that host
+  updates it after all other containers, waits until the new server answers on
+  `/health` (up to 90 s), and otherwise puts the old container back. The job
+  result waits in the agent's spool while the server restarts and is
+  delivered when the agent reconnects. Set `rpatch.enable: "false"` to update
+  the server only by hand. The database container is treated like any other
+  (the compose file opts it out).
 - **How an update works**:
   1. The new container keeps the old one's settings, networks, aliases, static
      IPs and volumes, including anonymous volumes.
@@ -357,8 +438,51 @@ can be removed from `.env`.
 | `window_summary` | every window: ok, rebooted, failed, skipped, containers updated | ✓ |
 | `window_paused` | two consecutive failures stopped a window | ✓ |
 | `window_missed` | a window could not start before it closed | ✓ |
+| `window_blocked` | a ring window did not start: its predecessor has not run successfully that day (once a day) | ✓ |
 | `job_failed` | any job failed | |
 | `job_slow` | a patch takes much longer than usual for that host | |
+
+**Host events** are checked every 10 minutes. Each has a switch and a
+threshold on the Notifications page (all on by default). While a condition
+lasts it is notified once a day, and once more (`Resolved: …`) when it ends
+or the host is removed. They go to webhooks and mail. What was notified is
+stored, so a restart does not repeat it; while notifications are off nothing is
+sent.
+
+| Event | Default | When |
+| :--- | :--- | :--- |
+| `host_offline` | 24 hours | the host is offline for longer |
+| `disk_full` | 90 % | a filesystem is fuller |
+| `reboot_pending` | 7 days | a reboot is required for longer |
+| `security_pending` | 7 days | security updates are pending for longer |
+| `enrollment_expiring` | 7 days | the enrollment expires sooner |
+| `agent_outdated` | 7 days | the agent version differs from the server's for longer (not on `dev` builds) |
+| `clock_skew` | 5 minutes | the host clock is off by more (agents of this version send their time; the host row shows a *clock off* tag) |
+
+**Send test** sends a test message to every saved target, also while
+notifications are off, and shows the result per target.
+
+### Audit log
+
+**Audit** in the menu lists, newest first, every state-changing admin request
+(UI or API), sign-in, failed sign-in and sign-out: time, actor (`ui` for the
+browser session, `api` for the Bearer token), client IP, action, target (host
+or schedule) and the response status. Request bodies are never stored, so
+tokens, the SMTP password and webhook URLs do not end up in it. Entries are
+kept 30 days.
+
+### Configuration export / import
+
+**Settings → Configuration → Export** downloads one JSON file (`"version": 1`)
+with the schedules (with rings), every host's policy (schedule, patch order,
+auto-reboot, skip, display name, container mode and schedule), the container
+options, the daily check and the notification settings, **without** webhook
+URLs and SMTP password. **Import** merges such a file in one transaction:
+schedules are matched by name and kind and created or updated (none deleted),
+host policies are applied to hosts with the same ID, settings in the file
+replace the current ones, and stored secrets are kept. The file is validated
+completely first (versions, times, timezones, schedule references, cycles);
+an invalid file changes nothing.
 
 ## Configuration reference
 
@@ -393,12 +517,20 @@ are edited in the dashboard or through the [API](#admin-api).
 | `ALLOW_INSECURE_LOOPBACK` | `true` permits an `http://` loopback `SERVER_URL` for development (requires `COMMAND_PUB_KEY`). |
 
 Agent flags: `--verify` (self-check: identity, package manager, disk, server
-reachability) and `--enroll` (redeem the installer's grant; does nothing when
-already enrolled).
+reachability), `--enroll` (redeem the installer's grant; does nothing when
+already enrolled), `--version` (print the version) and `--status` (server
+URL, node ID, enrolled or not, token expiry, last successful connection,
+version). `--status` exits with 1 when the agent is not connected (no
+heartbeat in the last 60 s); it reads files only, starts nothing and does not
+contact the server, and works without root for everything but the enrollment
+and token expiry (`/etc/rpatch/tokens.json` is readable by root only). On
+Windows `--status` needs an administrator shell (the status file shares the
+token directory's access rules).
+`DOCKER_HOST=unix:///path` sets the container engine socket (see *Podman*).
 
 Files on the host: `/usr/local/bin/rpatch-agent`, `/etc/rpatch/`
 (configuration, node ID, tokens), `/var/lib/rpatch/` (job state, results
-waiting for delivery), `/etc/apt/apt.conf.d/99rpatch-no-unattended`.
+waiting for delivery, `status.json` for `--status`, `replaced-images.json`), `/etc/apt/apt.conf.d/99rpatch-no-unattended`.
 
 ## Operations
 
@@ -456,22 +588,35 @@ fails.
 ## Admin API
 
 Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN`.
+Bearer requests are limited to 120 per minute per client IP (`429` with
+`Retry-After`); the dashboard's session requests are not limited. After 10 wrong
+tokens within a minute, every Bearer request from that IP gets `429` until
+the minute is over, a correct token included.
 
 | Method and path | Purpose |
 | :--- | :--- |
-| `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics |
+| `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics (`metrics.docker.list`: the containers), `container_exclusions` |
 | `GET /api/v1/stats` | Fleet totals |
-| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"}` |
+| `GET /api/v1/overview` | `{"nodes","stats","window","schedules"}`: the bodies of `/nodes`, `/stats`, `/window` and `/schedules` in one response |
+| `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"\|"self_destruct"}`. `self_destruct` uninstalls the agent (it reports success first, then removes itself; a failure after the report is not reported and leaves the agent installed). |
+| `DELETE /api/v1/nodes/{id}` | Remove a host: revoke its enrollment, delete it with its container exclusions, disconnect it; jobs stay, its conditions are resolved at the next check. 409 `{"error","job_id"}` while a job is open. |
+| `PUT /api/v1/nodes/{id}/containers/{name}` | `{"excluded":true\|false}` excludes one container of the host from updates (or includes it again); excluding needs a container the agent lists (409 otherwise: older agents ignore exclusions) |
+| `POST /api/v1/nodes/{id}/containers/{name}/update` | Update only this container now (`update_containers` job); 409 while the host is busy or when its agent does not list the container (older agents would update all) |
 | `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; only the fields in the body change, and a request changes all of them or none. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
 | `POST /api/v1/nodes/revoke` | `{"id":"<node id>"}` releases a host's enrollment (`mac` is the older name of the field) |
 | `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}[?offset=]` | Job history / one job with output. For a running job, `offset=<output_offset of the last answer>` returns only the output added since. |
-| `GET`/`POST /api/v1/schedules` | Schedules with next run and host count / create `{"name","kind":"hosts"\|"containers","window_start","window_end","timezone","enabled","blackout_dates"}` |
+| `GET`/`POST /api/v1/schedules` | Schedules with next run and host count / create `{"name","kind":"hosts"\|"containers","window_start","window_end","timezone","enabled","blackout_dates","after_schedule_id"}`. `after_schedule_id` (host schedules, optional) makes it a ring after that schedule. |
 | `PUT`/`DELETE /api/v1/schedules/{id}` | Update / delete. Hosts move to Default (host schedules) or back to `after_host` (container schedules). Default cannot be deleted. |
 | `PUT /api/v1/schedules/{id}/order` | `{"nodes":["<id>",…]}` patch order, first patched first |
-| `GET`/`PUT /api/v1/notifications` | `{"enabled","slack_url","discord_url","teams_url","smtp_host","smtp_port","smtp_user","smtp_pass","mail_from","mail_to"}`. `GET` never returns the password (`smtp_pass_set` says whether one is stored); an empty `smtp_pass` in `PUT` keeps it. |
-| `GET`/`PUT /api/v1/containers/settings` | `{"cleanup":true,"include_stopped":true,"revive_stopped":false,"label_enable":false,"stop_timeout":300}` |
-| `GET /api/v1/window` | Running window, current host, next run |
-| `POST /api/v1/window/run[?schedule=<id>]` | Start a window now (one schedule or all hosts) |
+| `GET`/`PUT /api/v1/notifications` | `{"enabled","slack_url","discord_url","teams_url","smtp_host","smtp_port","smtp_user","smtp_pass","mail_from","mail_to","events":{"disk_full":{"on":true,"threshold":90},…}}`. `GET` never returns the password (`smtp_pass_set` says whether one is stored); an empty `smtp_pass` in `PUT` keeps it. Missing events take their defaults. |
+| `POST /api/v1/notifications/test` | Send a test to every saved target: `[{"target":"Slack","ok":false,"error":"…"}]` |
+| `GET`/`PUT /api/v1/daily-check` | `{"enabled":true,"time":"12:00"}` |
+| `GET /api/v1/audit?limit=&before=` | Audit entries, newest first (`limit` 1–500, default 100; `before` = the last `id` for the next page) |
+| `GET /api/v1/config/export` / `POST /api/v1/config/import` | Configuration as JSON without secrets / merge such a file (max. 1 MiB): `{"schedules":n,"hosts":n}` |
+| `GET`/`PUT /api/v1/containers/settings` | `{"keep_images":1,"include_stopped":true,"revive_stopped":false,"label_enable":false,"stop_timeout":300}`. `keep_images` 0–5; the older `"cleanup":true\|false` is still accepted (keep 1 / 5). |
+| `GET /api/v1/window` | Running window, current host, next run, `queue` of manual windows |
+| `POST /api/v1/window/run[?schedule=<id>]` | Start a window now (one schedule or all hosts); queued while one runs: `{"queued":true}`. 409 when the queue is full (5) or the schedule is already queued. |
+| `DELETE /api/v1/window/queue/{n}` | Cancel a queued window; `n` is its schedule ID (`0` = all hosts) |
 | `POST /api/v1/window/pause` | `{"paused":true\|false}` |
 | `GET`/`POST /api/v1/agents/update` | Agent rollout status / update all outdated agents |
 | `POST /api/v1/setup/token?group=` | Create a one-time install token |
@@ -493,7 +638,8 @@ Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN
   Agents verify it against a key compiled into them and accept only newer builds.
 - **Dashboard.** Login with `ADMIN_TOKEN` gives an HttpOnly, Secure,
   SameSite=Strict cookie. State-changing requests must be same-origin, and the
-  login is rate limited.
+  login is rate limited. The Content-Security-Policy allows scripts only from
+  rpatch itself (no inline scripts), and pages load only bundled assets.
 - **Transport.** Agents require HTTPS with a trusted certificate, refuse
   redirects, and the installer pins HTTPS (`--proto '=https'`).
 
@@ -511,6 +657,10 @@ cd server && RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:54
 # Agent
 docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.4 go test ./...
 ```
+
+The web UI is plain ES modules in `server/static/assets/js` (no build step). The
+fonts are WOFF2 subsets made with fonttools + brotli: `pyftsubset <font>.ttf --flavor=woff2
+--layout-features="*" --unicodes="U+0000-024F,U+2000-206F,U+20AC,U+2122,U+2190-2193,U+2212,U+2713,U+2715"`.
 
 `e2e/run.sh` installs a real agent in a container against a real server.
 

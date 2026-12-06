@@ -53,8 +53,13 @@ services:
     volumes:
       - ./data/server:/app/data
     labels:
-      # Update deliberately (docker compose pull && docker compose up -d), not by an
-      # auto-updater during a patch window.
+      # rpatch.self marks this as the rpatch server: an agent on this host
+      # updates it last, after the other containers, and restores the old
+      # container if the new one does not answer on /health within 90 s.
+      # Set rpatch.enable to "false" to update it only by hand
+      # (docker compose pull && docker compose up -d). Watchtower leaves it alone.
+      rpatch.self: "true"
+      rpatch.enable: "true"
       com.centurylinklabs.watchtower.enable: "false"
 
   postgres:

@@ -39,6 +39,11 @@ type Node struct {
 	// PendingPackages lists the upgrades found by the last check
 	// ([{name, from, to, security}]), or null when unknown.
 	PendingPackages json.RawMessage `json:"pending_packages"`
+	// ClockSkew is the agent's clock minus the server's in seconds at the
+	// last heartbeat, or null for agents that do not send their time.
+	ClockSkew *int `json:"clock_skew"`
+	// EnrollmentExpires is when the node's enrollment claim ends.
+	EnrollmentExpires *time.Time `json:"enrollment_expires"`
 }
 
 // nullJSON passes JSON to SQL, or NULL for empty or "null" input.
@@ -68,6 +73,28 @@ func (n Node) HasDocker() bool {
 		Docker *struct{} `json:"docker"`
 	}
 	return json.Unmarshal(n.Metrics, &m) == nil && m.Docker != nil
+}
+
+// HasContainer reports whether the node's agent listed a container of that
+// name in its last heartbeat. Only agents that honour only= and exclude=
+// send that list.
+func (n Node) HasContainer(name string) bool {
+	var m struct {
+		Docker *struct {
+			List []struct {
+				Name string `json:"name"`
+			} `json:"list"`
+		} `json:"docker"`
+	}
+	if json.Unmarshal(n.Metrics, &m) != nil || m.Docker == nil {
+		return false
+	}
+	for _, c := range m.Docker.List {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // Job is one command sent to an agent.
@@ -101,6 +128,11 @@ type Schedule struct {
 	LastRunDate *string `json:"last_run_date"`
 	// BlackoutDates are local dates (YYYY-MM-DD) without a window.
 	BlackoutDates []string `json:"blackout_dates"`
+	// AfterScheduleID (host schedules): run only after that schedule's
+	// window of the same day had no failed host.
+	AfterScheduleID *int `json:"after_schedule_id"`
+	// LastRunFailed is the number of failed hosts of the last window.
+	LastRunFailed int `json:"last_run_failed"`
 }
 
 // DefaultSchedule is the schedule of new nodes.
@@ -110,7 +142,8 @@ const nodeColumns = `mac_address, hostname, COALESCE(os_name,''), COALESCE(os_ve
 	COALESCE(agent_version,''), COALESCE(last_heartbeat, to_timestamp(0)), COALESCE(reboot_required,false), pending_updates,
 	last_check_at, last_patch_at, auto_reboot, excluded, slot, COALESCE(boot_id,''), COALESCE(display_name,''), COALESCE(metrics::text,'null'), schedule_id,
 	container_mode, container_schedule_id, containers_pending, containers_checked_at, containers_updated_at,
-	COALESCE(pending_packages::text,'null')`
+	COALESCE(pending_packages::text,'null'), clock_skew,
+	(SELECT expires_at FROM node_enrollments e WHERE e.mac_address = nodes.mac_address)`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
@@ -118,7 +151,8 @@ func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	err := row.Scan(&n.ID, &n.Hostname, &n.OS, &n.OSVersion, &n.Kernel, &n.AgentVersion, &n.LastHeartbeat,
 		&n.RebootRequired, &n.PendingUpdates, &n.LastCheckAt, &n.LastPatchAt, &n.AutoReboot, &n.Excluded, &n.Slot, &n.BootID,
 		&n.DisplayName, &metrics, &n.ScheduleID,
-		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt, &packages)
+		&n.ContainerMode, &n.ContainerScheduleID, &n.ContainersPending, &n.ContainersCheckedAt, &n.ContainersUpdatedAt, &packages,
+		&n.ClockSkew, &n.EnrollmentExpires)
 	n.Metrics = json.RawMessage(metrics)
 	n.PendingPackages = json.RawMessage(packages)
 	return n, err
@@ -154,31 +188,49 @@ func GetNode(id string) (Node, error) {
 	return scanNode(DB.QueryRow(`SELECT `+nodeColumns+` FROM nodes WHERE mac_address = $1`, id))
 }
 
-// UpdateHeartbeat stores the agent's self-reported state.
-func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool) error {
+// UpdateHeartbeat stores a heartbeat in one round trip: the agent's
+// self-reported state, its host metrics (valid JSON; nil keeps the stored
+// ones, which are only rewritten when they differ), and the completion of
+// open reboot jobs of a node that came back with a different boot ID. It
+// returns the IDs of the completed reboot jobs. clockSkew is nil for agents
+// that do not send their time.
+func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool, metrics []byte, clockSkew *int) ([]string, error) {
 	if DB == nil {
-		return errNoDB
+		return nil, errNoDB
 	}
-	_, err := DB.Exec(`INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'online', CURRENT_TIMESTAMP)
-		ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
-			os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
-			agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
-			status = 'online', last_heartbeat = CURRENT_TIMESTAMP`,
-		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired)
-	return err
-}
-
-// SaveMetrics stores the host metrics of the last heartbeat (JSON).
-func SaveMetrics(id string, metrics []byte) error {
-	if DB == nil {
-		return errNoDB
+	var m any
+	if metrics != nil {
+		m = string(metrics)
 	}
-	if !json.Valid(metrics) {
-		return errors.New("metrics are not valid JSON")
+	rows, err := DB.Query(`WITH node AS (
+			INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics, clock_skew)
+			VALUES ($1, $2, $3, $4, $5, $6::varchar, $7, $8, 'online', CURRENT_TIMESTAMP, $9::jsonb, $10::int)
+			ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
+				os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
+				agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
+				status = 'online', last_heartbeat = CURRENT_TIMESTAMP, clock_skew = EXCLUDED.clock_skew,
+				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END
+		), confirmed AS (
+			UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
+			WHERE $6::varchar <> '' AND node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
+				AND boot_id_before IS NOT NULL AND boot_id_before <> $6::varchar
+			RETURNING id
+		)
+		SELECT id FROM confirmed`,
+		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m, clockSkew)
+	if err != nil {
+		return nil, err
 	}
-	_, err := DB.Exec(`UPDATE nodes SET metrics = $2::jsonb WHERE mac_address = $1`, id, string(metrics))
-	return err
+	defer func() { _ = rows.Close() }()
+	var done []string
+	for rows.Next() {
+		var jobID string
+		if err := rows.Scan(&jobID); err != nil {
+			return nil, err
+		}
+		done = append(done, jobID)
+	}
+	return done, rows.Err()
 }
 
 // MaxJobOutput caps the live output kept for a running job (bytes).
@@ -286,7 +338,11 @@ func CreateJob(nodeID, action, trigger, bootID string) (string, error) {
 		return "", errNoDB
 	}
 	var id string
-	err := DB.QueryRow(`INSERT INTO jobs (node_id, action, trigger, boot_id_before) VALUES ($1, $2, $3, NULLIF($4::varchar,'')) RETURNING id`,
+	// FOR KEY SHARE waits for a DeleteNode in progress; a deleted node gets
+	// no job (sql.ErrNoRows).
+	err := DB.QueryRow(`INSERT INTO jobs (node_id, action, trigger, boot_id_before)
+		SELECT $1::varchar, $2::varchar, $3::varchar, NULLIF($4::varchar,'')
+		WHERE EXISTS (SELECT 1 FROM nodes WHERE mac_address = $1::varchar FOR KEY SHARE) RETURNING id`,
 		nodeID, action, trigger, bootID).Scan(&id)
 	if IsUniqueViolation(err) { // idx_jobs_one_open
 		return "", ErrNodeBusy
@@ -362,18 +418,6 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 	return tx.Commit()
 }
 
-// ConfirmReboots completes open reboot jobs of a node that came back with a
-// different boot ID.
-func ConfirmReboots(nodeID, bootID string) error {
-	if DB == nil || bootID == "" {
-		return nil
-	}
-	_, err := DB.Exec(`UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
-		WHERE node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
-		AND boot_id_before IS NOT NULL AND boot_id_before <> $2`, nodeID, bootID)
-	return err
-}
-
 // GetJob returns one job.
 func GetJob(id string) (Job, error) {
 	if DB == nil {
@@ -381,7 +425,7 @@ func GetJob(id string) (Job, error) {
 	}
 	var j Job
 	var errText, output sql.NullString
-	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(n.hostname,''), j.action, j.state, j.trigger, j.error, j.output,
+	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(n.hostname, j.hostname, ''), j.action, j.state, j.trigger, j.error, j.output,
 			j.reboot_needed, j.containers_updated, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id WHERE j.id = $1`, id).
 		Scan(&j.ID, &j.NodeID, &j.Hostname, &j.Action, &j.State, &j.Trigger, &errText, &output, &j.RebootNeeded, &j.ContainersUpdated, &j.CreatedAt, &j.FinishedAt)
@@ -395,7 +439,7 @@ func ListJobs(nodeID string, limit int) ([]Job, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
-	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(n.hostname,''), j.action, j.state, j.trigger, COALESCE(j.error,''),
+	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(n.hostname, j.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
 			j.reboot_needed, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id
 		WHERE ($1::varchar = '' OR j.node_id = $1::varchar) ORDER BY j.created_at DESC LIMIT $2`, nodeID, limit)
@@ -428,6 +472,29 @@ func OpenJob(nodeID string) (string, error) {
 	return id, err
 }
 
+// ListOpenJobs returns every unfinished job (ID and action) keyed by node.
+func ListOpenJobs() (map[string]Job, error) {
+	if DB == nil {
+		return nil, errNoDB
+	}
+	// DISTINCT ON keeps each node's newest open job, as OpenJob does.
+	rows, err := DB.Query(`SELECT DISTINCT ON (node_id) node_id, id, action FROM jobs
+		WHERE state IN ('sent','rebooting') ORDER BY node_id, created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]Job{}
+	for rows.Next() {
+		var j Job
+		if err := rows.Scan(&j.NodeID, &j.ID, &j.Action); err != nil {
+			return nil, err
+		}
+		out[j.NodeID] = j
+	}
+	return out, rows.Err()
+}
+
 // ExpireJobs fails jobs whose result never arrived and returns them:
 // reboots after 20 minutes, container updates after 190 minutes (the agent
 // may take 180), everything else after 2 hours.
@@ -439,7 +506,7 @@ func ExpireJobs() ([]Job, error) {
 		WHERE (state IN ('sent','rebooting') AND action = 'reboot' AND created_at < CURRENT_TIMESTAMP - INTERVAL '20 minutes')
 		   OR (state = 'sent' AND action = 'update_containers' AND created_at < CURRENT_TIMESTAMP - INTERVAL '190 minutes')
 		   OR (state = 'sent' AND action NOT IN ('reboot', 'update_containers') AND created_at < CURRENT_TIMESTAMP - INTERVAL '2 hours')
-		RETURNING id, node_id, action, COALESCE((SELECT hostname FROM nodes WHERE mac_address = j.node_id), '')`)
+		RETURNING id, node_id, action, COALESCE((SELECT hostname FROM nodes WHERE mac_address = j.node_id), j.hostname, '')`)
 	if err != nil {
 		return nil, err
 	}

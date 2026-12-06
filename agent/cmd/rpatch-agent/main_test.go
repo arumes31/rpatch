@@ -37,6 +37,9 @@ func useTempResults(t *testing.T) string {
 	old := resultsDirFunc
 	t.Cleanup(func() { resultsDirFunc = old })
 	resultsDirFunc = func() string { return dir }
+	oldStatus := saveStatusFunc
+	t.Cleanup(func() { saveStatusFunc = oldStatus })
+	saveStatusFunc = func(state.Status) error { return nil }
 	return dir
 }
 
@@ -209,6 +212,9 @@ func TestExecuteCommand(t *testing.T) {
 	saveStateFunc = func(value state.State) error { saved = &value; return nil }
 	clearStateFunc = func() error { cleared = true; return nil }
 	selfDestructFunc = func() error { destructed = true; return nil }
+	oldCan := canSelfDestructFunc
+	t.Cleanup(func() { canSelfDestructFunc = oldCan })
+	canSelfDestructFunc = func() error { return nil }
 	rebooted := make(chan struct{}, 1)
 	rebootFunc = func() error { rebooted <- struct{}{}; return nil }
 	oldRestart := restartFunc
