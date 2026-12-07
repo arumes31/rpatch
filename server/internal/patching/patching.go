@@ -221,7 +221,16 @@ func finalOutput(job db.Job, r Result) string {
 	}
 	// The stream stopped at the size limit: keep its start, add the reported end.
 	if job.Action == "apply_updates" && len(job.Output) >= db.MaxJobOutput-(16<<10) && len(job.Output) > len(r.Output) {
-		return job.Output + "\n… (output shortened) …\n" + strings.TrimPrefix(r.Output, "…")
+		const marker = "\n… (output shortened) …\n"
+		tail := strings.TrimPrefix(r.Output, "…")
+		if len(tail) > 64<<10 {
+			tail = strings.ToValidUTF8(tail[len(tail)-64<<10:], "")
+		}
+		head := job.Output
+		if room := db.MaxJobOutput - len(marker) - len(tail); len(head) > room {
+			head = strings.ToValidUTF8(head[:room], "")
+		}
+		return head + marker + tail
 	}
 	return r.Output
 }
