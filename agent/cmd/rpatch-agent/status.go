@@ -51,8 +51,11 @@ func tokenExpiry(token string) (time.Time, bool) {
 func printStatus(w io.Writer, now time.Time) int {
 	st, serr := loadStatusFunc()
 	server, node, last := os.Getenv("SERVER_URL"), "unknown", "never"
-	connected := false
+	connected, version := false, Version
 	if serr == nil {
+		if st.Version != "" {
+			version = st.Version // the running agent's, which may differ from this binary
+		}
 		if st.ServerURL != "" {
 			server = st.ServerURL
 		}
@@ -70,12 +73,14 @@ func printStatus(w io.Writer, now time.Time) int {
 	enrolled, expiry := "no", "-"
 	switch tokens, err := loadTokensFunc(); {
 	case err == nil && tokens != nil:
-		enrolled = "yes"
-		if exp, ok := tokenExpiry(tokens.RefreshToken); ok {
-			expiry = exp.Format(time.RFC3339)
-			if !now.Before(exp) {
-				enrolled = "no (credentials expired)"
-			}
+		exp, ok := tokenExpiry(tokens.RefreshToken)
+		switch {
+		case !ok:
+			enrolled, expiry = "unknown (unreadable credentials)", "unknown"
+		case !now.Before(exp):
+			enrolled, expiry = "no (credentials expired)", exp.Format(time.RFC3339)
+		default:
+			enrolled, expiry = "yes", exp.Format(time.RFC3339)
 		}
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		enrolled, expiry = "unknown ("+err.Error()+")", "unknown"
@@ -87,8 +92,11 @@ func printStatus(w io.Writer, now time.Time) int {
 	if connected {
 		state = "connected"
 	}
+	if version != Version {
+		version += "\nCLI version:      " + Version
+	}
 	_, _ = fmt.Fprintf(w, "Version:          %s\nServer:           %s\nNode ID:          %s\nEnrolled:         %s\nToken expires:    %s\nLast connection:  %s\nStatus:           %s\n",
-		Version, server, node, enrolled, expiry, last, state)
+		version, server, node, enrolled, expiry, last, state)
 	if connected {
 		return 0
 	}

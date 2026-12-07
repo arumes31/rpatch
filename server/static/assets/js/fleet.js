@@ -67,7 +67,16 @@ async function waitForJob(id) {
   return null;
 }
 
-export async function savePolicy(node, body) {
+// One host's policy writes run in order, so an earlier, slower write cannot
+// land after a later one.
+const policyWrites = new Map(); // host ID -> its last write
+export function savePolicy(node, body) {
+  const p = (policyWrites.get(node.id) || Promise.resolve()).catch(() => {}).then(() => writePolicy(node, body));
+  policyWrites.set(node.id, p);
+  return p;
+}
+
+async function writePolicy(node, body) {
   const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
   const what = body.display_name !== undefined ? 'name' : body.schedule_id !== undefined ? 'schedule' : 'policy';
   toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
@@ -236,16 +245,15 @@ export function renderNodes() {
     const excl = el('input', { type: 'checkbox', 'aria-label': `Skip ${n.hostname} in patch windows` });
     excl.checked = n.excluded;
 
-    // Always send the row's current values, so one save cannot undo another.
-    // The patch order (slot) is set under Settings; send it unchanged.
-    const save = () => savePolicy(n, { auto_reboot: auto.checked, excluded: excl.checked, slot: n.slot });
-    for (const input of [auto, excl]) input.addEventListener('change', save);
+    // Send only the changed field, so one save cannot undo another.
+    auto.addEventListener('change', () => savePolicy(n, { auto_reboot: auto.checked }));
+    excl.addEventListener('change', () => savePolicy(n, { excluded: excl.checked }));
     const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}` },
       ...hostSchedules().map((s) => el('option', { value: String(s.id) }, s.name)));
     sched.value = String(n.schedule_id);
     sched.addEventListener('change', () => savePolicy(n, { schedule_id: parseInt(sched.value, 10) }));
 
-    const logs = iconButton('logs', 'Job history', () => showLatestJob(n));
+    const logs = iconButton('logs', `Job history of ${nameOf(n)}`, () => showLatestJob(n));
     tbody.append(el('tr', {},
       el('td', {}, pick),
       nameCell(n),

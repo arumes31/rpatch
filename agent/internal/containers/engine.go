@@ -41,6 +41,9 @@ const (
 	labelSelf  = "rpatch.self"
 	labelSwarm = "com.docker.swarm.service.id"
 	oldSuffix  = "-rpatch-old"
+
+	// labelImageRef keeps the image reference of a container pinned to an image ID.
+	labelImageRef = "rpatch.image-ref"
 )
 
 // enableLabel returns the opt-in / opt-out label value and the label's name;
@@ -252,7 +255,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			rep.logf("update %s skipped: %s shares its network and cannot be recreated", ct.name(), blocked)
 			continue
 		}
-		newID, err := c.recreate(ctx, ct, o, parentOf[ct.ID])
+		newID, err := c.recreate(ctx, ct, o, parentOf[ct.ID], "")
 		var cleanup *cleanupError
 		switch {
 		case errors.As(err, &cleanup):
@@ -273,7 +276,13 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 				parentOf[child.ID] = "container:" + newID
 				continue
 			}
-			if _, err := c.recreate(ctx, child, o, "container:"+newID); err != nil {
+			// A dependant that is not updated keeps its image, even when its
+			// reference already resolves to a newer pull.
+			pin := ""
+			if im, err := c.inspectImage(ctx, child.ref()); err != nil || im.ID != child.Image {
+				pin = child.Image
+			}
+			if _, err := c.recreate(ctx, child, o, "container:"+newID, pin); err != nil {
 				rep.Failed++
 				rep.logf("reattach %s to %s failed: %v", child.name(), ct.name(), err)
 			} else {
@@ -507,9 +516,18 @@ func recovery() (context.Context, context.CancelFunc) {
 
 // recreate replaces ct with a container from its image reference, keeping
 // its configuration, networks and volumes. The old container is renamed and
-// kept until the new one runs; any failure restores it.
-func (c *client) recreate(ctx context.Context, ct container, o Options, networkMode string) (string, error) {
+// kept until the new one runs; any failure restores it. A non-empty pin
+// creates it from that image ID instead.
+func (c *client) recreate(ctx context.Context, ct container, o Options, networkMode, pin string) (string, error) {
 	cfg := createConfig(ct, c.imageConfig(ctx, ct.Image))
+	if pin != "" {
+		labels, _ := cfg["Labels"].(map[string]any)
+		if labels == nil {
+			labels = map[string]any{}
+		}
+		labels[labelImageRef] = ct.ref() // later updates still follow the reference
+		cfg["Labels"], cfg["Image"] = labels, pin
+	}
 	hc := cloneMap(ct.HostConfig)
 	if networkMode != "" {
 		hc["NetworkMode"] = networkMode

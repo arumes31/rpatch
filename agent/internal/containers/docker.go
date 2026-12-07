@@ -250,7 +250,15 @@ type container struct {
 
 func (c container) name() string { return strings.TrimPrefix(c.Name, "/") }
 
-func (c container) ref() string { s, _ := c.Config["Image"].(string); return s }
+// ref is the image reference; a container pinned to an image ID keeps it in
+// labelImageRef.
+func (c container) ref() string {
+	if r := c.labels()[labelImageRef]; r != "" {
+		return r
+	}
+	s, _ := c.Config["Image"].(string)
+	return s
+}
 
 func (c container) labels() map[string]string {
 	out := map[string]string{}

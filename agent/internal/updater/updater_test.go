@@ -152,15 +152,25 @@ func TestSelfDestruct(t *testing.T) {
 			}
 			return nil, os.ErrNotExist
 		}
+		var calls []string
 		execCommand = func(name string, arg ...string) *exec.Cmd {
+			calls = append(calls, name+" "+strings.Join(arg, " "))
 			return getMockCommandNoCtx(name, arg...)
 		}
-		removeFunc = func(name string) error { return nil }
-		removeAllFunc = func(name string) error { return nil }
+		var removed []string
+		removeFunc = func(name string) error { removed = append(removed, name); return nil }
+		removeAllFunc = func(name string) error { removed = append(removed, name); return nil }
 
 		err := SelfDestruct()
 		if err != nil {
 			t.Errorf("SelfDestruct failed: %v", err)
+		}
+		// Stopping the service ends the agent: only the detached script, run
+		// after the unit and files are removed, may stop it.
+		last := calls[len(calls)-1]
+		if strings.Count(strings.Join(calls, ","), "systemctl stop") != 1 || len(removed) != 3 ||
+			!strings.HasPrefix(last, "sh -c sleep 2; systemctl stop rpatch-agent; rm -rf /etc/rpatch") {
+			t.Errorf("order: calls %q, removed %q", calls, removed)
 		}
 	})
 

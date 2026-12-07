@@ -68,6 +68,11 @@ func DeleteNode(id string) error {
 	if err := lockNode(tx, id); err != nil {
 		return err
 	}
+	// The enrollment first, in the order UpdateHeartbeat locks: a heartbeat
+	// waiting for it finds no enrollment after this commits.
+	if _, err := tx.Exec(`SELECT 1 FROM node_enrollments WHERE mac_address = $1 FOR UPDATE`, id); err != nil {
+		return err
+	}
 	// The row lock also holds CreateJob (FOR KEY SHARE) until this commits.
 	var exists int
 	if err := tx.QueryRow(`SELECT 1 FROM nodes WHERE mac_address = $1 FOR UPDATE`, id).Scan(&exists); err != nil {

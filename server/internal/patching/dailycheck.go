@@ -109,6 +109,7 @@ func (s *Scheduler) runChecks(ctx context.Context, hosts []db.Node) {
 	for range dailyCheckWorkers {
 		wg.Go(func() {
 			for n := range work {
+				// shortcut: hosts skipped while a window runs are checked on the next day's run; retry after the window if same-day checks matter.
 				if s.isRunning() || ctx.Err() != nil {
 					continue
 				}

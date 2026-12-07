@@ -67,7 +67,7 @@ export function renderContainers() {
       el('td', {}, el('div', { class: 'actions' },
         iconButton('check', `Check containers on ${nameOf(n)}`, (e) => runAction(n, 'check_containers', e.currentTarget), busy || !n.online),
         iconButton('patch', `Update containers on ${nameOf(n)} now`, (e) => runAction(n, 'update_containers', e.currentTarget), busy || !n.online),
-        iconButton('logs', 'Job history', () => showLatestJob(n))))));
+        iconButton('logs', `Job history of ${nameOf(n)}`, () => showLatestJob(n))))));
     if (open) tbody.append(el('tr', { class: 'c-list' }, el('td', { colspan: '7' }, containerTable(n, list, busy))));
   }
   if (!docker.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No host reports Docker. Agents report it once they run this rpatch version.')));

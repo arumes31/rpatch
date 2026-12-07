@@ -73,6 +73,7 @@ func SelfDestruct() error {
 	}
 
 	var errs []error
+	stop := "true" // Unix: the detached script stops the service (see below)
 
 	if goosFunc() == "windows" {
 		// Windows service cleanup
@@ -88,14 +89,20 @@ func SelfDestruct() error {
 			errs = append(errs, err)
 		}
 	} else {
-		// Unix: Remove systemd service if exists
+		// Unix: disable and remove the service first. Stopping it ends this
+		// process, so the stop runs in the detached script below.
 		if _, err := statFunc("/etc/systemd/system/rpatch-agent.service"); err == nil {
-			_ = execCommand("systemctl", "stop", "rpatch-agent").Run()
 			_ = execCommand("systemctl", "disable", "rpatch-agent").Run()
 			if err := removeFunc("/etc/systemd/system/rpatch-agent.service"); err != nil {
 				errs = append(errs, err)
 			}
 			_ = execCommand("systemctl", "daemon-reload").Run()
+			stop = "systemctl stop rpatch-agent"
+		}
+		if _, err := statFunc("/etc/init.d/rpatch-agent"); err == nil {
+			_ = execCommand("rc-update", "del", "rpatch-agent", "default").Run()
+			// rc-service needs the init script to stop the service.
+			stop = "rc-service rpatch-agent stop; rm -f /etc/init.d/rpatch-agent /var/log/rpatch-agent.log"
 		}
 
 		// Remove configuration and state
@@ -119,9 +126,10 @@ func SelfDestruct() error {
 		script := fmt.Sprintf(`ping 127.0.0.1 -n 3 > nul & del /F /Q "%s"`, exePath)
 		cmd = execCommand("cmd.exe", "/C", script)
 	} else {
-		// Single-quote the path on Unix to prevent shell injection
+		// Single-quote the path on Unix to prevent shell injection. The
+		// second removal catches files the agent wrote before it stopped.
 		escapedPath := "'" + strings.ReplaceAll(exePath, "'", "'\\''") + "'"
-		script := fmt.Sprintf(`sleep 2; rm -f %s`, escapedPath)
+		script := fmt.Sprintf(`sleep 2; %s; rm -rf /etc/rpatch /var/lib/rpatch; rm -f %s`, stop, escapedPath)
 		cmd = execCommand("sh", "-c", script)
 	}
 	detachProcess(cmd)

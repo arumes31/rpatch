@@ -44,6 +44,7 @@ func evaluate(nodes []db.Node, online func(string) bool, rules map[string]db.Eve
 			add("host_offline", fmt.Sprintf("offline for more than %d hours (last seen %s)", h, n.LastHeartbeat.UTC().Format("2006-01-02 15:04 UTC")), 0)
 		}
 		if pct, ok := on("disk_full"); ok {
+			// shortcut: one condition per host for its fullest filesystem, so a report without the full filesystem (but with others) resolves it; track per filesystem if hosts report partial disk lists.
 			if path, used := fullestDisk(n.Metrics); used > float64(pct) {
 				add("disk_full", fmt.Sprintf("filesystem %s is %.0f%% full", path, used), 0)
 			}
@@ -170,6 +171,7 @@ func checkConditions() {
 		send := set.Enabled && t.Sub(c.FirstSeen) >= a.delay && (c.NotifiedAt == nil || t.Sub(*c.NotifiedAt) >= reminderInterval)
 		if send {
 			notify(webhooks.WebhookPayload{Event: key.event, Message: a.msg, NodeMac: key.node})
+			// shortcut: delivery runs in the background, so a failed delivery still counts as notified until the next reminder; needs per-target delivery state (a schema change) if missed alerts matter.
 			c.NotifiedAt, c.Name = &t, a.name
 		}
 		if !seen || send {

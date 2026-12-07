@@ -1,7 +1,10 @@
 // Jobs tab and the job output drawer.
 import { S, JOBSTATE, ACTION, el, pill, toast, fmtTime, duration, api, nameOf } from './api.js';
 
+let jobsSeq = 0;
 export async function loadJobs() {
+  // Responses can arrive out of order: only the newest request's applies.
+  const seq = ++jobsSeq;
   const res = await api('/api/v1/jobs?limit=100');
   if (!res.ok) {
     const loading = document.querySelector('#jobs td.empty');
@@ -9,6 +12,7 @@ export async function loadJobs() {
     return;
   }
   const jobs = await res.json();
+  if (seq !== jobsSeq) return;
   const tbody = document.getElementById('jobs');
   // The rows are rebuilt on every refresh: keep the keyboard on the same job.
   const focused = tbody.contains(document.activeElement) ? document.activeElement.dataset.job : null;
@@ -31,29 +35,39 @@ export async function loadJobs() {
   if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet. ', el('a', { href: '#fleet' }, 'Check a host for updates'), '.')));
 }
 
-let liveJob = null, drawerSeq = 0, liveOffset = 0;
+// following: the running job the drawer shows; opener: the control that
+// opened the drawer (and a selector to find it again after a re-render).
+let liveJob = null, drawerSeq = 0, liveOffset = 0, following = null, opener = null, openerSel = null;
 async function openJob(id, follow) {
   clearTimeout(liveJob);
   const seq = ++drawerSeq;
   const d = document.getElementById('drawer');
-  if (!follow) liveOffset = 0;
+  const from = document.activeElement;
+  const offset = follow ? liveOffset : 0;
   let j;
   try {
     // While following, ask only for the output added since the last answer.
-    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}${liveOffset ? '?offset=' + liveOffset : ''}`);
+    const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}${offset ? '?offset=' + offset : ''}`);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     j = await res.json();
   } catch (err) {
     // While following, retry a temporary failure instead of going silent.
-    if (follow && seq === drawerSeq && d.classList.contains('open') && err.message !== 'unauthorized') {
-      liveJob = setTimeout(() => openJob(id, true), 5000);
+    if (seq !== drawerSeq || err.message === 'unauthorized') return;
+    if (follow) {
+      if (d.classList.contains('open')) liveJob = setTimeout(() => openJob(id, true), 5000);
+      return;
     }
+    toast('Could not open the job; try again');
+    // The drawer keeps following the job it still shows.
+    const shown = following;
+    if (shown && d.classList.contains('open')) liveJob = setTimeout(() => openJob(shown, true), 1000);
     return;
   }
   if (seq !== drawerSeq) return; // another job was opened meanwhile
   if (follow && !d.classList.contains('open')) return; // closed meanwhile
   // A running job streams its output: poll until it finishes.
-  if (j.state === 'sent' || j.state === 'rebooting') liveJob = setTimeout(() => openJob(id, true), 1000);
+  following = j.state === 'sent' || j.state === 'rebooting' ? id : null;
+  if (following) liveJob = setTimeout(() => openJob(id, true), 1000);
   document.getElementById('drawer-title').textContent = `${ACTION[j.action] || j.action} · ${j.hostname}`;
   document.getElementById('drawer-meta').textContent = `${j.state} · ${j.trigger} · ${fmtTime(j.created_at)}${j.finished_at ? ' · ' + duration(j.created_at, j.finished_at) : ''}${j.error ? ' · ' + j.error : ''}`;
   const out = document.getElementById('drawer-output');
@@ -63,6 +77,11 @@ async function openJob(id, follow) {
   liveOffset = j.state === 'sent' ? j.output_offset : 0;
   if (follow && atEnd) out.scrollTop = out.scrollHeight;
   if (follow) return;
+  if (from && from !== document.body && !d.contains(from)) {
+    opener = from;
+    const label = from.getAttribute('aria-label');
+    openerSel = label ? `[aria-label="${CSS.escape(label)}"]` : from.dataset.job ? `tr[data-job="${CSS.escape(from.dataset.job)}"]` : null;
+  }
   d.classList.add('open'); d.setAttribute('aria-hidden', 'false');
   document.getElementById('drawer-close').focus();
 }
@@ -76,7 +95,15 @@ export async function showLatestJob(node) {
 document.getElementById('drawer-close').addEventListener('click', () => {
   clearTimeout(liveJob);
   drawerSeq++;
-  const d = document.getElementById('drawer'); d.classList.remove('open'); d.setAttribute('aria-hidden', 'true');
+  const d = document.getElementById('drawer');
+  if (!d.classList.contains('open')) return;
+  // Focus leaves the drawer before it is hidden: back to the opener, its
+  // successor after a re-render, or the current tab.
+  let back = opener && opener.isConnected ? opener : openerSel && document.querySelector(openerSel);
+  if (!back || back.offsetParent === null) back = document.querySelector(`nav a[href="${CSS.escape(location.hash || '#fleet')}"]`) || document.querySelector('nav a');
+  back.focus();
+  opener = openerSel = null;
+  d.classList.remove('open'); d.setAttribute('aria-hidden', 'true');
 });
 // Escape in an open dialog closes only the dialog.
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) document.getElementById('drawer-close').click(); });

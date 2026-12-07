@@ -176,6 +176,9 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ct.Image == "" {
 			ct.Image = f.tags[body["Image"].(string)]
 		}
+		if _, ok := f.images[body["Image"].(string)]; ok {
+			ct.Image = body["Image"].(string) // created from an image ID
+		}
 		ct.NetworkSettings.Networks = map[string]map[string]any{}
 		if nc, ok := body["NetworkingConfig"].(map[string]any); ok {
 			for n := range nc["EndpointsConfig"].(map[string]any) {
@@ -338,6 +341,25 @@ func TestNetworkNamespaceChildIsReattached(t *testing.T) {
 	}
 	if _, ok := child.Config["Hostname"]; ok {
 		t.Error("hostname must be dropped in container network mode")
+	}
+}
+
+func TestUnselectedDependantKeepsItsImage(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:vpn1", "gluetun:latest", map[string]any{}, true)
+	f.addImage("sha256:app", "qbit:latest", map[string]any{}, true)
+	f.remote["gluetun:latest"] = "sha256:vpn2"
+	f.addContainer(hexID('a'), "vpn", "gluetun:latest", true, map[string]any{}, map[string]any{"NetworkMode": "bridge"},
+		map[string]map[string]any{"bridge": {}})
+	f.addContainer(hexID('b'), "torrent", "qbit:latest", true, map[string]any{}, map[string]any{"NetworkMode": "container:" + hexID('a')}, nil)
+	f.addImage("sha256:app2", "qbit:latest", map[string]any{}, true) // pulled by an earlier check
+	rep, err := run(context.Background(), testClient(t, f), Options{Only: "vpn"})
+	if err != nil || rep.Updated != 1 || rep.Failed != 0 {
+		t.Fatalf("%v %s", err, rep)
+	}
+	child := f.byName("torrent")
+	if child == nil || child.ID == hexID('b') || child.Image != "sha256:app" || child.ref() != "qbit:latest" {
+		t.Fatalf("dependant was upgraded or lost its reference: %+v", child)
 	}
 }
 

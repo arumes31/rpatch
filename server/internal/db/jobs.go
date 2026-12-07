@@ -193,7 +193,9 @@ func GetNode(id string) (Node, error) {
 // ones, which are only rewritten when they differ), and the completion of
 // open reboot jobs of a node that came back with a different boot ID. It
 // returns the IDs of the completed reboot jobs. clockSkew is nil for agents
-// that do not send their time.
+// that do not send their time. Only an enrolled node is written: a heartbeat
+// racing DeleteNode must not bring the removed host back (the enrollment row
+// lock orders the two, see DeleteNode).
 func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersion string, rebootRequired bool, metrics []byte, clockSkew *int) ([]string, error) {
 	if DB == nil {
 		return nil, errNoDB
@@ -204,7 +206,8 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 	}
 	rows, err := DB.Query(`WITH node AS (
 			INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics, clock_skew)
-			VALUES ($1, $2, $3, $4, $5, $6::varchar, $7, $8, 'online', CURRENT_TIMESTAMP, $9::jsonb, $10::int)
+			SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::varchar, $8::boolean, 'online', CURRENT_TIMESTAMP, $9::jsonb, $10::int
+			WHERE EXISTS (SELECT 1 FROM node_enrollments WHERE mac_address = $1::varchar FOR KEY SHARE)
 			ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
 				os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
 				agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,

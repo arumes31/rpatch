@@ -52,6 +52,8 @@ func TestConfigImport(t *testing.T) {
 		"container ring": body("1", sch+`,{"name":"C2","kind":"containers","window_start":"01:00","window_end":"02:00","timezone":"UTC","after":"Boxes"}`, ""),
 		"duplicate host": body("1", sch, `{"id":"n1","schedule":"Default","container_mode":"off"},{"id":"n1","schedule":"Default","container_mode":"off"}`),
 		"not json":       `{`,
+		"trailing value": body("1", sch, "") + ` {}`,
+		"trailing junk":  body("1", sch, "") + " ]",
 		"keep images":    strings.Replace(body("1", sch, ""), `"cleanup":false`, `"keep_images":9`, 1),
 		"too large":      `{"version":1,"schedules":[` + strings.Repeat(" ", maxImport) + `]}`,
 	} {

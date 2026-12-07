@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 
@@ -16,8 +17,9 @@ var (
 	importConfig = db.ImportConfig
 )
 
-// maxImport caps the size of an imported configuration.
-const maxImport = 1 << 20
+// maxImport caps the size of an imported configuration, well above what
+// exports of large configurations (many schedules with blackout dates) reach.
+const maxImport = 8 << 20
 
 // HandleConfigExport returns the configuration as one JSON file, without
 // secrets.
@@ -112,7 +114,9 @@ func validateConfig(c *db.Config) string {
 // written; stored webhook URLs and the SMTP password are kept.
 func HandleConfigImport(w http.ResponseWriter, r *http.Request) {
 	var c db.Config
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxImport)).Decode(&c); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxImport))
+	// One JSON value only: trailing content (but whitespace) is rejected.
+	if err := dec.Decode(&c); err != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
 		http.Error(w, "Invalid configuration file", http.StatusBadRequest)
 		return
 	}

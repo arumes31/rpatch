@@ -692,19 +692,16 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		sch  db.Schedule
 		date string
 	}
-	// Windows that follow another schedule (rings) go after the others, so
-	// a predecessor due at the same time runs first.
-	var list, after []dueWindow
+	var list []dueWindow
 	for _, sch := range schedules {
 		if date, ok := due(sch, now()); ok {
-			if sch.AfterScheduleID != nil {
-				after = append(after, dueWindow{sch, date})
-			} else {
-				list = append(list, dueWindow{sch, date})
-			}
+			list = append(list, dueWindow{sch, date})
 		}
 	}
-	for _, w := range append(list, after...) {
+	// Rings: a predecessor due at the same time runs before its followers.
+	depth := ringDepths(schedules)
+	slices.SortStableFunc(list, func(a, b dueWindow) int { return depth[a.sch.ID] - depth[b.sch.ID] })
+	for _, w := range list {
 		sch, date := w.sch, w.date
 		started := now()
 		// An aborted window (no schedule or node list) is retried on the
@@ -719,6 +716,24 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		}
 		s.reportOpenedAndClosed(started, now())
 	}
+}
+
+// ringDepths returns the number of predecessors (rings) of each schedule.
+func ringDepths(schedules []db.Schedule) map[int]int {
+	byID := map[int]db.Schedule{}
+	for _, sch := range schedules {
+		byID[sch.ID] = sch
+	}
+	out := map[int]int{}
+	for _, sch := range schedules {
+		d := 0
+		// Bounded: a cycle must not loop forever.
+		for p := sch.AfterScheduleID; p != nil && d < len(schedules); p = byID[*p].AfterScheduleID {
+			d++
+		}
+		out[sch.ID] = d
+	}
+	return out
 }
 
 // ringBlocked says why a window of sch on date must not start because of

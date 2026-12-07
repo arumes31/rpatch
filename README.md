@@ -276,7 +276,10 @@ can only be removed from rpatch: its agent stays installed (run
 host's container exclusions and disconnects the agent; its job history stays,
 and its host events get their `Resolved` notice at the next check. It is
 refused while the host has a running job (the host then stays enrolled and
-connected). By hand:
+connected). By hand, `DELETE /api/v1/nodes/{id}` removes only the server's
+record: for an online host, uninstall the agent first (send `self_destruct`
+with `POST /api/v1/nodes/{id}/action` and wait until its job succeeded, or run
+`sudo rpatch-uninstall` on the host):
 
 ```bash
 curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" https://patch.example.com/api/v1/nodes/<node id>

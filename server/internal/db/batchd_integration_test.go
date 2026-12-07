@@ -68,6 +68,13 @@ func TestMigrationsDeleteNodeKeepsJobs(t *testing.T) {
 	if ok, err := IsEnrolled("n1"); err != nil || ok {
 		t.Fatalf("deleted host still enrolled: %v %v", ok, err)
 	}
+	// A heartbeat that arrives after the delete must not bring the host back.
+	if _, err := UpdateHeartbeat("n1", "web-1", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetNode("n1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("heartbeat re-created the deleted host: %v", err)
+	}
 	if _, err := CreateJob("n1", "check_updates", "manual", ""); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("job for a deleted host: %v", err)
 	}

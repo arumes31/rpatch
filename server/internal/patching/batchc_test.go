@@ -10,6 +10,16 @@ import (
 	"github.com/arumes31/rpatch/server/internal/db"
 )
 
+func TestRingDepthsOrderPredecessorsFirst(t *testing.T) {
+	id := func(n int) *int { return &n }
+	// 2 -> 3 -> 1 (2 follows 3, 3 follows 1), 4 -> 1, 5 <-> 6 (a cycle).
+	d := ringDepths([]db.Schedule{{ID: 1}, {ID: 2, AfterScheduleID: id(3)}, {ID: 3, AfterScheduleID: id(1)}, {ID: 4, AfterScheduleID: id(1)},
+		{ID: 5, AfterScheduleID: id(6)}, {ID: 6, AfterScheduleID: id(5)}, {ID: 7, AfterScheduleID: id(99)}})
+	if d[1] != 0 || d[3] != 1 || d[4] != 1 || d[2] != 2 || d[7] != 1 || d[5] > 7 {
+		t.Fatalf("depths: %v", d)
+	}
+}
+
 func TestRingReason(t *testing.T) {
 	day, other := "2026-12-05", "2026-12-04"
 	for _, tc := range []struct {

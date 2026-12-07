@@ -19,10 +19,11 @@ func TestPrintStatus(t *testing.T) {
 	exp := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1800086400}`))
 	loadTokensFunc = func() (*TokenPair, error) { return &TokenPair{RefreshToken: "h." + exp + ".s"}, nil }
 	loadStatusFunc = func() (*state.Status, error) {
-		return &state.Status{ServerURL: "https://patch.example", NodeID: "node-1", LastConnected: now.Unix() - 20}, nil
+		return &state.Status{ServerURL: "https://patch.example", NodeID: "node-1", Version: "v-running", LastConnected: now.Unix() - 20}, nil
 	}
 	var out bytes.Buffer
 	if code := printStatus(&out, now); code != 0 || !strings.Contains(out.String(), "Status:           connected") ||
+		!strings.Contains(out.String(), "Version:          v-running\nCLI version:      "+Version) ||
 		!strings.Contains(out.String(), "node-1") || !strings.Contains(out.String(), "Enrolled:         yes") || !strings.Contains(out.String(), time.Unix(1800086400, 0).Format(time.RFC3339)) {
 		t.Fatalf("connected: %d\n%s", code, out.String())
 	}
@@ -36,6 +37,12 @@ func TestPrintStatus(t *testing.T) {
 	out.Reset()
 	if code := printStatus(&out, now); code != 1 {
 		t.Fatalf("future heartbeat: %d\n%s", code, out.String())
+	}
+	// A refresh token without a readable expiry proves no enrollment.
+	loadTokensFunc = func() (*TokenPair, error) { return &TokenPair{RefreshToken: "garbage"}, nil }
+	out.Reset()
+	if printStatus(&out, now); !strings.Contains(out.String(), "Enrolled:         unknown") {
+		t.Fatalf("bad token:\n%s", out.String())
 	}
 	// No status file, tokens unreadable (not root).
 	loadStatusFunc = func() (*state.Status, error) { return nil, os.ErrNotExist }

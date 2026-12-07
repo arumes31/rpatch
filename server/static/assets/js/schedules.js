@@ -4,6 +4,10 @@ import { refresh } from './main.js';
 import { renderRunSchedules, renderWindow } from './fleet.js';
 
 let editSchedule = 1; // schedule shown in Settings; 0 = a new one
+// Periodic loads leave a form with unsaved edits alone; session changes when
+// the user picks another schedule, so an older save cannot switch the form back.
+let formDirty = false, session = 0;
+function startSession(id) { editSchedule = id; formDirty = false; session++; }
 
 export async function loadSchedules() {
   loadDailyCheck();
@@ -11,7 +15,7 @@ export async function loadSchedules() {
   if (!res.ok) return;
   S.schedules = await res.json();
   renderRunSchedules();
-  if (location.hash === '#settings') renderScheduleForm();
+  if (location.hash === '#settings') { if (formDirty) renderOrder(); else renderScheduleForm(); }
 }
 
 // The host (prefix s) and container (prefix c) schedule forms have the same fields.
@@ -119,6 +123,11 @@ async function saveOrder(ids) {
   let res;
   try {
     res = await api(`/api/v1/schedules/${sched}/order`, { method: 'PUT', body: JSON.stringify({ nodes: ids }) });
+  } catch {
+    toast('Saving the order: the result is unknown (connection lost); reloading the order');
+    orderKey = ''; // rebuild from the server's order
+    refresh();
+    return;
   } finally {
     orderSaving = false;
     list.removeAttribute('aria-busy');
@@ -133,11 +142,11 @@ async function saveOrder(ids) {
 }
 
 document.getElementById('s-schedule').addEventListener('change', (e) => {
-  editSchedule = parseInt(e.target.value, 10);
+  startSession(parseInt(e.target.value, 10));
   renderScheduleForm();
 });
 document.getElementById('s-new').addEventListener('click', () => {
-  editSchedule = 0;
+  startSession(0);
   renderScheduleForm();
   document.getElementById('s-name').focus();
 });
@@ -147,15 +156,19 @@ document.getElementById('s-delete').addEventListener('click', async () => {
   if (!await confirmDialog({ title: `Delete schedule "${s.name}"?`, text: `Its ${s.hosts} host(s) move to the default schedule.`, confirm: "Delete", danger: true })) return;
   const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
   toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
-  if (res.ok) { editSchedule = 1; await loadSchedules(); refresh(); }
+  if (res.ok) { startSession(1); await loadSchedules(); refresh(); }
 });
+document.getElementById('settings-form').addEventListener('input', () => { formDirty = true; });
 document.getElementById('settings-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = readSchedule('s');
   const after = document.getElementById('s-after').value;
   body.after_schedule_id = after ? parseInt(after, 10) : null;
-  const id = await saveSchedule(editSchedule, body);
-  if (!id) return;
+  const mine = session;
+  formDirty = false; // the form as it is now is being saved; edits from now on keep it dirty
+  const id = await saveSchedule(editSchedule, body).catch(() => { toast('Saving failed: connection lost'); return 0; });
+  if (mine !== session) { if (id) { loadSchedules(); refresh(); } return; } // the user moved on to another schedule
+  if (!id) { formDirty = true; return; }
   editSchedule = id;
   await loadSchedules();
   refresh();
