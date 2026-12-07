@@ -88,7 +88,7 @@ func DeleteNode(id string) error {
 	for _, q := range []string{
 		`DELETE FROM node_enrollments WHERE mac_address = $1`,
 		`DELETE FROM container_exclusions WHERE node_id = $1`,
-		`UPDATE jobs SET hostname = (SELECT hostname FROM nodes WHERE mac_address = $1) WHERE node_id = $1`,
+		`UPDATE jobs SET hostname = (SELECT hostname FROM nodes WHERE mac_address = $1) WHERE node_id = $1 AND COALESCE(hostname,'') = ''`,
 		`DELETE FROM nodes WHERE mac_address = $1`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {

@@ -51,20 +51,23 @@ function uninstallButton(node, busy) {
 
 // waitForJob polls a job until it finished, or gives up after two minutes.
 async function waitForJob(id) {
-  for (let i = 0; i < 60; i++) {
+  const deadline = Date.now() + 120000;
+  for (;;) {
     await new Promise((r) => setTimeout(r, 2000));
-    let res;
+    const left = deadline - Date.now();
+    if (left <= 0) return null;
+    let j;
     try {
-      res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
+      // A hanging request ends at the deadline too.
+      const res = await api(`/api/v1/jobs/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(left) });
+      if (!res.ok) continue;
+      j = await res.json();
     } catch (e) {
       if (e.message === 'unauthorized') throw e; // api() is on its way to /login
-      continue; // a network hiccup: keep polling
+      continue; // a network hiccup or the deadline: the loop decides
     }
-    if (!res.ok) continue;
-    const j = await res.json();
     if (j.state === 'ok' || j.state === 'failed') return j;
   }
-  return null;
 }
 
 // One host's policy writes run in order, so an earlier, slower write cannot

@@ -5,13 +5,17 @@ let jobsSeq = 0;
 export async function loadJobs() {
   // Responses can arrive out of order: only the newest request's applies.
   const seq = ++jobsSeq;
-  const res = await api('/api/v1/jobs?limit=100');
-  if (!res.ok) {
+  let jobs;
+  try {
+    const res = await api('/api/v1/jobs?limit=100');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    jobs = await res.json();
+  } catch (err) {
+    if (seq !== jobsSeq || err.message === 'unauthorized') return;
     const loading = document.querySelector('#jobs td.empty');
     if (loading && loading.textContent.startsWith('Loading')) loading.textContent = 'Could not load jobs. Retrying…';
     return;
   }
-  const jobs = await res.json();
   if (seq !== jobsSeq) return;
   const tbody = document.getElementById('jobs');
   // The rows are rebuilt on every refresh: keep the keyboard on the same job.
@@ -87,8 +91,15 @@ async function openJob(id, follow) {
 }
 
 export async function showLatestJob(node) {
-  const res = await api(`/api/v1/jobs?node=${encodeURIComponent(node.id)}&limit=1`);
-  const jobs = res.ok ? await res.json() : [];
+  let jobs;
+  try {
+    const res = await api(`/api/v1/jobs?node=${encodeURIComponent(node.id)}&limit=1`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    jobs = await res.json();
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast(`Could not load the jobs of ${nameOf(node)}; try again`);
+    return;
+  }
   if (jobs.length) openJob(jobs[0].id); else toast(`No jobs for ${nameOf(node)} yet`);
 }
 

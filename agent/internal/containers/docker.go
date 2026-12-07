@@ -353,8 +353,11 @@ func listContainers(ctx context.Context, c *client) (list []Container, total, ru
 		if len(r.Names) > 0 {
 			name = strings.TrimPrefix(r.Names[0], "/")
 		}
+		if !ValidName.MatchString(name) {
+			continue // a clipped name could point an action at another container
+		}
 		// shortcut: Docker lists the image ID instead of the reference once a newer image holds the tag; inspecting would cost a request per container.
-		ct := Container{Name: clip(name, 128), Image: clip(r.Image, 200), ImageID: clip(r.ImageID, 19), State: clip(r.State, 16),
+		ct := Container{Name: name, Image: clip(r.Image, 200), ImageID: clip(r.ImageID, 19), State: clip(r.State, 16),
 			Update: avail[name] != "" && avail[name] == r.ImageID}
 		if v, _ := enableLabel(r.Labels); strings.EqualFold(v, "false") {
 			ct.Excluded = "label"

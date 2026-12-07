@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -173,6 +174,9 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			continue
 		}
 		if reason := skipReason(ct, o); reason != "" {
+			if o.Only != "" {
+				rep.Failed++ // the one requested container may not be updated
+			}
 			if reason != "stopped" || o.Only != "" {
 				rep.logf("skip %s: %s", ct.name(), reason)
 			}
@@ -276,13 +280,10 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 				parentOf[child.ID] = "container:" + newID
 				continue
 			}
-			// A dependant that is not updated keeps its image, even when its
-			// reference already resolves to a newer pull.
-			pin := ""
-			if im, err := c.inspectImage(ctx, child.ref()); err != nil || im.ID != child.Image {
-				pin = child.Image
-			}
-			if _, err := c.recreate(ctx, child, o, "container:"+newID, pin); err != nil {
+			// A dependant that is not updated keeps its image and its state.
+			ro := o
+			ro.ReviveStopped = false
+			if _, err := c.recreate(ctx, child, ro, "container:"+newID, child.Image); err != nil {
 				rep.Failed++
 				rep.logf("reattach %s to %s failed: %v", child.name(), ct.name(), err)
 			} else {
@@ -357,8 +358,14 @@ var ImagesFile = "/var/lib/rpatch/replaced-images.json"
 // or stopped) uses is never removed.
 func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int, rep *Report) {
 	hist := map[string][]string{}
-	if data, err := os.ReadFile(ImagesFile); err == nil {
-		_ = json.Unmarshal(data, &hist)
+	data, err := os.ReadFile(ImagesFile)
+	if err == nil {
+		err = json.Unmarshal(data, &hist)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// Rewriting it would lose the record of what may be removed.
+		rep.logf("removing old images skipped: reading %s: %v", ImagesFile, err)
+		return
 	}
 	for _, r := range replaced {
 		hist[r[0]] = append([]string{r[1]}, slices.DeleteFunc(hist[r[0]], func(id string) bool { return id == r[1] })...)
@@ -403,13 +410,32 @@ func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int
 			}
 		}
 	}
-	data, _ := json.Marshal(hist)
-	if err := os.MkdirAll(filepath.Dir(ImagesFile), 0o700); err == nil {
-		err = os.WriteFile(ImagesFile, data, 0o600)
-		if err != nil {
-			rep.logf("cannot record replaced images: %v", err)
-		}
+	if err := writeHistory(hist); err != nil {
+		rep.logf("cannot record replaced images: %v", err)
 	}
+}
+
+// writeHistory replaces ImagesFile through a temporary file, so a crash
+// never leaves it half written.
+func writeHistory(hist map[string][]string) error {
+	data, _ := json.Marshal(hist)
+	dir := filepath.Dir(ImagesFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".replaced-images-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }() // fails once renamed
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), ImagesFile)
 }
 
 // recoverLeftovers handles containers an interrupted update left renamed to

@@ -524,6 +524,30 @@ func TestFailedRetryDoesNotStopTheControlHost(t *testing.T) {
 	}
 }
 
+func TestOfflineRetryKeepsTheFailure(t *testing.T) {
+	testDB(t)
+	enroll(t, "bad", "broken", "boot", 1)
+	enroll(t, "ok1", "fine", "boot", 2)
+	f := &fakeFleet{online: map[string]bool{"ok1": true, "bad": true}}
+	f.respond = func(node string, cmd models.CommandPayload) {
+		if node == "bad" {
+			f.mu.Lock()
+			f.online["bad"] = false // gone before its retry
+			f.mu.Unlock()
+			_ = HandleResult(node, Result{JobID: cmd.ID, Error: "exit status 100", Pending: -1})
+			return
+		}
+		_ = HandleResult(node, Result{JobID: cmd.ID, Success: true})
+	}
+	installFake(t, f)
+	if !Default.run(context.Background(), true, 0, "") {
+		t.Fatal("window did not complete")
+	}
+	if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "1 ok, 0 rebooted, 1 failed, 0 skipped") || Default.lastFailed != 1 {
+		t.Fatalf("summary: %q (%d failed)", msg, Default.lastFailed)
+	}
+}
+
 func TestWindowWaitsForAgentRollout(t *testing.T) {
 	testDB(t)
 	f := &fakeFleet{online: map[string]bool{}}

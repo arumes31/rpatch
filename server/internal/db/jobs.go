@@ -188,7 +188,7 @@ func GetNode(id string) (Node, error) {
 	return scanNode(DB.QueryRow(`SELECT `+nodeColumns+` FROM nodes WHERE mac_address = $1`, id))
 }
 
-// UpdateHeartbeat stores a heartbeat in one round trip: the agent's
+// UpdateHeartbeat stores a heartbeat: the agent's
 // self-reported state, its host metrics (valid JSON; nil keeps the stored
 // ones, which are only rewritten when they differ), and the completion of
 // open reboot jobs of a node that came back with a different boot ID. It
@@ -204,23 +204,23 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 	if metrics != nil {
 		m = string(metrics)
 	}
-	rows, err := DB.Query(`WITH node AS (
-			INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics, clock_skew)
+	// Two statements, so the node row is not held while job rows are locked:
+	// RecordResult locks the job row before the node row.
+	if _, err := DB.Exec(`INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics, clock_skew)
 			SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::varchar, $8::boolean, 'online', CURRENT_TIMESTAMP, $9::jsonb, $10::int
 			WHERE EXISTS (SELECT 1 FROM node_enrollments WHERE mac_address = $1::varchar FOR KEY SHARE)
 			ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
 				os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
 				agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
 				status = 'online', last_heartbeat = CURRENT_TIMESTAMP, clock_skew = EXCLUDED.clock_skew,
-				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END
-		), confirmed AS (
-			UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
-			WHERE $6::varchar <> '' AND node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
-				AND boot_id_before IS NOT NULL AND boot_id_before <> $6::varchar
-			RETURNING id
-		)
-		SELECT id FROM confirmed`,
-		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m, clockSkew)
+				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END`,
+		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m, clockSkew); err != nil {
+		return nil, err
+	}
+	rows, err := DB.Query(`UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
+		WHERE $2::varchar <> '' AND node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
+			AND boot_id_before IS NOT NULL AND boot_id_before <> $2::varchar
+		RETURNING id`, id, bootID)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +365,8 @@ func FailJob(id, reason string) error {
 
 // RecordResult stores an agent's result for one of its own jobs and updates
 // the node. A successful reboot result only moves the job to "rebooting";
-// the job completes when the node returns with a new boot ID.
+// the job completes when the node returns with a new boot ID; a late one
+// does not reopen a finished job (failed, e.g. after DeleteNode).
 // packages is the pending package list (JSON) of a check, nil to keep the
 // stored one, or "null" to mark it unknown; a successful apply_updates
 // clears it.
@@ -389,7 +390,8 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 	res, err := tx.Exec(`UPDATE jobs SET state = $3::varchar, error = NULLIF($4::text,''), output = $5::text, reboot_needed = $6::bool,
 			containers_updated = $7::int,
 			finished_at = CASE WHEN $3::varchar = 'rebooting' THEN NULL ELSE CURRENT_TIMESTAMP END
-		WHERE id = $1 AND node_id = $2 AND state <> 'ok'`, jobID, nodeID, state, errText, output, rebootNeeded, containersUpdated)
+		WHERE id = $1 AND node_id = $2 AND state <> 'ok'
+			AND ($3::varchar <> 'rebooting' OR state IN ('sent', 'rebooting'))`, jobID, nodeID, state, errText, output, rebootNeeded, containersUpdated)
 	if err != nil {
 		return err
 	}
@@ -428,7 +430,7 @@ func GetJob(id string) (Job, error) {
 	}
 	var j Job
 	var errText, output sql.NullString
-	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(n.hostname, j.hostname, ''), j.action, j.state, j.trigger, j.error, j.output,
+	err := DB.QueryRow(`SELECT j.id, j.node_id, COALESCE(NULLIF(j.hostname,''), n.hostname, ''), j.action, j.state, j.trigger, j.error, j.output,
 			j.reboot_needed, j.containers_updated, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id WHERE j.id = $1`, id).
 		Scan(&j.ID, &j.NodeID, &j.Hostname, &j.Action, &j.State, &j.Trigger, &errText, &output, &j.RebootNeeded, &j.ContainersUpdated, &j.CreatedAt, &j.FinishedAt)
@@ -442,7 +444,7 @@ func ListJobs(nodeID string, limit int) ([]Job, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
-	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(n.hostname, j.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
+	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(NULLIF(j.hostname,''), n.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
 			j.reboot_needed, j.created_at, j.finished_at
 		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id
 		WHERE ($1::varchar = '' OR j.node_id = $1::varchar) ORDER BY j.created_at DESC LIMIT $2`, nodeID, limit)

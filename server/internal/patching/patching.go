@@ -1182,6 +1182,10 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 			}
 			failed = append(failed, name+": "+msg)
 		case "skipped":
+			if firstErr[n.ID] != "" { // only a successful retry clears a failure
+				failed = append(failed, name+": "+firstErr[n.ID]+" (retry skipped: "+msg+")")
+				break
+			}
 			skipped = append(skipped, name+" ("+msg+")")
 		case "rebooted":
 			consecutiveFailures = 0
@@ -1398,6 +1402,7 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 	if len(skipped) > 0 {
 		msg += " Skipped: " + strings.Join(skipped, ", ") + "."
 	}
+	s.lastFailed = len(failed)
 	log.Print(msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
 	return true

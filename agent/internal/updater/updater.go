@@ -23,8 +23,8 @@ var (
 	readFileFunc       = os.ReadFile
 	readDirFunc        = os.ReadDir
 	geteuidFunc        = os.Geteuid
-	removeFunc         = os.Remove
 	removeAllFunc      = os.RemoveAll
+	lookPathFunc       = exec.LookPath
 	osExecutableFunc   = os.Executable
 	goosFunc           = func() string { return runtime.GOOS }
 	checkDiskSpaceFunc = CheckDiskSpace
@@ -72,9 +72,13 @@ func SelfDestruct() error {
 		return err
 	}
 
-	var errs []error
-	stop := "true" // Unix: the detached script stops the service (see below)
+	exePath, err := osExecutableFunc()
+	if err != nil {
+		return fmt.Errorf("failed to get executable path: %v", err)
+	}
 
+	var errs []error
+	var cmd *exec.Cmd
 	if goosFunc() == "windows" {
 		// Windows service cleanup
 		_ = execCommand("sc.exe", "stop", "rpatch-agent").Run()
@@ -88,49 +92,34 @@ func SelfDestruct() error {
 		if err := removeAllFunc(pd + `\rpatch`); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
-	} else {
-		// Unix: disable and remove the service first. Stopping it ends this
-		// process, so the stop runs in the detached script below.
-		if _, err := statFunc("/etc/systemd/system/rpatch-agent.service"); err == nil {
-			_ = execCommand("systemctl", "disable", "rpatch-agent").Run()
-			if err := removeFunc("/etc/systemd/system/rpatch-agent.service"); err != nil {
-				errs = append(errs, err)
-			}
-			_ = execCommand("systemctl", "daemon-reload").Run()
-			stop = "systemctl stop rpatch-agent"
-		}
-		if _, err := statFunc("/etc/init.d/rpatch-agent"); err == nil {
-			_ = execCommand("rc-update", "del", "rpatch-agent", "default").Run()
-			// rc-service needs the init script to stop the service.
-			stop = "rc-service rpatch-agent stop; rm -f /etc/init.d/rpatch-agent /var/log/rpatch-agent.log"
-		}
-
-		// Remove configuration and state
-		if err := removeAllFunc("/etc/rpatch"); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err)
-		}
-		if err := removeAllFunc("/var/lib/rpatch"); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err)
-		}
-	}
-
-	// Remove binary (spawn a detached process to delete the binary after a delay)
-	var cmd *exec.Cmd
-	exePath, err := osExecutableFunc()
-	if err != nil {
-		return fmt.Errorf("failed to get executable path: %v", err)
-	}
-
-	if goosFunc() == "windows" {
-		// Use proper quoting to avoid injection
+		// Remove the binary from a detached process after a delay.
 		script := fmt.Sprintf(`ping 127.0.0.1 -n 3 > nul & del /F /Q "%s"`, exePath)
 		cmd = execCommand("cmd.exe", "/C", script)
 	} else {
-		// Single-quote the path on Unix to prevent shell injection. The
-		// second removal catches files the agent wrote before it stopped.
+		// Unix: stopping the service ends this process, so a detached worker
+		// does everything (stop, remove the service, files and binary); if it
+		// cannot start, the installation stays intact.
+		_, statErr := statFunc("/run/systemd/system")
+		systemd := statErr == nil
+		_, unitErr := statFunc("/etc/systemd/system/rpatch-agent.service")
+		_, initErr := statFunc("/etc/init.d/rpatch-agent")
+		service := "true"
+		switch {
+		case unitErr == nil && (systemd || initErr != nil):
+			service = "systemctl stop rpatch-agent; systemctl disable rpatch-agent; rm -f /etc/systemd/system/rpatch-agent.service; systemctl daemon-reload"
+		case initErr == nil:
+			// rc-service needs the init script to stop the service.
+			service = "rc-service rpatch-agent stop; rc-update del rpatch-agent default; rm -f /etc/init.d/rpatch-agent /var/log/rpatch-agent.log"
+		}
+		// Single-quote the path to prevent shell injection.
 		escapedPath := "'" + strings.ReplaceAll(exePath, "'", "'\\''") + "'"
-		script := fmt.Sprintf(`sleep 2; %s; rm -rf /etc/rpatch /var/lib/rpatch; rm -f %s`, stop, escapedPath)
-		cmd = execCommand("sh", "-c", script)
+		script := fmt.Sprintf(`sleep 2; %s; rm -rf /etc/rpatch /var/lib/rpatch; rm -f %s`, service, escapedPath)
+		args := []string{"sh", "-c", script}
+		if _, err := lookPathFunc("systemd-run"); err == nil && systemd {
+			// A transient unit outside the agent's cgroup survives its stop.
+			args = append([]string{"systemd-run", "--no-block", "--collect"}, args...)
+		}
+		cmd = execCommand(args[0], args[1:]...)
 	}
 	detachProcess(cmd)
 	if err := cmd.Start(); err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -23,7 +24,9 @@ var (
 
 // recordConnected notes a sent heartbeat for `rpatch-agent --status`.
 func recordConnected(nodeID string) {
-	_ = saveStatusFunc(state.Status{ServerURL: os.Getenv("SERVER_URL"), NodeID: nodeID, Version: Version, LastConnected: time.Now().Unix()})
+	if err := saveStatusFunc(state.Status{ServerURL: os.Getenv("SERVER_URL"), NodeID: nodeID, Version: Version, LastConnected: time.Now().Unix()}); err != nil {
+		log.Printf("Failed to save the status for --status: %v", err)
+	}
 }
 
 // tokenExpiry reads the exp claim of a JWT without verifying it (display only).

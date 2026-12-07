@@ -357,9 +357,38 @@ func TestUnselectedDependantKeepsItsImage(t *testing.T) {
 	if err != nil || rep.Updated != 1 || rep.Failed != 0 {
 		t.Fatalf("%v %s", err, rep)
 	}
-	child := f.byName("torrent")
-	if child == nil || child.ID == hexID('b') || child.Image != "sha256:app" || child.ref() != "qbit:latest" {
-		t.Fatalf("dependant was upgraded or lost its reference: %+v", child)
+	vpn, child := f.byName("vpn"), f.byName("torrent")
+	if child == nil || child.ID == hexID('b') || child.Image != "sha256:app" || child.ref() != "qbit:latest" ||
+		child.networkMode() != "container:"+vpn.ID {
+		t.Fatalf("dependant was upgraded, lost its reference or its network: %+v", child)
+	}
+}
+
+func TestTargetedUpdateOfExcludedContainerFails(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:new"
+	f.addContainer(hexID('a'), "web", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
+	rep, _ := run(context.Background(), testClient(t, f), Options{Only: "web", Exclude: map[string]bool{"web": true}})
+	if rep.Failed != 1 || rep.Updated != 0 || len(f.created) != 0 {
+		t.Fatalf("excluded target: %s", rep)
+	}
+	// A target that is already current stays a successful no-op.
+	f.remote["nginx:1"] = "sha256:old"
+	if rep, _ := run(context.Background(), testClient(t, f), Options{Only: "web"}); rep.Failed != 0 || rep.Updated != 0 {
+		t.Fatalf("current target: %s", rep)
+	}
+}
+
+func TestUnreadableImageHistoryIsKept(t *testing.T) {
+	c := testClient(t, newFake())
+	if err := os.WriteFile(ImagesFile, []byte(`{broken`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep := &Report{}
+	c.pruneImages(context.Background(), [][2]string{{"a:1", "sha256:x"}}, 1, rep)
+	if data, _ := os.ReadFile(ImagesFile); string(data) != `{broken` || !strings.Contains(rep.String(), "skipped") {
+		t.Fatalf("history overwritten: %q %s", data, rep)
 	}
 }
 

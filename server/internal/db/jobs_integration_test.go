@@ -104,6 +104,15 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(id); j.State != "failed" || j.Error != "could not send" {
 		t.Fatalf("FailJob: %+v", j)
 	}
+	// A late reboot result does not reopen a finished job.
+	late, _ := CreateJob(node, "reboot", "manual", "boot-2")
+	_ = FailJob(late, "deleted")
+	if err := RecordResult(node, late, "reboot", true, "", "rebooting", false, -1, -1, 0, nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("late reboot result: %v", err)
+	}
+	if j, _ := GetJob(late); j.State != "failed" {
+		t.Fatalf("late reboot result reopened the job: %+v", j)
+	}
 	stale, _ := CreateJob(node, "reboot", "manual", "boot-2")
 	if open, err := ListOpenJobs(); err != nil || len(open) != 1 || open[node].ID != stale || open[node].Action != "reboot" {
 		t.Fatalf("open jobs: %+v %v", open, err)
@@ -117,7 +126,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(stale); j.State != "failed" {
 		t.Fatalf("stale reboot not expired: %+v", j)
 	}
-	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 7 || jobs[6].ID != stale {
+	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 8 || jobs[7].ID != stale {
 		t.Fatalf("ListJobs: %d %v", len(jobs), err)
 	}
 	if jobs, err := ListJobs("", 2); err != nil || len(jobs) != 2 {

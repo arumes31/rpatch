@@ -285,7 +285,8 @@ with `POST /api/v1/nodes/{id}/action` and wait until its job succeeded, or run
 curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" https://patch.example.com/api/v1/nodes/<node id>
 ```
 
-To only release the enrollment (the host stays listed until it enrolls again):
+To only release the enrollment (the host leaves the host list at once and
+reappears, with its settings and job history, when it enrolls again):
 
 ```bash
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
