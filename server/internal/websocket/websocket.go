@@ -167,15 +167,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			registered = true
 
-			patching.HandleHeartbeat(nodeID, p.BootID)
-			if err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded); err != nil {
-				log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
-			}
-			if len(p.Metrics) > 0 {
-				if err := db.SaveMetrics(nodeID, p.Metrics); err != nil {
-					log.Printf("Failed to store metrics of %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
-				}
-			}
+			patching.HandleHeartbeat(nodeID, p)
 
 		case "progress":
 			if !registered {

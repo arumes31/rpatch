@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,7 +26,12 @@ var (
 	setScheduleOrder      = db.SetScheduleOrder
 	getContainerSettings  = db.GetContainerSettings
 	saveContainerSettings = db.SaveContainerSettings
+	getDailyCheck         = db.GetDailyCheck
+	saveDailyCheck        = db.SaveDailyCheck
 )
+
+// ringMu serializes the writers of ring links: check and save are one step.
+var ringMu sync.Mutex
 
 // ScheduleView is a schedule with its next start and host count.
 type ScheduleView struct {
@@ -58,6 +64,37 @@ func validateSchedule(s *db.Schedule, needName bool) string {
 	}
 	if s.BlackoutDates == nil {
 		s.BlackoutDates = []string{}
+	}
+	return ""
+}
+
+// checkRing validates the predecessor of schedule id (0: a new one): only
+// host schedules, an existing host schedule, and no cycle. It returns a
+// message for the client, or "".
+func checkRing(id int, s db.Schedule) string {
+	if s.AfterScheduleID == nil {
+		return ""
+	}
+	if s.Kind != db.KindHosts {
+		return "only host schedules can run after another schedule"
+	}
+	all, err := listSchedules()
+	if err != nil {
+		return "cannot read the schedules"
+	}
+	byID := map[int]db.Schedule{}
+	for _, x := range all {
+		byID[x.ID] = x
+	}
+	if p, ok := byID[*s.AfterScheduleID]; !ok || p.Kind != db.KindHosts {
+		return "after_schedule_id must be a host schedule"
+	}
+	// Follow the chain of predecessors; it must not lead back to id.
+	for next, steps := s.AfterScheduleID, 0; next != nil && steps <= len(all); steps++ {
+		if *next == id {
+			return "the schedules would wait for each other (cycle)"
+		}
+		next = byID[*next].AfterScheduleID
 	}
 	return ""
 }
@@ -102,6 +139,10 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "kind must be hosts or containers", http.StatusBadRequest)
 			return
 		}
+		if msg := checkRing(0, s); msg != "" {
+			http.Error(w, msg, http.StatusBadRequest)
+			return
+		}
 		id, err := createSchedule(s)
 		if err != nil {
 			scheduleSaveError(w, r, err)
@@ -110,15 +151,24 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, map[string]int{"id": id})
 		return
 	}
-	schedules, err := listSchedules()
-	if err != nil {
-		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
-		return
-	}
 	nodes, err := listNodes()
 	if err != nil {
 		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
 		return
+	}
+	out, err := scheduleViews(nodes)
+	if err != nil {
+		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// scheduleViews lists the schedules with their next start and host count.
+func scheduleViews(nodes []db.Node) ([]ScheduleView, error) {
+	schedules, err := listSchedules()
+	if err != nil {
+		return nil, err
 	}
 	hosts := map[int]int{}
 	for _, n := range nodes {
@@ -131,7 +181,7 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 	for _, s := range schedules {
 		out = append(out, ScheduleView{Schedule: s, NextRun: patching.NextRun(s), Hosts: hosts[s.ID]})
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 // HandleSchedule updates (PUT) or deletes (DELETE) one schedule. Hosts of a
@@ -163,6 +213,21 @@ func HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ID = id
+	// Two requests validating the same old graph could save a cycle.
+	ringMu.Lock()
+	defer ringMu.Unlock()
+	if s.AfterScheduleID != nil {
+		cur, err := getSchedule(id)
+		if err != nil {
+			scheduleSaveError(w, r, err)
+			return
+		}
+		s.Kind = cur.Kind
+		if msg := checkRing(id, s); msg != "" {
+			http.Error(w, msg, http.StatusBadRequest)
+			return
+		}
+	}
 	if err := saveSchedule(s); err != nil {
 		scheduleSaveError(w, r, err)
 		return
@@ -207,8 +272,9 @@ func HandleScheduleOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleContainerSettings reads (GET) or stores (PUT) the container update
-// options: cleanup, include_stopped, revive_stopped, label_enable and
-// stop_timeout (seconds, 1-3600).
+// options: keep_images (0-5; the legacy cleanup is still accepted),
+// include_stopped, revive_stopped, label_enable and stop_timeout (seconds,
+// 1-3600).
 func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		c, err := getContainerSettings()
@@ -219,9 +285,11 @@ func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, c)
 		return
 	}
-	var c db.ContainerSettings
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&c); err != nil || c.StopTimeout < 1 || c.StopTimeout > 3600 {
-		http.Error(w, "stop_timeout must be 1 to 3600 seconds", http.StatusBadRequest)
+	c := db.ContainerSettings{KeepImages: 1}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&c)
+	c.Normalize()
+	if err != nil || c.StopTimeout < 1 || c.StopTimeout > 3600 || c.KeepImages < 0 || c.KeepImages > 5 {
+		http.Error(w, "stop_timeout must be 1 to 3600 seconds and keep_images 0 to 5", http.StatusBadRequest)
 		return
 	}
 	if err := saveContainerSettings(c); err != nil {
@@ -230,4 +298,34 @@ func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleDailyCheck reads (GET) or stores (PUT) the daily update check:
+// {"enabled":true,"time":"12:00"} (in each schedule's timezone).
+func HandleDailyCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		d, err := getDailyCheck()
+		if err != nil {
+			http.Error(w, "Failed to read settings", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+		return
+	}
+	var d db.DailyCheck
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&d); err != nil || !validHHMM(d.Time) {
+		http.Error(w, "time must be HH:MM", http.StatusBadRequest)
+		return
+	}
+	if err := saveDailyCheck(d); err != nil {
+		log.Printf("Saving the daily check failed: %v", err)
+		http.Error(w, "Failed to save settings", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func validHHMM(s string) bool {
+	_, err := time.Parse("15:04", s)
+	return err == nil
 }

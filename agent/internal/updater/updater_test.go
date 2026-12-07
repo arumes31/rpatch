@@ -132,36 +132,64 @@ func TestSelfDestruct(t *testing.T) {
 	defer func() { execCommand = oldExec }()
 	oldStat := statFunc
 	defer func() { statFunc = oldStat }()
-	oldRemove := removeFunc
-	defer func() { removeFunc = oldRemove }()
 	oldRemoveAll := removeAllFunc
 	defer func() { removeAllFunc = oldRemoveAll }()
 	oldExe := osExecutableFunc
 	defer func() { osExecutableFunc = oldExe }()
 	oldGoos := goosFunc
 	defer func() { goosFunc = oldGoos }()
+	oldLookPath := lookPathFunc
+	defer func() { lookPathFunc = oldLookPath }()
 
 	geteuidFunc = func() int { return 0 }
 	osExecutableFunc = func() (string, error) { return "/path/to/exe", nil }
 
-	t.Run("FullSuccessLinux", func(t *testing.T) {
+	// Stopping the service ends the agent: only the detached worker may stop
+	// it, and it does all the removals.
+	linux := func(t *testing.T, paths []string, systemdRun bool, want string) {
+		t.Helper()
 		goosFunc = func() string { return "linux" }
 		statFunc = func(name string) (os.FileInfo, error) {
-			if name == "/etc/systemd/system/rpatch-agent.service" {
-				return nil, nil
+			for _, p := range paths {
+				if name == p {
+					return nil, nil
+				}
 			}
 			return nil, os.ErrNotExist
 		}
+		lookPathFunc = func(string) (string, error) {
+			if systemdRun {
+				return "/usr/bin/systemd-run", nil
+			}
+			return "", exec.ErrNotFound
+		}
+		var calls []string
 		execCommand = func(name string, arg ...string) *exec.Cmd {
+			calls = append(calls, name+" "+strings.Join(arg, " "))
 			return getMockCommandNoCtx(name, arg...)
 		}
-		removeFunc = func(name string) error { return nil }
-		removeAllFunc = func(name string) error { return nil }
-
-		err := SelfDestruct()
-		if err != nil {
+		var removed []string
+		removeAllFunc = func(name string) error { removed = append(removed, name); return nil }
+		if err := SelfDestruct(); err != nil {
 			t.Errorf("SelfDestruct failed: %v", err)
 		}
+		if len(calls) != 1 || calls[0] != want || len(removed) != 0 {
+			t.Errorf("calls %q, removed %q", calls, removed)
+		}
+	}
+	const files = "; rm -rf /etc/rpatch /var/lib/rpatch; rm -f '/path/to/exe'"
+	t.Run("Systemd", func(t *testing.T) {
+		// The init script of an older install must not replace the systemd stop.
+		linux(t, []string{"/run/systemd/system", "/etc/systemd/system/rpatch-agent.service", "/etc/init.d/rpatch-agent"}, true,
+			"systemd-run --no-block --collect sh -c sleep 2; systemctl stop rpatch-agent; systemctl disable rpatch-agent; rm -f /etc/systemd/system/rpatch-agent.service; systemctl daemon-reload"+files)
+	})
+	t.Run("SystemdWithoutSystemdRun", func(t *testing.T) {
+		linux(t, []string{"/run/systemd/system", "/etc/systemd/system/rpatch-agent.service"}, false,
+			"sh -c sleep 2; systemctl stop rpatch-agent; systemctl disable rpatch-agent; rm -f /etc/systemd/system/rpatch-agent.service; systemctl daemon-reload"+files)
+	})
+	t.Run("OpenRC", func(t *testing.T) {
+		linux(t, []string{"/etc/systemd/system/rpatch-agent.service", "/etc/init.d/rpatch-agent"}, true,
+			"sh -c sleep 2; rc-service rpatch-agent stop; rc-update del rpatch-agent default; rm -f /etc/init.d/rpatch-agent /var/log/rpatch-agent.log"+files)
 	})
 
 	t.Run("FullSuccessWindows", func(t *testing.T) {
@@ -170,7 +198,6 @@ func TestSelfDestruct(t *testing.T) {
 		execCommand = func(name string, arg ...string) *exec.Cmd {
 			return getMockCommandNoCtx(name, arg...)
 		}
-		removeFunc = func(name string) error { return nil }
 		removeAllFunc = func(name string) error { return nil }
 
 		err := SelfDestruct()
@@ -188,45 +215,24 @@ func TestSelfDestruct(t *testing.T) {
 		osExecutableFunc = func() (string, error) { return "/path/to/exe", nil }
 	})
 
-	t.Run("PartialFailures", func(t *testing.T) {
-		goosFunc = func() string { return "linux" }
-		statFunc = func(name string) (os.FileInfo, error) {
-			if name == "/etc/systemd/system/rpatch-agent.service" {
-				return nil, nil
-			}
-			return nil, os.ErrNotExist
-		}
+	t.Run("PartialFailuresWindows", func(t *testing.T) {
+		goosFunc = func() string { return "windows" }
 		execCommand = func(name string, arg ...string) *exec.Cmd {
 			return getMockCommandNoCtx(name, arg...)
 		}
-		removeFunc = func(name string) error {
-			if name == "/etc/systemd/system/rpatch-agent.service" {
-				return fmt.Errorf("remove error")
-			}
-			return nil
-		}
-		removeAllFunc = func(name string) error {
-			if name == "/etc/rpatch" {
-				return fmt.Errorf("removeAll error")
-			}
-			return nil
-		}
+		removeAllFunc = func(name string) error { return fmt.Errorf("removeAll error") }
 
 		err := SelfDestruct()
-		if err == nil {
-			t.Error("Expected failure due to removal errors")
-		} else {
-			if !strings.Contains(err.Error(), "remove error") || !strings.Contains(err.Error(), "removeAll error") {
-				t.Errorf("Expected specific errors in aggregated error message, got: %v", err)
-			}
+		if err == nil || !strings.Contains(err.Error(), "removeAll error") {
+			t.Errorf("Expected the removal error, got: %v", err)
 		}
 	})
 
 	t.Run("StartFailure", func(t *testing.T) {
 		goosFunc = func() string { return "linux" }
 		statFunc = func(name string) (os.FileInfo, error) { return nil, os.ErrNotExist }
-		removeFunc = func(name string) error { return nil }
-		removeAllFunc = func(name string) error { return nil }
+		lookPathFunc = func(string) (string, error) { return "", exec.ErrNotFound }
+		removeAllFunc = func(name string) error { t.Errorf("removed %s before the worker started", name); return nil }
 		execCommand = func(name string, arg ...string) *exec.Cmd {
 			if name == "sh" || name == "cmd.exe" {
 				return exec.Command("nonexistent-command-that-fails-to-start")
@@ -248,8 +254,6 @@ func TestSelfDestruct_SystemdFailures(t *testing.T) {
 	defer func() { execCommand = oldExec }()
 	oldStat := statFunc
 	defer func() { statFunc = oldStat }()
-	oldRemove := removeFunc
-	defer func() { removeFunc = oldRemove }()
 	oldRemoveAll := removeAllFunc
 	defer func() { removeAllFunc = oldRemoveAll }()
 	oldExe := osExecutableFunc
@@ -269,7 +273,6 @@ func TestSelfDestruct_SystemdFailures(t *testing.T) {
 	execCommand = func(name string, arg ...string) *exec.Cmd {
 		return getMockCommandNoCtx(name, arg...)
 	}
-	removeFunc = func(name string) error { return nil }
 	removeAllFunc = func(name string) error { return nil }
 
 	err := SelfDestruct()

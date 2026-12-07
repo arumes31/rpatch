@@ -19,12 +19,37 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
 
-// Socket is the Docker Engine socket.
-var Socket = "/var/run/docker.sock"
+// Socket overrides the engine socket (tests); empty lets SocketPath decide.
+var Socket string
+
+var (
+	dockerSocket = "/var/run/docker.sock"
+	podmanSocket = "/run/podman/podman.sock"
+)
+
+// SocketPath is the one place that decides the engine socket: DOCKER_HOST
+// (unix://...) in the agent's environment, else Docker's socket, else the
+// rootful Podman socket (Docker-compatible API) when only that exists.
+// shortcut: rootless Podman (a socket per user) is not supported; add a setting if a host needs it.
+func SocketPath() string {
+	if Socket != "" {
+		return Socket
+	}
+	if p, ok := strings.CutPrefix(os.Getenv("DOCKER_HOST"), "unix://"); ok && p != "" {
+		return p
+	}
+	if _, err := os.Stat(dockerSocket); err != nil {
+		if _, err := os.Stat(podmanSocket); err == nil {
+			return podmanSocket
+		}
+	}
+	return dockerSocket
+}
 
 // client is a minimal Docker Engine API client.
 type client struct {
@@ -32,12 +57,12 @@ type client struct {
 	base string // "http://docker" for the socket, a test server URL in tests
 }
 
-// socketTransport is shared, so heartbeats (Info every 30 s) reuse one
+// socketTransport is shared, so heartbeats (List every 30 s) reuse one
 // connection instead of leaving idle sockets behind.
 var socketTransport = &http.Transport{
 	DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
-		return d.DialContext(ctx, "unix", Socket)
+		return d.DialContext(ctx, "unix", SocketPath())
 	},
 	MaxIdleConns:    2,
 	IdleConnTimeout: 90 * time.Second,
@@ -225,7 +250,15 @@ type container struct {
 
 func (c container) name() string { return strings.TrimPrefix(c.Name, "/") }
 
-func (c container) ref() string { s, _ := c.Config["Image"].(string); return s }
+// ref is the image reference; a container pinned to an image ID keeps it in
+// labelImageRef.
+func (c container) ref() string {
+	if r := c.labels()[labelImageRef]; r != "" {
+		return r
+	}
+	s, _ := c.Config["Image"].(string)
+	return s
+}
 
 func (c container) labels() map[string]string {
 	out := map[string]string{}
@@ -262,18 +295,83 @@ func (c *client) inspectImage(ctx context.Context, ref string) (image, error) {
 	return im, err
 }
 
-// Info returns the number of containers and running containers, and false
-// when no Docker daemon answers.
-func Info(ctx context.Context) (total, running int, ok bool) {
-	if _, err := os.Stat(Socket); err != nil {
-		return 0, 0, false
+// Container is one container as heartbeats report it. Everything comes from
+// the local engine and is cut to a bounded length; the list contains no
+// timestamps or counters, so it only changes when a container does.
+type Container struct {
+	Name    string `json:"name"`
+	Image   string `json:"image"`
+	ImageID string `json:"image_id"` // short form, sha256: and 12 hex digits
+	State   string `json:"state"`
+	// Update: the last check or update found a newer image.
+	Update bool `json:"update,omitempty"`
+	// Excluded is "label" when a label opts the container out.
+	Excluded string `json:"excluded,omitempty"`
+}
+
+// maxListed caps the containers in a heartbeat; listBudget keeps the list
+// well under the controller's 64 KiB message limit.
+const (
+	maxListed  = 200
+	listBudget = 32 << 10
+)
+
+// List returns the containers sorted by name (bounded by maxListed and
+// listBudget), the total and running counts, and false when no engine
+// answers. It costs one request.
+func List(ctx context.Context) (list []Container, total, running int, ok bool) {
+	if _, err := os.Stat(SocketPath()); err != nil {
+		return nil, 0, 0, false
 	}
-	var info struct {
-		Containers        int `json:"Containers"`
-		ContainersRunning int `json:"ContainersRunning"`
+	return listContainers(ctx, newSocketClient())
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
 	}
-	if err := newSocketClient().do(ctx, http.MethodGet, "/info", nil, &info); err != nil {
-		return 0, 0, false
+	return s
+}
+
+func listContainers(ctx context.Context, c *client) (list []Container, total, running int, ok bool) {
+	var raw []struct {
+		Names   []string          `json:"Names"`
+		Image   string            `json:"Image"`
+		ImageID string            `json:"ImageID"`
+		State   string            `json:"State"`
+		Labels  map[string]string `json:"Labels"`
 	}
-	return info.Containers, info.ContainersRunning, true
+	if err := c.do(ctx, http.MethodGet, "/containers/json?all=1", nil, &raw); err != nil {
+		return nil, 0, 0, false
+	}
+	availMu.Lock()
+	for _, r := range raw {
+		if r.State == "running" {
+			running++
+		}
+		name := ""
+		if len(r.Names) > 0 {
+			name = strings.TrimPrefix(r.Names[0], "/")
+		}
+		if !ValidName.MatchString(name) {
+			continue // a clipped name could point an action at another container
+		}
+		// shortcut: Docker lists the image ID instead of the reference once a newer image holds the tag; inspecting would cost a request per container.
+		ct := Container{Name: name, Image: clip(r.Image, 200), ImageID: clip(r.ImageID, 19), State: clip(r.State, 16),
+			Update: avail[name] != "" && avail[name] == r.ImageID}
+		if v, _ := enableLabel(r.Labels); strings.EqualFold(v, "false") {
+			ct.Excluded = "label"
+		}
+		list = append(list, ct)
+	}
+	availMu.Unlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	size := 0
+	for i, ct := range list {
+		if size += len(ct.Name) + len(ct.Image) + 100; i >= maxListed || size > listBudget {
+			list = list[:i]
+			break
+		}
+	}
+	return list, len(raw), running, true
 }

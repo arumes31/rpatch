@@ -24,8 +24,8 @@ func TestNotifyMail(t *testing.T) {
 	}
 	set := db.Notifications{SMTPHost: "mail.example.test", MailFrom: "rpatch@example.test", MailTo: `"Doe, Jane" <ops@example.test>`}
 	notifyMail := func(p WebhookPayload) {
-		for _, send := range senders(set, p) {
-			_ = send()
+		for _, d := range senders(set, p) {
+			_ = d.send()
 		}
 	}
 

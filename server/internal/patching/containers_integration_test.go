@@ -4,6 +4,7 @@ package patching
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func containerFleet(t *testing.T, online ...string) *fakeFleet {
 
 func withDocker(t *testing.T, id string) {
 	t.Helper()
-	if err := db.SaveMetrics(id, []byte(`{"docker":{"containers":5,"running":5}}`)); err != nil {
+	if _, err := db.DB.Exec(`UPDATE nodes SET metrics = '{"docker":{"containers":5,"running":5}}' WHERE mac_address = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -295,5 +296,37 @@ func TestStartedWorkFinishesAfterTheWindow(t *testing.T) {
 		if msg := lastNote(f, "window_summary"); !strings.Contains(msg, "Containers: 1 updated on docker-1 (1)") || late != strings.Contains(msg, "docker-2 (window ended)") {
 			t.Fatalf("late=%v summary: %q", late, msg)
 		}
+	}
+}
+
+func TestContainerOptionsCarryExclusionsAndOnly(t *testing.T) {
+	testDB(t)
+	enroll(t, "d1", "docker-1", "boot", 10)
+	withDocker(t, "d1")
+	if err := db.SetContainerExcluded("d1", "db", true); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeFleet{online: map[string]bool{"d1": true}}
+	sent := make(chan []string, 1)
+	f.respond = func(node string, cmd models.CommandPayload) {
+		sent <- cmd.Packages
+		_ = HandleResult(node, Result{JobID: cmd.ID, Action: cmd.Action, Success: true, Pending: -1})
+	}
+	installFake(t, f)
+	// An agent without a container list may ignore only=: refused.
+	if _, err := DispatchContainer("d1", "web", "manual"); !errors.Is(err, ErrUnknownContainer) {
+		t.Fatalf("agent without a list: %v", err)
+	}
+	if _, err := db.DB.Exec(`UPDATE nodes SET metrics = '{"docker":{"containers":1,"running":1,"list":[{"name":"web"}]}}' WHERE mac_address = 'd1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DispatchContainer("d1", "web", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if s := strings.Join(<-sent, ","); s != "cleanup=true,keep=1,include_stopped=true,revive_stopped=false,label_enable=false,stop_timeout=300,exclude=db,only=web" {
+		t.Fatalf("options: %s", s)
+	}
+	if _, err := DispatchContainer("d1", "a=b", "manual"); err == nil {
+		t.Fatal("invalid name dispatched")
 	}
 }

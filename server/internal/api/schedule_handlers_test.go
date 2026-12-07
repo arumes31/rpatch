@@ -160,11 +160,17 @@ func TestContainerSettingsAndPolicy(t *testing.T) {
 		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPut, path, strings.NewReader(body)))
 		return rr.Code
 	}
-	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"cleanup":true,"include_stopped":false,"stop_timeout":120}`); c != http.StatusNoContent || saved == nil || saved.StopTimeout != 120 || saved.IncludeStopped {
+	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"cleanup":true,"include_stopped":false,"stop_timeout":120}`); c != http.StatusNoContent || saved == nil || saved.StopTimeout != 120 || saved.IncludeStopped || saved.KeepImages != 1 {
 		t.Fatalf("settings: %d %+v", c, saved)
 	}
 	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"stop_timeout":0}`); c != http.StatusBadRequest {
 		t.Fatalf("zero stop timeout: %d", c)
+	}
+	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"keep_images":3,"stop_timeout":60}`); c != http.StatusNoContent || saved.KeepImages != 3 {
+		t.Fatalf("keep 3: %d %+v", c, saved)
+	}
+	if c := put(HandleContainerSettings, "/api/v1/containers/settings", `{"keep_images":6,"stop_timeout":60}`); c != http.StatusBadRequest {
+		t.Fatalf("keep 6: %d", c)
 	}
 	for _, tc := range []struct {
 		body string
@@ -219,7 +225,7 @@ func TestHandleSchedulesListAndSettingsGet(t *testing.T) {
 	}
 
 	getContainerSettings = func() (db.ContainerSettings, error) {
-		return db.ContainerSettings{Cleanup: true, StopTimeout: 300}, nil
+		return db.ContainerSettings{KeepImages: 1, StopTimeout: 300}, nil
 	}
 	rr = httptest.NewRecorder()
 	HandleContainerSettings(rr, httptest.NewRequest(http.MethodGet, "/api/v1/containers/settings", nil))
@@ -245,5 +251,54 @@ func TestHandleSchedulesListAndSettingsGet(t *testing.T) {
 		if rr.Code != want {
 			t.Errorf("window run %s: %d want %d", q, rr.Code, want)
 		}
+	}
+}
+
+func TestCheckRing(t *testing.T) {
+	old := listSchedules
+	t.Cleanup(func() { listSchedules = old })
+	one, two, three := 1, 2, 3
+	listSchedules = func() ([]db.Schedule, error) {
+		return []db.Schedule{{ID: 1, Kind: db.KindHosts}, {ID: 2, Kind: db.KindHosts, AfterScheduleID: &one},
+			{ID: 3, Kind: db.KindContainers}}, nil
+	}
+	for _, tc := range []struct {
+		id    int
+		s     db.Schedule
+		valid bool
+	}{
+		{0, db.Schedule{Kind: db.KindHosts}, true},
+		{0, db.Schedule{Kind: db.KindHosts, AfterScheduleID: &two}, true},
+		{1, db.Schedule{Kind: db.KindHosts, AfterScheduleID: &two}, false},      // 1 -> 2 -> 1
+		{2, db.Schedule{Kind: db.KindHosts, AfterScheduleID: &two}, false},      // itself
+		{0, db.Schedule{Kind: db.KindHosts, AfterScheduleID: &three}, false},    // container predecessor
+		{0, db.Schedule{Kind: db.KindContainers, AfterScheduleID: &one}, false}, // container schedule
+	} {
+		if got := checkRing(tc.id, tc.s) == ""; got != tc.valid {
+			t.Errorf("checkRing(%d, %+v) valid=%v", tc.id, tc.s, got)
+		}
+	}
+}
+
+func TestHandleDailyCheck(t *testing.T) {
+	oldGet, oldSave := getDailyCheck, saveDailyCheck
+	t.Cleanup(func() { getDailyCheck, saveDailyCheck = oldGet, oldSave })
+	var saved db.DailyCheck
+	getDailyCheck = func() (db.DailyCheck, error) { return db.DailyCheck{Enabled: true, Time: "12:00"}, nil }
+	saveDailyCheck = func(d db.DailyCheck) error { saved = d; return nil }
+	rr := httptest.NewRecorder()
+	HandleDailyCheck(rr, httptest.NewRequest(http.MethodGet, "/api/v1/daily-check", nil))
+	if !strings.Contains(rr.Body.String(), `"time":"12:00"`) {
+		t.Fatalf("get: %s", rr.Body)
+	}
+	for body, want := range map[string]int{`{"enabled":false,"time":"06:30"}`: http.StatusNoContent, `{"time":"25:00"}`: http.StatusBadRequest} {
+		rr = httptest.NewRecorder()
+		HandleDailyCheck(rr, httptest.NewRequest(http.MethodPut, "/api/v1/daily-check", strings.NewReader(body)))
+		if rr.Code != want {
+			t.Errorf("%s: %d", body, rr.Code)
+		}
+	}
+	if saved.Time != "06:30" || saved.Enabled {
+		t.Fatalf("saved %+v", saved)
 	}
 }

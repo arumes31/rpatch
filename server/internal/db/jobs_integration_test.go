@@ -24,7 +24,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if err := EnrollNode(node, "jobs-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpdateHeartbeat(node, "host-a", "linux", "Debian GNU/Linux 12 (bookworm)", "6.1.0", "boot-1", "v1", false); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-a", "linux", "Debian GNU/Linux 12 (bookworm)", "6.1.0", "boot-1", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	nodes, err := ListNodes()
@@ -85,11 +85,15 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(id); j.State != "rebooting" || j.FinishedAt != nil {
 		t.Fatalf("reboot job before return: %+v", j)
 	}
-	_ = ConfirmReboots(node, "boot-1")
+	if done, err := UpdateHeartbeat(node, "host-a", "linux", "Debian", "6.1.0", "boot-1", "v1", true, nil, nil); err != nil || len(done) != 0 {
+		t.Fatalf("same boot ID confirmed a reboot: %v %v", done, err)
+	}
 	if j, _ := GetJob(id); j.State != "rebooting" {
 		t.Fatal("same boot ID confirmed a reboot")
 	}
-	_ = ConfirmReboots(node, "boot-2")
+	if done, err := UpdateHeartbeat(node, "host-a", "linux", "Debian", "6.1.0", "boot-2", "v1", false, nil, nil); err != nil || len(done) != 1 || done[0] != id {
+		t.Fatalf("confirmed: %v %v", done, err)
+	}
 	if j, _ := GetJob(id); j.State != "ok" || j.FinishedAt == nil {
 		t.Fatalf("reboot job after return: %+v", j)
 	}
@@ -100,7 +104,19 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(id); j.State != "failed" || j.Error != "could not send" {
 		t.Fatalf("FailJob: %+v", j)
 	}
+	// A late reboot result does not reopen a finished job.
+	late, _ := CreateJob(node, "reboot", "manual", "boot-2")
+	_ = FailJob(late, "deleted")
+	if err := RecordResult(node, late, "reboot", true, "", "rebooting", false, -1, -1, 0, nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("late reboot result: %v", err)
+	}
+	if j, _ := GetJob(late); j.State != "failed" {
+		t.Fatalf("late reboot result reopened the job: %+v", j)
+	}
 	stale, _ := CreateJob(node, "reboot", "manual", "boot-2")
+	if open, err := ListOpenJobs(); err != nil || len(open) != 1 || open[node].ID != stale || open[node].Action != "reboot" {
+		t.Fatalf("open jobs: %+v %v", open, err)
+	}
 	if _, err := conn.Exec(`UPDATE jobs SET created_at = now() - interval '1 hour' WHERE id = $1`, stale); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +126,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(stale); j.State != "failed" {
 		t.Fatalf("stale reboot not expired: %+v", j)
 	}
-	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 7 || jobs[6].ID != stale {
+	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 8 || jobs[7].ID != stale {
 		t.Fatalf("ListJobs: %d %v", len(jobs), err)
 	}
 	if jobs, err := ListJobs("", 2); err != nil || len(jobs) != 2 {
@@ -185,20 +201,28 @@ func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
 	if err := EnrollNode(node, "metrics-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); string(n.Metrics) != "null" || n.DisplayName != "" {
 		t.Fatalf("defaults: %q %q", n.Metrics, n.DisplayName)
 	}
-	if err := SaveMetrics(node, []byte(`{"load1":1.5}`)); err != nil {
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"load1":1.5}`), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveMetrics(node, []byte(`{bad`)); err == nil {
-		t.Fatal("invalid JSON stored")
+	// Without metrics (older agents) the stored ones stay.
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
+		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); !strings.Contains(string(n.Metrics), `"load1": 1.5`) {
 		t.Fatalf("node: %q", n.Metrics)
+	}
+	// Changed metrics replace the stored ones.
+	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, []byte(`{"load1": 2}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); !strings.Contains(string(n.Metrics), `"load1": 2`) {
+		t.Fatalf("changed metrics not stored: %q", n.Metrics)
 	}
 
 	id, err := CreateJob(node, "apply_updates", "manual", "boot")

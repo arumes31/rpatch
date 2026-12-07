@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -66,7 +70,7 @@ func main() {
 	// WebSocket handler manages its own read deadline.
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           api.SecurityHeaders(mux),
+		Handler:           api.SecurityHeaders(api.Gzip(mux)),
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -164,6 +168,35 @@ func servePage(name string) http.HandlerFunc {
 	}
 }
 
+// assetHandler serves the embedded assets with an ETag (a hash of the
+// content, computed once) and Cache-Control: no-cache, so browsers revalidate
+// and get 304 Not Modified until a new build changes the file.
+func assetHandler() http.Handler {
+	// Not in Go's built-in table; minimal images have no /etc/mime.types.
+	_ = mime.AddExtensionType(".woff2", "font/woff2")
+	etags := map[string]string{}
+	_ = fs.WalkDir(static.FS, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := static.FS.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		etags["/"+name] = `"` + hex.EncodeToString(sum[:16]) + `"`
+		return nil
+	})
+	files := http.FileServer(http.FS(static.FS))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tag, ok := etags[r.URL.Path]; ok {
+			w.Header().Set("ETag", tag) // http.ServeContent answers If-None-Match with 304
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		files.ServeHTTP(w, r)
+	})
+}
+
 // newMux registers every route; admin routes are wrapped in their auth checks.
 func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -172,8 +205,9 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("/health", handleHealth)
 
 	// Pages reference /assets/... and /favicon.png at the root.
-	mux.Handle("/assets/", http.FileServer(http.FS(static.FS)))
-	mux.Handle("/favicon.png", http.FileServer(http.FS(static.FS)))
+	assets := assetHandler()
+	mux.Handle("/assets/", assets)
+	mux.Handle("/favicon.png", assets)
 
 	// Dashboard UI
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -190,15 +224,20 @@ func newMux() *http.ServeMux {
 	// API v1
 	mux.HandleFunc("/api/v1/nodes", api.AuthMiddleware(api.HandleNodes))
 	mux.HandleFunc("/api/v1/stats", api.AuthMiddleware(api.HandleStats))
+	mux.HandleFunc("GET /api/v1/overview", api.AuthMiddleware(api.HandleOverview))
 	mux.HandleFunc("/api/v1/setup", api.HandleSetupRoute)
 	mux.HandleFunc("/api/v1/setup/token", api.AuthMiddleware(api.HandleSetupToken))
-	mux.HandleFunc("/api/v1/nodes/revoke", api.AuthMiddleware(api.HandleRevokeEnrollment))
+	mux.HandleFunc("POST /api/v1/nodes/revoke", api.AuthMiddleware(api.HandleRevokeEnrollment))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/action", api.AuthMiddleware(api.HandleNodeAction))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", api.AuthMiddleware(api.HandleNodePolicy))
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}", api.AuthMiddleware(api.HandleDeleteNode))
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/containers/{name}", api.AuthMiddleware(api.HandleContainerExclusion))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/containers/{name}/update", api.AuthMiddleware(api.HandleContainerUpdate))
 	mux.HandleFunc("GET /api/v1/jobs", api.AuthMiddleware(api.HandleJobs))
 	mux.HandleFunc("GET /api/v1/jobs/{id}", api.AuthMiddleware(api.HandleJob))
 	mux.HandleFunc("GET /api/v1/notifications", api.AuthMiddleware(api.HandleNotifications))
 	mux.HandleFunc("PUT /api/v1/notifications", api.AuthMiddleware(api.HandleNotifications))
+	mux.HandleFunc("POST /api/v1/notifications/test", api.AuthMiddleware(api.HandleNotificationTest))
 	mux.HandleFunc("GET /api/v1/schedules", api.AuthMiddleware(api.HandleSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", api.AuthMiddleware(api.HandleSchedules))
 	mux.HandleFunc("PUT /api/v1/schedules/{id}", api.AuthMiddleware(api.HandleSchedule))
@@ -208,7 +247,13 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("PUT /api/v1/containers/settings", api.AuthMiddleware(api.HandleContainerSettings))
 	mux.HandleFunc("GET /api/v1/window", api.AuthMiddleware(api.HandleWindowStatus))
 	mux.HandleFunc("POST /api/v1/window/run", api.AuthMiddleware(api.HandleWindowRun))
+	mux.HandleFunc("DELETE /api/v1/window/queue/{n}", api.AuthMiddleware(api.HandleWindowCancel))
 	mux.HandleFunc("POST /api/v1/window/pause", api.AuthMiddleware(api.HandleWindowPause))
+	mux.HandleFunc("GET /api/v1/daily-check", api.AuthMiddleware(api.HandleDailyCheck))
+	mux.HandleFunc("PUT /api/v1/daily-check", api.AuthMiddleware(api.HandleDailyCheck))
+	mux.HandleFunc("GET /api/v1/audit", api.AuthMiddleware(api.HandleAudit))
+	mux.HandleFunc("GET /api/v1/config/export", api.AuthMiddleware(api.HandleConfigExport))
+	mux.HandleFunc("POST /api/v1/config/import", api.AuthMiddleware(api.HandleConfigImport))
 	mux.HandleFunc("GET /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 	mux.HandleFunc("POST /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 

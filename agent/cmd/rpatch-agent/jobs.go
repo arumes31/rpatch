@@ -241,6 +241,9 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	if cmd.Action == "update_agent" && r.Success {
 		afterDelivery("Restarting the updated agent", restartFunc)
 	}
+	if cmd.Action == "self_destruct" && r.Success {
+		afterDelivery("Uninstalling the agent as requested by the controller", selfDestructFunc)
+	}
 }
 
 // containerRunFunc is the container engine (a seam for tests).
@@ -250,11 +253,13 @@ var containerRunFunc = containers.Run
 // from the signed command (see containers.ParseOptions).
 func containerJob(ctx context.Context, cmd CommandPayload) ResultPayload {
 	r := ResultPayload{JobID: cmd.ID, Action: cmd.Action, Pending: -1, ContainersPending: -1}
-	rep, err := containerRunFunc(ctx, containers.ParseOptions(cmd.Packages, cmd.Action == "check_containers"))
+	o := containers.ParseOptions(cmd.Packages, cmd.Action == "check_containers")
+	rep, err := containerRunFunc(ctx, o)
 	if rep != nil {
 		r.Output = rep.String()
 		r.ContainersUpdated = rep.Updated
-		if err == nil {
+		// A run limited to one container says nothing about the host's count.
+		if err == nil && o.Only == "" {
 			r.ContainersPending = rep.Stale - rep.Updated
 		}
 	}
@@ -301,8 +306,12 @@ func runAction(ctx context.Context, pm updater.PackageManager, cmd CommandPayloa
 		}
 		return updater.UpdateResult{Success: true, Output: "rebooting"}, nil
 	case "self_destruct":
-		err := selfDestructFunc()
-		return updater.UpdateResult{Success: err == nil}, err
+		// The uninstall stops the agent, so it runs after the result is
+		// delivered (see executeCommand); only the privilege check runs here.
+		if err := canSelfDestructFunc(); err != nil {
+			return updater.UpdateResult{}, err
+		}
+		return updater.UpdateResult{Success: true, Output: "uninstalling the agent"}, nil
 	case "update_agent":
 		log.Printf("Auto-updating agent...")
 		res := performSecureAgentUpdateFunc(ctx)

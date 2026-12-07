@@ -1,9 +1,11 @@
 package api
 
 import (
+	"compress/gzip"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,11 +23,20 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, "Unauthorized - Server Configuration Error", http.StatusUnauthorized)
 				return
 			}
+			// After too many wrong tokens every Bearer request of that IP is
+			// refused, a right token included: guessing learns nothing.
+			ip := clientIP(r)
+			if badTokenLimiter.full(ip) {
+				tooManyRequests(w)
+				return
+			}
 			if !validAdminToken(strings.TrimPrefix(authHeader, "Bearer ")) {
+				badTokenLimiter.allow(ip)
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
-			next.ServeHTTP(w, r)
+			// Scripts are limited per client IP; the UI (session cookie) is not.
+			apiLimiter.Middleware(audit("api", next))(w, r)
 			return
 		}
 		if !hasAdminSession(r) {
@@ -36,14 +47,14 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r)
+		audit("ui", next)(w, r)
 	}
 }
 
 // contentSecurityPolicy restricts where pages may load from and send data to.
-// Inline scripts are still allowed because the embedded pages use inline
-// event handlers; dynamic content must therefore never be inserted as HTML.
-const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+// Scripts load only from files served by rpatch (no inline scripts or
+// event handler attributes); inline style attributes are still allowed.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
 // SecurityHeaders adds browser hardening headers to every response.
@@ -71,6 +82,12 @@ type rateWindow struct {
 	start time.Time
 	count int
 }
+
+// apiLimiter limits requests authenticated by the admin Bearer token.
+var apiLimiter = NewRateLimiter(120, time.Minute)
+
+// badTokenLimiter counts rejected Bearer tokens per client IP.
+var badTokenLimiter = NewRateLimiter(10, time.Minute)
 
 // NewRateLimiter allows limit requests per client IP within each window.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -101,12 +118,24 @@ func (rl *RateLimiter) allow(ip string) bool {
 	return true
 }
 
+// full reports whether ip used up its limit, without counting a request.
+func (rl *RateLimiter) full(ip string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	w, ok := rl.clients[ip]
+	return ok && time.Since(w.start) < rl.window && w.count >= rl.limit
+}
+
+func tooManyRequests(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "Too many requests", http.StatusTooManyRequests)
+}
+
 // Middleware rejects requests above the limit with 429.
 func (rl *RateLimiter) Middleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !rl.allow(clientIP(r)) {
-			w.Header().Set("Retry-After", "60")
-			http.Error(w, "Too many requests", http.StatusTooManyRequests)
+			tooManyRequests(w)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -129,3 +158,97 @@ func clientIP(r *http.Request) string {
 	}
 	return ip
 }
+
+// Gzip compresses responses for clients that accept gzip. The WebSocket
+// upgrade and the agent downloads are passed through unchanged, as are
+// responses that already have a Content-Encoding.
+func Gzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" || strings.HasPrefix(r.URL.Path, "/download/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipWriter{ResponseWriter: w}
+		defer func() {
+			if gw.gz != nil {
+				_ = gw.gz.Close()
+			}
+		}()
+		next.ServeHTTP(gw, r)
+	})
+}
+
+// acceptsGzip reports whether an Accept-Encoding header lists gzip with a
+// quality above 0 ("gzip;q=0" refuses it).
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		name, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		q, ok := strings.CutPrefix(strings.ToLower(strings.ReplaceAll(params, " ", "")), "q=")
+		if !ok {
+			return true
+		}
+		f, err := strconv.ParseFloat(q, 64)
+		return err == nil && f > 0
+	}
+	return false
+}
+
+type gzipWriter struct {
+	http.ResponseWriter
+	gz      *gzip.Writer
+	started bool
+}
+
+func (g *gzipWriter) WriteHeader(code int) {
+	if g.started {
+		return
+	}
+	g.started = true
+	h := g.Header()
+	// No body (204, 304) or a byte range of the uncompressed content (206).
+	if h.Get("Content-Encoding") == "" && code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusPartialContent {
+		h.Del("Content-Length")
+		h.Set("Content-Encoding", "gzip")
+		// Other bytes than the identity response: a strong ETag would claim
+		// they are the same. If-None-Match compares weakly, so 304s still work.
+		if e := h.Get("ETag"); strings.HasPrefix(e, `"`) {
+			h.Set("ETag", "W/"+e)
+		}
+		g.gz = gzip.NewWriter(g.ResponseWriter)
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipWriter) Write(b []byte) (int, error) {
+	if !g.started {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", http.DetectContentType(b)) // sniff the plain bytes, not the gzip stream
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.gz != nil {
+		return g.gz.Write(b)
+	}
+	return g.ResponseWriter.Write(b)
+}
+
+// Flush sends what was compressed so far.
+func (g *gzipWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (g *gzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }

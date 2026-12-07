@@ -1,0 +1,71 @@
+package db
+
+import (
+	"time"
+	"unicode/utf8"
+)
+
+// AuditEntry is one recorded admin action.
+type AuditEntry struct {
+	ID     int64     `json:"id"`
+	At     time.Time `json:"at"`
+	Actor  string    `json:"actor"` // ui (session) or api (Bearer token)
+	IP     string    `json:"ip"`
+	Action string    `json:"action"`
+	Target string    `json:"target"`
+	Detail string    `json:"detail"`
+}
+
+// clip shortens s to at most n bytes (the column sizes), at a UTF-8
+// character boundary: a split character makes PostgreSQL reject the row.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// AddAudit records an entry.
+func AddAudit(e AuditEntry) error {
+	if DB == nil {
+		return errNoDB
+	}
+	_, err := DB.Exec(`INSERT INTO audit_log (actor, ip, action, target, detail) VALUES ($1, $2, $3, $4, $5)`,
+		clip(e.Actor, 8), clip(e.IP, 64), clip(e.Action, 100), clip(e.Target, 255), clip(e.Detail, 255))
+	return err
+}
+
+// ListAudit returns up to limit entries, newest first, with an ID below
+// before (0: from the newest).
+func ListAudit(limit int, before int64) ([]AuditEntry, error) {
+	if DB == nil {
+		return nil, errNoDB
+	}
+	rows, err := DB.Query(`SELECT id, at, actor, ip, action, target, detail FROM audit_log
+		WHERE $2::bigint = 0 OR id < $2::bigint ORDER BY id DESC LIMIT $1`, limit, before)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []AuditEntry{}
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.ID, &e.At, &e.Actor, &e.IP, &e.Action, &e.Target, &e.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// PurgeAudit deletes entries older than days.
+func PurgeAudit(days int) error {
+	if DB == nil {
+		return errNoDB
+	}
+	_, err := DB.Exec(`DELETE FROM audit_log WHERE at < CURRENT_TIMESTAMP - make_interval(days => $1::int)`, days)
+	return err
+}

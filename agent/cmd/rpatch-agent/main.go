@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arumes31/rpatch/agent/internal/containers"
 	"github.com/arumes31/rpatch/agent/internal/identity"
 	"github.com/arumes31/rpatch/agent/internal/state"
 	"github.com/arumes31/rpatch/agent/internal/updater"
@@ -61,12 +62,13 @@ const (
 // Keep service-owned storage and destructive host operations behind injectable
 // boundaries so command tests never depend on or modify the host installation.
 var (
-	getIdentityFunc  = identity.GetOrGenerate
-	loadStateFunc    = state.LoadState
-	loadTokensFunc   = loadTokens
-	saveStateFunc    = state.SaveState
-	clearStateFunc   = state.ClearState
-	selfDestructFunc = updater.SelfDestruct
+	getIdentityFunc     = identity.GetOrGenerate
+	loadStateFunc       = state.LoadState
+	loadTokensFunc      = loadTokens
+	saveStateFunc       = state.SaveState
+	clearStateFunc      = state.ClearState
+	selfDestructFunc    = updater.SelfDestruct
+	canSelfDestructFunc = updater.CanSelfDestruct
 )
 
 // Message types matching server
@@ -94,6 +96,8 @@ type HeartbeatPayload struct {
 	AgentVersion string       `json:"agent_version"`
 	RebootNeeded bool         `json:"reboot_needed"`
 	Metrics      *HostMetrics `json:"metrics,omitempty"`
+	// Time lets the server detect clock skew (older servers ignore it).
+	Time int64 `json:"time,omitempty"`
 }
 
 type CommandPayload struct {
@@ -166,6 +170,24 @@ func performSelfDiagnosis() {
 	fmt.Println("Self-diagnosis complete.")
 }
 
+// controllerHealthy asks the controller's /health endpoint.
+func controllerHealthy(ctx context.Context, serverURL string) error {
+	req, err := controllerRequest(ctx, "GET", serverURL, "/health", nil)
+	if err != nil {
+		return err
+	}
+	// #nosec G704 -- Request URL comes from validated operator SERVER_URL; TLS is verified and redirects are disabled.
+	resp, err := controllerClient(10 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check answered %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func getTokenFile() string {
 	if runtime.GOOS == "windows" {
 		pd := os.Getenv("PROGRAMDATA")
@@ -232,7 +254,17 @@ func refreshTokens(ctx context.Context, serverURL, nodeID string, refreshToken s
 func main() {
 	verifyFlag := flag.Bool("verify", false, "Perform self-diagnosis and exit")
 	enrollFlag := flag.Bool("enroll", false, "Redeem the installer's registration grant (RPATCH_* env) and exit")
+	versionFlag := flag.Bool("version", false, "Print the version and exit")
+	statusFlag := flag.Bool("status", false, "Print the connection status and exit (1 when not connected)")
 	flag.Parse()
+
+	if *versionFlag {
+		fmt.Println(Version)
+		return
+	}
+	if *statusFlag {
+		os.Exit(printStatus(os.Stdout, time.Now()))
+	}
 
 	if *enrollFlag {
 		if err := enroll(context.Background()); err != nil {
@@ -280,6 +312,8 @@ func RunAgent(ctx context.Context) {
 	if _, err := controllerEndpoint(serverURL, ""); err != nil {
 		log.Fatalf("Invalid controller configuration: %v", err)
 	}
+	// A recreated rpatch server container must answer before it is kept.
+	containers.SelfHealthy = func(ctx context.Context) error { return controllerHealthy(ctx, serverURL) }
 
 	backoff := minBackoff
 	for {
@@ -422,7 +456,11 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 	}
 	sendHeartbeat := func() error {
 		data, _ := json.Marshal(newHeartbeat(nodeID, pm))
-		return write(MsgTypeHeartbeat, data)
+		err := write(MsgTypeHeartbeat, data)
+		if err == nil {
+			recordConnected(nodeID)
+		}
+		return err
 	}
 	// sendProgress sends job output produced since the last call: a few
 	// chunks at a time, so the session keeps serving heartbeats and
@@ -465,7 +503,7 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 		return err
 	}
 
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 	progressTicker := time.NewTicker(3 * time.Second)
 	defer progressTicker.Stop()
@@ -513,6 +551,7 @@ func newHeartbeat(nodeID string, pm updater.PackageManager) HeartbeatPayload {
 		AgentVersion: Version,
 		RebootNeeded: pm.RebootRequired(),
 		Metrics:      collectMetrics(),
+		Time:         time.Now().Unix(),
 	}
 }
 

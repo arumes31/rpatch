@@ -2,34 +2,75 @@ package containers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Options mirror Watchtower's flags.
 type Options struct {
-	Cleanup        bool          // remove the old image after an update
+	Keep           int           // images an update replaced that are kept per image (0-5); -1 keeps all
 	IncludeStopped bool          // also update stopped containers (they stay stopped)
 	ReviveStopped  bool          // start stopped containers after their update
 	LabelEnable    bool          // only containers labelled enable=true
 	StopTimeout    time.Duration // graceful stop before the daemon kills
 	CheckOnly      bool          // pull and report, change nothing
+	Only           string        // only this container ("Update now")
+	Exclude        map[string]bool
 }
 
-// Watchtower's labels, so existing opt-outs keep working.
+// Watchtower's labels, so existing opt-outs keep working, and rpatch's own,
+// which win when a container has both.
 const (
-	labelEnable     = "com.centurylinklabs.watchtower.enable"
-	labelStopSignal = "com.centurylinklabs.watchtower.stop-signal"
-	labelSwarm      = "com.docker.swarm.service.id"
-	oldSuffix       = "-rpatch-old"
+	labelEnable            = "com.centurylinklabs.watchtower.enable"
+	labelStopSignal        = "com.centurylinklabs.watchtower.stop-signal"
+	labelRpatchEnable      = "rpatch.enable"
+	labelRpatchStopTimeout = "rpatch.stop-timeout"
+	// labelSelf marks the rpatch server container: it is updated last.
+	labelSelf  = "rpatch.self"
+	labelSwarm = "com.docker.swarm.service.id"
+	oldSuffix  = "-rpatch-old"
+
+	// labelImageRef keeps the image reference of a container pinned to an image ID.
+	labelImageRef = "rpatch.image-ref"
 )
+
+// enableLabel returns the opt-in / opt-out label value and the label's name;
+// rpatch.enable wins over Watchtower's label.
+func enableLabel(l map[string]string) (value, name string) {
+	if v, ok := l[labelRpatchEnable]; ok {
+		return v, labelRpatchEnable
+	}
+	return l[labelEnable], labelEnable
+}
+
+// stopTimeout is rpatch.stop-timeout (1-3600 seconds) or the option.
+func stopTimeout(ct container, o Options) time.Duration {
+	if n, err := strconv.Atoi(ct.labels()[labelRpatchStopTimeout]); err == nil && n >= 1 && n <= 3600 {
+		return time.Duration(n) * time.Second
+	}
+	return o.StopTimeout
+}
+
+func isSelf(ct container) bool { return strings.EqualFold(ct.labels()[labelSelf], "true") }
+
+// SelfHealthy, when set, reports whether the rpatch server answers; a
+// recreated server container (rpatch.self=true) must pass it within
+// verifyTimeout or it is rolled back. The agent sets it to a request to the
+// controller's /health.
+var SelfHealthy func(ctx context.Context) error
 
 // Report is the outcome of a run.
 type Report struct {
@@ -73,10 +114,13 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 func skipReason(ct container, o Options) string {
 	l := ct.labels()
 	ref := ct.ref()
+	enable, label := enableLabel(l)
 	switch {
-	case strings.EqualFold(l[labelEnable], "false"):
-		return "opted out (" + labelEnable + "=false)"
-	case o.LabelEnable && !strings.EqualFold(l[labelEnable], "true"):
+	case o.Exclude[ct.name()]: // wins over every label
+		return "excluded in rpatch"
+	case strings.EqualFold(enable, "false"):
+		return "opted out (" + label + "=false)"
+	case o.LabelEnable && !strings.EqualFold(enable, "true"):
 		return "not opted in"
 	case l[labelSwarm] != "":
 		return "swarm service task"
@@ -123,11 +167,17 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		}
 		inspected[ct.name()] = ct
 	}
-	c.recoverLeftovers(ctx, inspected, rep)
+	c.recoverLeftovers(ctx, inspected, o, rep)
 	for _, ct := range inspected {
 		all = append(all, ct)
+		if o.Only != "" && ct.name() != o.Only {
+			continue
+		}
 		if reason := skipReason(ct, o); reason != "" {
-			if reason != "stopped" {
+			if o.Only != "" {
+				rep.Failed++ // the one requested container may not be updated
+			}
+			if reason != "stopped" || o.Only != "" {
 				rep.logf("skip %s: %s", ct.name(), reason)
 			}
 			continue
@@ -135,6 +185,10 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		cands = append(cands, ct)
 	}
 	rep.Scanned = len(cands)
+	if o.Only != "" && inspected[o.Only].ID == "" {
+		rep.Failed++
+		rep.logf("no container named %s", o.Only)
+	}
 
 	// Pull every image once and note its new ID.
 	latest := map[string]string{}
@@ -174,6 +228,8 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		}
 	}
 	rep.Stale = len(stale)
+	updated := map[string]bool{} // container IDs
+	defer func() { remember(cands, latest, updated) }()
 	if o.CheckOnly {
 		for _, ct := range stale {
 			rep.logf("update available: %s (%s)", ct.name(), ct.ref())
@@ -181,16 +237,19 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		return rep, ctx.Err()
 	}
 
-	stale = parentsFirst(stale)
+	// The rpatch server goes last: recreating it restarts the controller,
+	// and the agent's result waits in its spool until the new one is up.
+	stale = selfLast(parentsFirst(stale))
 	pending := map[string]bool{}
 	for _, ct := range stale {
 		pending[ct.ID] = true
 	}
 	parentOf := map[string]string{} // child ID -> new network mode
-	var oldImages []string
+	var replaced [][2]string        // image reference, replaced image ID
+	var cancelled error
 	for _, ct := range stale {
-		if ctx.Err() != nil {
-			return rep, ctx.Err()
+		if cancelled = ctx.Err(); cancelled != nil {
+			break // still record what was replaced so far
 		}
 		children := dependants(ct, all)
 		// A dependant that may not be recreated (opted out, auto-remove, ...)
@@ -200,7 +259,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			rep.logf("update %s skipped: %s shares its network and cannot be recreated", ct.name(), blocked)
 			continue
 		}
-		newID, err := c.recreate(ctx, ct, o, parentOf[ct.ID])
+		newID, err := c.recreate(ctx, ct, o, parentOf[ct.ID], "")
 		var cleanup *cleanupError
 		switch {
 		case errors.As(err, &cleanup):
@@ -214,13 +273,17 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			rep.logf("updated %s (%s)", ct.name(), ct.ref())
 		}
 		rep.Updated++
-		oldImages = append(oldImages, ct.Image)
+		updated[ct.ID] = true
+		replaced = append(replaced, [2]string{ct.ref(), ct.Image})
 		for _, child := range children {
 			if pending[child.ID] {
 				parentOf[child.ID] = "container:" + newID
 				continue
 			}
-			if _, err := c.recreate(ctx, child, o, "container:"+newID); err != nil {
+			// A dependant that is not updated keeps its image and its state.
+			ro := o
+			ro.ReviveStopped = false
+			if _, err := c.recreate(ctx, child, ro, "container:"+newID, child.Image); err != nil {
 				rep.Failed++
 				rep.logf("reattach %s to %s failed: %v", child.name(), ct.name(), err)
 			} else {
@@ -228,27 +291,162 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			}
 		}
 	}
-	if o.Cleanup {
-		for _, id := range oldImages {
-			// 409: still used by another container; that is fine.
-			if err := c.do(ctx, http.MethodDelete, "/images/"+id, nil, nil); err == nil {
-				rep.logf("removed old image %.19s", id)
-			} else if !isStatus(err, http.StatusConflict) && !isStatus(err, http.StatusNotFound) {
-				rep.logf("removing old image %.19s failed: %v", id, err)
+	if o.Keep >= 0 {
+		c.pruneImages(ctx, replaced, o.Keep, rep)
+	}
+	return rep, cancelled
+}
+
+// selfLast moves the rpatch server container and the containers that join
+// its network namespace (directly or through a chain) to the end, keeping
+// their parents-first order.
+func selfLast(list []container) []container {
+	byRef := map[string]container{}
+	for _, ct := range list {
+		byRef["container:"+ct.ID] = ct
+		byRef["container:"+ct.name()] = ct
+	}
+	last := map[string]bool{}
+	for _, ct := range list {
+		seen := map[string]bool{}
+		for cur := ct; !seen[cur.ID]; {
+			seen[cur.ID] = true
+			if isSelf(cur) {
+				last[ct.ID] = true
+				break
+			}
+			p, ok := byRef[cur.networkMode()]
+			if !ok {
+				break
+			}
+			cur = p
+		}
+	}
+	sort.SliceStable(list, func(a, b int) bool { return !last[list[a].ID] && last[list[b].ID] })
+	return list
+}
+
+// availability remembers, per container name, the image ID the last check or
+// update found a newer image for; heartbeats report it without asking a
+// registry.
+var (
+	availMu sync.Mutex
+	avail   = map[string]string{}
+)
+
+// remember stores what a run learned about the candidates it pulled.
+func remember(cands []container, latest map[string]string, updated map[string]bool) {
+	availMu.Lock()
+	defer availMu.Unlock()
+	for _, ct := range cands {
+		switch id := latest[ct.ref()]; {
+		case id == "": // not pulled: keep what is known
+		case id != ct.Image && !updated[ct.ID]:
+			avail[ct.name()] = ct.Image
+		default:
+			delete(avail, ct.name())
+		}
+	}
+}
+
+// ImagesFile lists the images updates replaced, per image reference, newest
+// first. Only images listed there are ever removed.
+var ImagesFile = "/var/lib/rpatch/replaced-images.json"
+
+// pruneImages records the images this run replaced and removes the listed
+// ones beyond the newest keep per reference. An image any container (running
+// or stopped) uses is never removed.
+func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int, rep *Report) {
+	hist := map[string][]string{}
+	data, err := os.ReadFile(ImagesFile)
+	if err == nil {
+		err = json.Unmarshal(data, &hist)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// Rewriting it would lose the record of what may be removed.
+		rep.logf("removing old images skipped: reading %s: %v", ImagesFile, err)
+		return
+	}
+	for _, r := range replaced {
+		hist[r[0]] = append([]string{r[1]}, slices.DeleteFunc(hist[r[0]], func(id string) bool { return id == r[1] })...)
+	}
+	var list []struct {
+		ImageID string `json:"ImageID"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/containers/json?all=1", nil, &list); err != nil {
+		rep.logf("removing old images skipped: %v", err)
+	} else {
+		used := map[string]bool{}
+		for _, ct := range list {
+			used[ct.ImageID] = true
+		}
+		// An ID another reference still keeps (the same old image) stays too.
+		for _, ids := range hist {
+			for _, id := range ids[:min(keep, len(ids))] {
+				used[id] = true
+			}
+		}
+		for ref, ids := range hist {
+			var kept []string
+			for _, id := range ids {
+				if used[id] || !validRef.MatchString(id) {
+					kept = append(kept, id)
+					continue
+				}
+				err := c.do(ctx, http.MethodDelete, "/images/"+id, nil, nil)
+				switch {
+				case err == nil:
+					rep.logf("removed old image %.19s of %s", id, ref)
+				case isStatus(err, http.StatusNotFound): // already gone
+				default:
+					rep.logf("removing old image %.19s failed: %v", id, err)
+					kept = append(kept, id)
+				}
+			}
+			if len(kept) == 0 {
+				delete(hist, ref)
+			} else {
+				hist[ref] = kept
 			}
 		}
 	}
-	return rep, nil
+	if err := writeHistory(hist); err != nil {
+		rep.logf("cannot record replaced images: %v", err)
+	}
+}
+
+// writeHistory replaces ImagesFile through a temporary file, so a crash
+// never leaves it half written.
+func writeHistory(hist map[string][]string) error {
+	data, _ := json.Marshal(hist)
+	dir := filepath.Dir(ImagesFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".replaced-images-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }() // fails once renamed
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), ImagesFile)
 }
 
 // recoverLeftovers handles containers an interrupted update left renamed to
 // <name>-rpatch-old: when no container holds the original name any more, the
 // old container is renamed back and started. Leftovers always count as
 // failures, so the job is not reported green while one exists.
-func (c *client) recoverLeftovers(ctx context.Context, byName map[string]container, rep *Report) {
+func (c *client) recoverLeftovers(ctx context.Context, byName map[string]container, o Options, rep *Report) {
 	for name, ct := range byName {
 		orig, ok := strings.CutSuffix(name, oldSuffix)
-		if !ok {
+		// A targeted run must not start an unrelated or excluded container.
+		if !ok || (o.Only != "" && orig != o.Only) || o.Exclude[orig] {
 			continue
 		}
 		rep.Failed++
@@ -290,7 +488,7 @@ func blockedDependant(children []container, pending map[string]bool, o Options) 
 			continue
 		}
 		// Stopped containers can be recreated (they stay stopped).
-		if r := skipReason(child, Options{IncludeStopped: true, LabelEnable: o.LabelEnable}); r != "" {
+		if r := skipReason(child, Options{IncludeStopped: true, LabelEnable: o.LabelEnable, Exclude: o.Exclude}); r != "" {
 			return child.name() + " (" + r + ")"
 		}
 	}
@@ -344,9 +542,18 @@ func recovery() (context.Context, context.CancelFunc) {
 
 // recreate replaces ct with a container from its image reference, keeping
 // its configuration, networks and volumes. The old container is renamed and
-// kept until the new one runs; any failure restores it.
-func (c *client) recreate(ctx context.Context, ct container, o Options, networkMode string) (string, error) {
+// kept until the new one runs; any failure restores it. A non-empty pin
+// creates it from that image ID instead.
+func (c *client) recreate(ctx context.Context, ct container, o Options, networkMode, pin string) (string, error) {
 	cfg := createConfig(ct, c.imageConfig(ctx, ct.Image))
+	if pin != "" {
+		labels, _ := cfg["Labels"].(map[string]any)
+		if labels == nil {
+			labels = map[string]any{}
+		}
+		labels[labelImageRef] = ct.ref() // later updates still follow the reference
+		cfg["Labels"], cfg["Image"] = labels, pin
+	}
 	hc := cloneMap(ct.HostConfig)
 	if networkMode != "" {
 		hc["NetworkMode"] = networkMode
@@ -387,7 +594,7 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		return nil
 	}
 	if wasRunning {
-		q := "?t=" + strconv.Itoa(int(o.StopTimeout.Seconds()))
+		q := "?t=" + strconv.Itoa(int(stopTimeout(ct, o).Seconds()))
 		if sig := ct.labels()[labelStopSignal]; sig != "" {
 			q += "&signal=" + url.QueryEscape(sig)
 		}
@@ -438,6 +645,11 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		if err := c.verify(ctx, created.ID, ct.RestartCount >= restartsByDesign); err != nil {
 			return discard(err)
 		}
+		if isSelf(ct) && SelfHealthy != nil {
+			if err := waitHealthy(ctx); err != nil {
+				return discard(err)
+			}
+		}
 	}
 	bg, cancel := recovery()
 	defer cancel()
@@ -474,6 +686,25 @@ func (c *client) verify(ctx context.Context, id string, restartsOK bool) error {
 			return fmt.Errorf("new container is unhealthy")
 		case elapsed >= verifyTimeout:
 			return nil // still starting: keep it, Docker keeps checking
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollEvery):
+		}
+	}
+}
+
+// waitHealthy waits up to verifyTimeout for SelfHealthy to pass.
+func waitHealthy(ctx context.Context) error {
+	deadline := time.Now().Add(verifyTimeout)
+	for {
+		err := SelfHealthy(ctx)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the new rpatch server does not answer: %w", err)
 		}
 		select {
 		case <-ctx.Done():

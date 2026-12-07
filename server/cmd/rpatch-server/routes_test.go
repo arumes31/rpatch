@@ -3,8 +3,10 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/arumes31/rpatch/server/internal/api"
 	"github.com/arumes31/rpatch/server/internal/auth"
 )
 
@@ -28,10 +30,14 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/download/agent.manifest", http.StatusNotFound},
 		{"GET", "/api/v1/nodes", http.StatusUnauthorized},
 		{"GET", "/api/v1/stats", http.StatusUnauthorized},
+		{"GET", "/api/v1/overview", http.StatusUnauthorized},
 		{"GET", "/api/v1/setup", http.StatusUnauthorized},
 		{"POST", "/api/v1/nodes/revoke", http.StatusUnauthorized},
 		{"POST", "/api/v1/nodes/n1/action", http.StatusUnauthorized},
 		{"PUT", "/api/v1/nodes/n1/policy", http.StatusUnauthorized},
+		{"DELETE", "/api/v1/nodes/n1", http.StatusUnauthorized},
+		{"PUT", "/api/v1/nodes/n1/containers/web", http.StatusUnauthorized},
+		{"POST", "/api/v1/nodes/n1/containers/web/update", http.StatusUnauthorized},
 		{"GET", "/api/v1/jobs", http.StatusUnauthorized},
 		{"GET", "/api/v1/jobs/j1", http.StatusUnauthorized},
 		{"GET", "/api/v1/notifications", http.StatusUnauthorized},
@@ -47,6 +53,61 @@ func TestRoutes(t *testing.T) {
 		mux.ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))
 		if rr.Code != tc.want {
 			t.Errorf("%s %s: got %d want %d", tc.method, tc.path, rr.Code, tc.want)
+		}
+	}
+}
+
+// Assets carry a content ETag and revalidate; a matching If-None-Match gets 304.
+func TestAssetETag(t *testing.T) {
+	mux := newMux()
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/assets/css/app.css", nil))
+	tag := rr.Header().Get("ETag")
+	if rr.Code != http.StatusOK || len(tag) != 34 || rr.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("first request: %d ETag=%q Cache-Control=%q", rr.Code, tag, rr.Header().Get("Cache-Control"))
+	}
+	req := httptest.NewRequest("GET", "/assets/css/app.css", nil)
+	req.Header.Set("If-None-Match", tag)
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotModified {
+		t.Fatalf("revalidation: %d", rr.Code)
+	}
+	// A gzip response carries the weak form, which revalidates too.
+	req = httptest.NewRequest("GET", "/assets/css/app.css", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rr = httptest.NewRecorder()
+	api.Gzip(mux).ServeHTTP(rr, req)
+	if weak := rr.Header().Get("ETag"); weak != "W/"+tag {
+		t.Fatalf("gzip ETag %q", weak)
+	}
+	req = httptest.NewRequest("GET", "/assets/css/app.css", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("If-None-Match", "W/"+tag)
+	rr = httptest.NewRecorder()
+	api.Gzip(mux).ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotModified {
+		t.Fatalf("weak revalidation: %d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/favicon.png", nil))
+	if other := rr.Header().Get("ETag"); other == "" || other == tag {
+		t.Fatalf("favicon ETag %q (css %q)", other, tag)
+	}
+}
+
+// Module scripts must be served as JavaScript, or browsers refuse to run them.
+func TestAssetContentTypes(t *testing.T) {
+	mux := newMux()
+	for path, want := range map[string]string{
+		"/assets/js/main.js":                     "text/javascript",
+		"/assets/js/theme.js":                    "text/javascript",
+		"/assets/fonts/jetbrains-mono-400.woff2": "font/woff2",
+	} {
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest("GET", path, nil))
+		if got := rr.Header().Get("Content-Type"); rr.Code != http.StatusOK || !strings.HasPrefix(got, want) {
+			t.Errorf("%s: %d %q, want %q", path, rr.Code, got, want)
 		}
 	}
 }

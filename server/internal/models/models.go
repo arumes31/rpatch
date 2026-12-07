@@ -18,6 +18,9 @@ type HeartbeatPayload struct {
 	RebootNeeded bool   `json:"reboot_needed"`
 	// Metrics is the agent's host report (disks, memory, load), stored as is.
 	Metrics json.RawMessage `json:"metrics,omitempty"`
+	// Time is the agent's clock (Unix seconds) when it sent the heartbeat;
+	// absent from older agents.
+	Time int64 `json:"time,omitempty"`
 }
 
 type CommandPayload struct {

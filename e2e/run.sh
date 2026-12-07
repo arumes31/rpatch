@@ -115,4 +115,19 @@ done
 [ "$(printf '%s\n' "$sched" | jq -r '.[0].state')" = ok ] || fail "window job: $(printf '%s\n' "$sched" | jq -c '.[0]')"
 echo "ok: window"
 
+echo "== agent --version and --status (as an unprivileged user)"
+[ -n "$(docker compose exec -T agent /usr/local/bin/rpatch-agent --version)" ] || fail "--version printed nothing"
+st=$(docker compose exec -T -u nobody agent /usr/local/bin/rpatch-agent --status) || fail "--status: not connected: $st"
+printf '%s
+' "$st" | grep -q "Node ID: *$NODE" || fail "--status: $st"
+echo "ok: --status"
+
+echo "== uninstall and remove the host"
+expect_ok "uninstall" "$(job self_destruct)"
+wait_for 30 "agent files removed" docker compose exec -T agent test ! -e /usr/local/bin/rpatch-agent
+api -X DELETE "$B/api/v1/nodes/$NODE" >/dev/null || fail "delete host"
+[ "$(api $B/api/v1/nodes | jq length)" = 0 ] || fail "host still listed"
+[ "$(api "$B/api/v1/jobs?node=$NODE" | jq '[.[] | select(.hostname != "")] | length > 3')" = true ] || fail "jobs of the deleted host lost their hostname"
+echo "ok: host removed, jobs kept"
+
 echo "== all end-to-end checks passed"
