@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/agent/internal/containers"
 	"github.com/arumes31/rpatch/agent/internal/updater"
@@ -162,7 +163,7 @@ var (
 	}
 	// autoUpdates caches autoUpdatesEnabled: the heartbeat must not fork
 	// apt-config every 30 seconds. Refreshed at start and after each job.
-	autoUpdates atomic.Bool
+	autoUpdates      atomic.Bool
 	disableTimerFunc = func() error {
 		return exec.Command("systemctl", "disable", "--now", "apt-daily-upgrade.timer").Run()
 	}
@@ -222,51 +223,78 @@ var agentEnabledFunc = func(ctx context.Context) error {
 	return nil
 }
 
-// jobProgress holds the live output of the running job.
+// jobProgress collects the output of the running job and hands it to the
+// session in chunks, each sent once (the controller appends them).
 type jobProgress struct {
 	mu    sync.Mutex
 	jobID string
-	buf   []byte
-	dirty bool
+	buf   []byte // not sent yet
+	last  []byte // the chunk handed out last, for resend
+	done  bool   // the job ended; forget it once buf is sent
 }
+
+const (
+	// progressChunk keeps a progress message well under the controller's
+	// 64 KiB WebSocket read limit, also when JSON escaping grows it.
+	progressChunk = 8 << 10
+	// maxProgressBuffer bounds what waits while the controller is away.
+	maxProgressBuffer = 1 << 20
+)
 
 var progress jobProgress
 
 func (p *jobProgress) start(jobID string) {
 	p.mu.Lock()
-	p.jobID, p.buf, p.dirty = jobID, nil, false
+	p.jobID, p.buf, p.last, p.done = jobID, nil, nil, false
 	p.mu.Unlock()
 }
 
-func (p *jobProgress) stop() { p.start("") }
+// stop ends the job; output that is not sent yet is still handed out.
+func (p *jobProgress) stop() {
+	p.mu.Lock()
+	p.done = true
+	p.mu.Unlock()
+}
 
 func (p *jobProgress) Write(b []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.buf = append(p.buf, b...)
-	if len(p.buf) > maxResultOutput {
-		p.buf = p.buf[len(p.buf)-maxResultOutput:]
+	if p.jobID == "" || p.done {
+		return len(b), nil
 	}
-	p.dirty = true
+	p.buf = append(p.buf, b...)
+	if len(p.buf) > maxProgressBuffer {
+		p.buf = p.buf[len(p.buf)-maxProgressBuffer:]
+	}
 	return len(b), nil
 }
 
-// resend makes the latest output eligible again after a failed send.
+// resend puts the chunk handed out last back after a failed send.
 func (p *jobProgress) resend() {
 	p.mu.Lock()
-	p.dirty = p.jobID != ""
+	p.buf = append(p.last, p.buf...)
+	p.last = nil
 	p.mu.Unlock()
 }
 
-// take returns a progress message if the output changed since the last call.
+// take returns a progress message with the next chunk of unsent output.
 func (p *jobProgress) take() ([]byte, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.dirty || p.jobID == "" {
+	if p.jobID == "" || len(p.buf) == 0 {
+		if p.done {
+			p.jobID, p.last = "", nil
+		}
 		return nil, false
 	}
-	p.dirty = false
-	data, err := json.Marshal(map[string]string{"job_id": p.jobID, "output": string(p.buf)})
+	n := min(len(p.buf), progressChunk)
+	// Do not split a UTF-8 character between two chunks.
+	for n < len(p.buf) && n > progressChunk-utf8.UTFMax && !utf8.RuneStart(p.buf[n]) {
+		n--
+	}
+	p.last = append([]byte(nil), p.buf[:n]...)
+	p.buf = p.buf[n:]
+	data, err := json.Marshal(map[string]any{"job_id": p.jobID, "output": string(p.last), "append": true})
 	return data, err == nil
 }
 

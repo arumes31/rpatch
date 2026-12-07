@@ -5,20 +5,20 @@ import (
 	"cmp"
 	"crypto/tls"
 	"errors"
-	"log"
+	"fmt"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"
-	"os"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/arumes31/rpatch/server/internal/db"
 )
 
-// Window summaries and stops are also mailed when SMTP_HOST, MAIL_FROM and
-// MAIL_TO are set (SMTP_PORT defaults to 587; SMTP_USER/SMTP_PASS log in,
-// which net/smtp only allows over TLS). The server upgrades with STARTTLS.
+// mailSubjects are the events that are also mailed. The server upgrades
+// with STARTTLS; a login is only sent over TLS (net/smtp).
 var mailSubjects = map[string]string{
 	"window_summary": "rpatch: patch window summary",
 	"window_paused":  "rpatch: patch window stopped",
@@ -31,18 +31,13 @@ var mailTimeout = 2 * time.Minute
 
 var sendMail = sendMailTimeout
 
-func notifyMail(p WebhookPayload) {
-	host, from, to := os.Getenv("SMTP_HOST"), os.Getenv("MAIL_FROM"), os.Getenv("MAIL_TO")
-	subject, ok := mailSubjects[p.Event]
-	if host == "" || from == "" || to == "" || !ok {
-		return
-	}
+// sendNotificationMail mails message to the configured recipients.
+func sendNotificationMail(set db.Notifications, subject, message string) error {
 	// The envelope takes the bare addresses; display names stay in the headers.
-	sender, ferr := mail.ParseAddress(from)
-	rcpts, terr := mail.ParseAddressList(to) // keeps commas inside quoted names
-	if ferr != nil || terr != nil || strings.ContainsAny(from+to, "\r\n") {
-		log.Printf("Mail not sent: invalid address in MAIL_FROM/MAIL_TO")
-		return
+	sender, ferr := mail.ParseAddress(set.MailFrom)
+	rcpts, terr := mail.ParseAddressList(set.MailTo) // keeps commas inside quoted names
+	if ferr != nil || terr != nil || strings.ContainsAny(set.MailFrom+set.MailTo, "\r\n") {
+		return errors.New("mail: invalid sender or recipient address")
 	}
 	envelope := []string{sender.Address}
 	header := make([]string, 0, len(rcpts))
@@ -53,18 +48,18 @@ func notifyMail(p WebhookPayload) {
 	for _, a := range envelope {
 		// shortcut: quoted local parts ("a b"@x) would need re-quoting in the envelope; rejected instead.
 		if strings.ContainsAny(a, " \"\\") {
-			log.Printf("Mail not sent: quoted local parts are not supported in MAIL_FROM/MAIL_TO")
-			return
+			return errors.New("mail: quoted local parts are not supported in addresses")
 		}
 	}
 	var auth smtp.Auth
-	if user := os.Getenv("SMTP_USER"); user != "" {
-		auth = smtp.PlainAuth("", user, os.Getenv("SMTP_PASS"), host)
+	if set.SMTPUser != "" {
+		auth = smtp.PlainAuth("", set.SMTPUser, set.SMTPPass, set.SMTPHost)
 	}
-	addr := net.JoinHostPort(host, cmp.Or(os.Getenv("SMTP_PORT"), "587"))
-	if err := sendMail(addr, auth, envelope[0], envelope[1:], buildMail(sender.String(), strings.Join(header, ","), subject, p.Message)); err != nil {
-		log.Printf("Mail delivery failed: %v", err)
+	addr := net.JoinHostPort(set.SMTPHost, cmp.Or(set.SMTPPort, "587"))
+	if err := sendMail(addr, auth, envelope[0], envelope[1:], buildMail(sender.String(), strings.Join(header, ","), subject, message)); err != nil {
+		return fmt.Errorf("mail: %w", err)
 	}
+	return nil
 }
 
 // buildMail returns the message. The body holds host names reported by
@@ -95,7 +90,7 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 	if err != nil {
 		return err
 	}
-	conn, err := net.DialTimeout("tcp", addr, 30*time.Second) // #nosec G704 -- addr is SMTP_HOST/SMTP_PORT from the operator env.
+	conn, err := net.DialTimeout("tcp", addr, 30*time.Second) // #nosec G704 -- addr is the mail server the admin configured.
 	if err != nil {
 		return err
 	}
@@ -122,11 +117,11 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 			return err
 		}
 	}
-	if err := c.Mail(from); err != nil { // #nosec G707 -- operator env, validated in notifyMail; net/smtp rejects CR/LF.
+	if err := c.Mail(from); err != nil { // #nosec G707 -- admin setting, validated in sendNotificationMail; net/smtp rejects CR/LF.
 		return err
 	}
 	for _, rcpt := range to {
-		if err := c.Rcpt(strings.TrimSpace(rcpt)); err != nil { // #nosec G707 -- operator env, validated in notifyMail; net/smtp rejects CR/LF.
+		if err := c.Rcpt(strings.TrimSpace(rcpt)); err != nil { // #nosec G707 -- admin setting, validated in sendNotificationMail; net/smtp rejects CR/LF.
 			return err
 		}
 	}

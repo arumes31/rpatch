@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -107,6 +106,17 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 		}
 	}
 	id, err := db.CreateJob(nodeID, action, trigger, node.BootID)
+	if errors.Is(err, db.ErrNodeBusy) { // lost a race against another dispatch
+		open, oerr := db.OpenJob(nodeID)
+		if oerr != nil {
+			return "", oerr
+		}
+		if open != "" {
+			return open, ErrBusy
+		}
+		// That job finished meanwhile: the node is free again.
+		id, err = db.CreateJob(nodeID, action, trigger, node.BootID)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -123,10 +133,15 @@ func Dispatch(nodeID, action, trigger string) (string, error) {
 // marked failed.
 func Wait(ctx context.Context, id string, timeout time.Duration) (db.Job, error) {
 	deadline := now().Add(timeout)
+	logged := false
 	for {
 		j, err := db.GetJob(id)
 		if err == nil && (j.State == "ok" || j.State == "failed") {
 			return j, nil
+		}
+		if err != nil && !logged {
+			log.Printf("Waiting for job %s: cannot read it: %v", id, err)
+			logged = true
 		}
 		if now().After(deadline) {
 			_ = db.FailJob(id, "timeout: no result within "+timeout.String())
@@ -171,9 +186,18 @@ func HandleResult(nodeID string, r Result) bool {
 		log.Printf("Loading job %q failed: %v", r.JobID, err) // #nosec G706 -- %q escapes control characters.
 		return false
 	}
-	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, r.Output, r.RebootNeeded, r.Pending, containersPending(r), packageList(r)); err != nil {
+	updated := 0
+	if db.IsContainerAction(job.Action) {
+		updated = max(r.ContainersUpdated, 0)
+	}
+	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, finalOutput(job, r), r.RebootNeeded, r.Pending, containersPending(r), updated, packageList(r)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return true // already completed
+		}
+		if db.IsUniqueViolation(err) {
+			// A late reboot result for a job that timed out, while a newer job is open.
+			log.Printf("Dropping late result of job %s: the node has a newer open job", r.JobID)
+			return true
 		}
 		log.Printf("Recording result of job %s failed: %v", r.JobID, err)
 		return false
@@ -182,6 +206,33 @@ func HandleResult(nodeID string, r Result) bool {
 		notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: %s", job.Action, job.Hostname, r.Error), JobID: r.JobID, NodeMac: nodeID})
 	}
 	return true
+}
+
+// finalOutput is the output stored for a finished job. The agent's result
+// carries only the end of a long output; when the output streamed while the
+// patch ran is complete (it ends the same way), that full log is kept.
+func finalOutput(job db.Job, r Result) string {
+	end := strings.TrimPrefix(r.Output, "…")
+	if len(end) > 512 {
+		end = end[len(end)-512:]
+	}
+	if job.Action == "apply_updates" && len(job.Output) > len(r.Output) && strings.HasSuffix(job.Output, end) {
+		return job.Output
+	}
+	// The stream stopped at the size limit: keep its start, add the reported end.
+	if job.Action == "apply_updates" && len(job.Output) >= db.MaxJobOutput-(16<<10) && len(job.Output) > len(r.Output) {
+		const marker = "\n… (output shortened) …\n"
+		tail := strings.TrimPrefix(r.Output, "…")
+		if len(tail) > 64<<10 {
+			tail = strings.ToValidUTF8(tail[len(tail)-64<<10:], "")
+		}
+		head := job.Output
+		if room := db.MaxJobOutput - len(marker) - len(tail); len(head) > room {
+			head = strings.ToValidUTF8(head[:room], "")
+		}
+		return head + marker + tail
+	}
+	return r.Output
 }
 
 // packageList keeps a check's package list if it is a well-formed JSON
@@ -244,8 +295,6 @@ const (
 // found no Docker daemon yet (right after a reboot).
 var dockerStartWait = time.Minute
 
-var updatedRe = regexp.MustCompile(`(\d+) updated, (\d+) failed`)
-
 // containerStep runs a container job on n and waits for it. It returns the
 // number of updated containers and an error text for the summary; err is
 // set only when ctx ended. Container failures never count toward the
@@ -272,11 +321,7 @@ func containerStep(ctx context.Context, n db.Node, action string) (int, string, 
 			return 0, "", err
 		}
 	}
-	updated := 0
-	// The last summary line: long output is cut from the front.
-	if all := updatedRe.FindAllStringSubmatch(job.Output, -1); len(all) > 0 {
-		updated, _ = strconv.Atoi(all[len(all)-1][1])
-	}
+	updated := job.ContainersUpdated
 	if job.State != "ok" {
 		return updated, job.Error, nil
 	}
@@ -406,8 +451,12 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer ticker.Stop()
 		var lastPurge time.Time
 		for {
-			if err := db.ExpireJobs(); err != nil {
+			expired, err := db.ExpireJobs()
+			if err != nil {
 				log.Printf("Expiring jobs failed: %v", err)
+			}
+			for _, j := range expired {
+				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname), JobID: j.ID, NodeMac: j.NodeID})
 			}
 			if now().Sub(lastPurge) > time.Hour {
 				lastPurge = now()
@@ -507,50 +556,79 @@ func (s *Scheduler) reportOpenedAndClosed(from, to time.Time) {
 // Done is closed when the goroutine started by Start has exited.
 func (s *Scheduler) Done() <-chan struct{} { return s.done }
 
-// window returns today's window [start, end) in the configured timezone.
+// window returns the window that starts on t's date in the schedule's
+// timezone. An end before the start is on the next day (23:00 to 02:00).
 func window(set db.Schedule, t time.Time) (start, end time.Time, err error) {
 	loc, err := time.LoadLocation(set.Timezone)
 	if err != nil {
 		return start, end, err
 	}
 	t = t.In(loc)
-	at := func(hhmm string) (time.Time, error) {
+	at := func(hhmm string, day int) (time.Time, error) {
 		p, err := time.ParseInLocation("15:04", hhmm, loc)
 		if err != nil {
 			return time.Time{}, err
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), p.Hour(), p.Minute(), 0, 0, loc), nil
+		return time.Date(t.Year(), t.Month(), t.Day()+day, p.Hour(), p.Minute(), 0, 0, loc), nil
 	}
-	if start, err = at(set.WindowStart); err != nil {
+	if start, err = at(set.WindowStart, 0); err != nil {
 		return start, end, err
 	}
-	if end, err = at(set.WindowEnd); err != nil {
+	if end, err = at(set.WindowEnd, 0); err != nil {
 		return start, end, err
+	}
+	// Past midnight is decided by the configured times (HH:MM compares as
+	// text), not by the instants: a DST change can move a start past its end.
+	if set.WindowEnd < set.WindowStart {
+		end, _ = at(set.WindowEnd, 1)
 	}
 	if !end.After(start) {
-		return start, end, errors.New("window end must be after window start")
+		return start, end, errors.New("window is empty (equal times, or lost in a clock change)")
 	}
 	return start, end, nil
 }
 
-// due reports whether today's window should run now, and its date.
+// openWindow returns the window that is open at t: the one that started
+// today, or yesterday's when it runs past midnight.
+func openWindow(set db.Schedule, t time.Time) (start, end time.Time, ok bool) {
+	loc, err := time.LoadLocation(set.Timezone)
+	if err != nil {
+		return start, end, false
+	}
+	for _, day := range []int{0, -1} {
+		// Calendar days in the window's timezone, not 24h steps (DST).
+		start, end, err = window(set, t.In(loc).AddDate(0, 0, day))
+		if err == nil && !t.Before(start) && t.Before(end) {
+			return start, end, true
+		}
+	}
+	return start, end, false
+}
+
+// due reports whether a window of the schedule should run now, and the date
+// it started on.
 func due(set db.Schedule, t time.Time) (string, bool) {
-	start, end, err := window(set, t)
-	if err != nil || !set.Enabled {
+	start, _, ok := openWindow(set, t)
+	if !ok || !set.Enabled {
 		return "", false
 	}
 	date := start.Format("2006-01-02")
 	if (set.LastRunDate != nil && *set.LastRunDate == date) || slices.Contains(set.BlackoutDates, date) {
 		return date, false
 	}
-	return date, !t.Before(start) && t.Before(end)
+	return date, true
 }
 
-// nextStart returns the start of the next window, skipping blackout dates.
+// nextStart returns the start of the window that is due now, or else of
+// the next one, skipping blackout dates.
 func nextStart(set db.Schedule, t time.Time) (time.Time, error) {
 	loc, err := time.LoadLocation(set.Timezone)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if _, ok := due(set, t); ok {
+		start, _, _ := openWindow(set, t)
+		return start, nil
 	}
 	local := t.In(loc)
 	for day := 0; day < 400; day++ {
@@ -558,15 +636,15 @@ func nextStart(set db.Schedule, t time.Time) (time.Time, error) {
 		// a date around DST changes.
 		start, _, err := window(set, local.AddDate(0, 0, day))
 		if err != nil {
-			return start, err
+			if set.WindowStart == set.WindowEnd {
+				return start, err
+			}
+			continue // this date's window is lost in a clock change
 		}
 		if slices.Contains(set.BlackoutDates, start.Format("2006-01-02")) {
 			continue
 		}
-		if day > 0 {
-			return start, nil
-		}
-		if _, ok := due(set, t); ok || t.Before(start) {
+		if day > 0 || t.Before(start) {
 			return start, nil
 		}
 	}
@@ -625,7 +703,7 @@ func patchNode(ctx context.Context, n db.Node, start time.Time) (kind, msg strin
 	job := db.Job{}
 	if n.LastPatchAt == nil || n.LastPatchAt.Before(start) {
 		slow := time.AfterFunc(slowPatchAfter(n.ID), func() {
-			notify(webhooks.WebhookPayload{Event: "job_slow", Message: "Patching " + n.Hostname + " takes longer than usual", NodeMac: n.ID})
+			notify(webhooks.WebhookPayload{Event: "job_slow", Message: "Patching " + n.Name() + " takes longer than usual", NodeMac: n.ID})
 		})
 		job, err = waitForJob(ctx, n, "apply_updates", patchTimeout)
 		slow.Stop()
@@ -766,8 +844,12 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		notify(webhooks.WebhookPayload{Event: "window_missed", Message: fmt.Sprintf("Patch window %q was not started: it ended or was disabled while another window or agent update ran.", set.Name)})
 		return false
 	}
-	start, end, err := window(set, now())
-	if manual || err != nil {
+	start, end, open := openWindow(set, now())
+	if !manual && !open { // it closed in this very moment
+		log.Printf("Window %q: closed before it could start", set.Name)
+		return false
+	}
+	if manual {
 		start, end = now(), now().Add(3*time.Hour)
 	}
 	if wait := reconnectGrace - now().Sub(startedAt); wait > 0 {
@@ -817,7 +899,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		return inFlight > 0 || now().Sub(lastContainerChange) < containerReconnect
 	}
 	record := func(n db.Node, kind, msg string, canRetry bool) {
-		name := n.Hostname
+		name := n.Name()
 		if firstErr[n.ID] != "" && (kind == "ok" || kind == "rebooted") {
 			recovered = append(recovered, name)
 		}
@@ -827,19 +909,19 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 			// not count: the host already counted once, and a single broken
 			// host must not stop the hosts after it (the control host).
 			if firstErr[n.ID] != "" {
-				failed = append(failed, n.Hostname+": "+msg)
+				failed = append(failed, name+": "+msg)
 				break
 			}
 			if consecutiveFailures++; consecutiveFailures >= 2 && stopReason == "" {
 				stopReason = "stopped after failures"
-				notify(webhooks.WebhookPayload{Event: "window_paused", Message: "Patch window stopped after two consecutive failures, last: " + n.Hostname + ": " + msg})
+				notify(webhooks.WebhookPayload{Event: "window_paused", Message: "Patch window stopped after two consecutive failures, last: " + name + ": " + msg})
 			}
 			if canRetry {
 				firstErr[n.ID] = msg
 				retry = append(retry, n)
 				return
 			}
-			failed = append(failed, n.Hostname+": "+msg)
+			failed = append(failed, name+": "+msg)
 		case "skipped":
 			skipped = append(skipped, name+" ("+msg+")")
 		case "rebooted":
@@ -904,11 +986,11 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 					return // ctx ended
 				}
 				if updated > 0 {
-					containerUpdates[node.Hostname] = updated
+					containerUpdates[node.Name()] += updated // display names are not unique
 					lastContainerChange = now()
 				}
 				if cmsg != "" {
-					containerFailed = append(containerFailed, node.Hostname+": "+cmsg)
+					containerFailed = append(containerFailed, node.Name()+": "+cmsg)
 				}
 			}(fresh, action)
 		}
@@ -951,9 +1033,9 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 		switch {
 		case done[n.ID]:
 		case firstErr[n.ID] != "":
-			failed = append(failed, n.Hostname+": "+firstErr[n.ID])
+			failed = append(failed, n.Name()+": "+firstErr[n.ID])
 		default:
-			skipped = append(skipped, n.Hostname+" ("+stopReason+")")
+			skipped = append(skipped, n.Name()+" ("+stopReason+")")
 		}
 	}
 
@@ -1011,7 +1093,7 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 			stop = "window ended"
 		}
 		if stop != "" {
-			skipped = append(skipped, n.Hostname+" ("+stop+")")
+			skipped = append(skipped, n.Name()+" ("+stop+")")
 			continue
 		}
 		if !isOnline(n.ID) && now().Sub(lastChange) < containerReconnect {
@@ -1023,16 +1105,16 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 		}
 		switch {
 		case effectiveContainerMode(n) != "schedule" || *n.ContainerScheduleID != set.ID:
-			skipped = append(skipped, n.Hostname+" (moved off this schedule)")
+			skipped = append(skipped, n.Name()+" (moved off this schedule)")
 			continue
 		case n.Excluded:
-			skipped = append(skipped, n.Hostname+" (excluded)")
+			skipped = append(skipped, n.Name()+" (excluded)")
 			continue
 		case !isOnline(n.ID):
-			skipped = append(skipped, n.Hostname+" (offline)")
+			skipped = append(skipped, n.Name()+" (offline)")
 			continue
 		case !n.HasDocker():
-			skipped = append(skipped, n.Hostname+" (no Docker)")
+			skipped = append(skipped, n.Name()+" (no Docker)")
 			continue
 		}
 		s.setCurrent(true, n.Hostname+" (containers)")
@@ -1041,11 +1123,11 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 			return false
 		}
 		if updated > 0 {
-			updates[n.Hostname] = updated
+			updates[n.Name()] += updated
 			lastChange = now()
 		}
 		if msg != "" {
-			failed = append(failed, n.Hostname+": "+msg)
+			failed = append(failed, n.Name()+": "+msg)
 		}
 	}
 	msg := fmt.Sprintf("Container window %q done: %d host(s).", set.Name, len(nodes)-len(skipped))

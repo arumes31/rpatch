@@ -32,7 +32,7 @@ func TestVerifyCommand(t *testing.T) {
 	t.Cleanup(func() { CommandPubKey = old })
 
 	now := time.Now()
-	base := CommandPayload{ID: "job", Action: "apply_updates", PrePatchScript: "echo hi", NodeID: "node-1", ExpiresAt: now.Add(time.Minute).Unix()}
+	base := CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"curl"}, NodeID: "node-1", ExpiresAt: now.Add(time.Minute).Unix()}
 
 	CommandPubKey = ""
 	if err := verifyCommand(CommandPayload{Action: "check_updates"}, "node-1", now); err != nil {
@@ -70,7 +70,7 @@ func TestVerifyCommand(t *testing.T) {
 	}
 
 	tampered := signTestCommand(t, priv, base)
-	tampered.PrePatchScript = "echo tampered"
+	tampered.Packages = []string{"tampered"}
 	expiredCmd := base
 	expiredCmd.ExpiresAt = now.Add(-time.Second).Unix()
 	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
@@ -151,11 +151,11 @@ func TestVerifyManifest(t *testing.T) {
 // TestCommandMessageWireFormat pins the canonical encoding shared with the
 // server (server/internal/cmdsign); both sides must produce identical bytes.
 func TestCommandMessageWireFormat(t *testing.T) {
-	msg, err := commandMessage(CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"a"}, PrePatchScript: "pre", PostPatchScript: "post", HealthCheckCommand: "hc", NodeID: "n", ExpiresAt: 42})
+	msg, err := commandMessage(CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"a"}, NodeID: "n", ExpiresAt: 42})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "rpatch-command-v1\n" + `{"id":"job","action":"apply_updates","packages":["a"],"pre_patch_script":"pre","post_patch_script":"post","health_check_command":"hc","node_id":"n","expires_at":42}`
+	want := "rpatch-command-v1\n" + `{"id":"job","action":"apply_updates","packages":["a"],"pre_patch_script":"","post_patch_script":"","health_check_command":"","node_id":"n","expires_at":42}`
 	if string(msg) != want {
 		t.Fatalf("got %q\nwant %q", msg, want)
 	}

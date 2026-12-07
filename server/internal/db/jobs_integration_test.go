@@ -3,6 +3,8 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +40,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if open, _ := OpenJob(node); open != id {
 		t.Fatalf("OpenJob = %q want %q", open, id)
 	}
-	if err := RecordResult(node, id, "check_updates", true, "", "Inst foo", false, 3, -1, []byte(`[{"name":"foo","to":"2","security":true}]`)); err != nil {
+	if err := RecordResult(node, id, "check_updates", true, "", "Inst foo", false, 3, -1, 0, []byte(`[{"name":"foo","to":"2","security":true}]`)); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.State != "ok" || j.FinishedAt == nil || j.Output != "Inst foo" {
@@ -49,26 +51,26 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	}
 	// A rejected report marks the list unknown; an absent one keeps it.
 	cid, _ := CreateJob(node, "check_updates", "manual", "boot-1")
-	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, nil); err != nil {
+	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); string(n.PendingPackages) == "null" {
 		t.Fatal("an absent report dropped the list")
 	}
 	cid, _ = CreateJob(node, "check_updates", "manual", "boot-1")
-	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, []byte("null")); err != nil {
+	if err := RecordResult(node, cid, "check_updates", true, "", "", false, 3, -1, 0, []byte("null")); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); string(n.PendingPackages) != "null" {
 		t.Fatalf("a rejected report kept the old list: %s", n.PendingPackages)
 	}
-	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0, -1, nil); err == nil {
+	if err := RecordResult("other-node", id, "check_updates", false, "x", "", false, 0, -1, 0, nil); err == nil {
 		t.Fatal("a node recorded a result for another node's job")
 	}
 
 	// patch -> ok, reboot needed
 	id, _ = CreateJob(node, "apply_updates", "schedule", "boot-1")
-	if err := RecordResult(node, id, "apply_updates", true, "", "done", true, 0, -1, nil); err != nil {
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", true, 0, -1, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := GetNode(node); n.PendingUpdates != 0 || !n.RebootRequired || n.LastPatchAt == nil || string(n.PendingPackages) != "[]" {
@@ -77,7 +79,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 
 	// reboot -> rebooting -> ok once the boot ID changes
 	id, _ = CreateJob(node, "reboot", "schedule", "boot-1")
-	if err := RecordResult(node, id, "reboot", true, "", "rebooting", true, -1, -1, nil); err != nil {
+	if err := RecordResult(node, id, "reboot", true, "", "rebooting", true, -1, -1, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.State != "rebooting" || j.FinishedAt != nil {
@@ -102,8 +104,8 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if _, err := conn.Exec(`UPDATE jobs SET created_at = now() - interval '1 hour' WHERE id = $1`, stale); err != nil {
 		t.Fatal(err)
 	}
-	if err := ExpireJobs(); err != nil {
-		t.Fatal(err)
+	if expired, err := ExpireJobs(); err != nil || len(expired) != 1 || expired[0].ID != stale || expired[0].Hostname != "host-a" {
+		t.Fatalf("ExpireJobs: %+v %v", expired, err)
 	}
 	if j, _ := GetJob(stale); j.State != "failed" {
 		t.Fatalf("stale reboot not expired: %+v", j)
@@ -114,30 +116,59 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if jobs, err := ListJobs("", 2); err != nil || len(jobs) != 2 {
 		t.Fatalf("ListJobs all: %d %v", len(jobs), err)
 	}
-
-	// policy and settings
-	if err := SetNodePolicy(node, false, true, 999); err != nil {
+	// A container update may run for 3 hours; other jobs expire after 2.
+	long, _ := CreateJob(node, "update_containers", "manual", "boot-2")
+	if _, err := conn.Exec(`UPDATE jobs SET created_at = now() - interval '150 minutes' WHERE id = $1`, long); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := GetNode(node); n.AutoReboot || !n.Excluded || n.Slot != 999 {
+	if expired, _ := ExpireJobs(); len(expired) != 0 {
+		t.Fatalf("running container update expired: %+v", expired)
+	}
+	// One open job per node, also when two requests race.
+	if _, err := CreateJob(node, "check_updates", "manual", "boot-2"); !errors.Is(err, ErrNodeBusy) {
+		t.Fatalf("second open job: %v", err)
+	}
+	_ = FailJob(long, "test")
+
+	// policy: only the given fields change, and all or nothing
+	no, yes, slot, name := false, true, 999, "Mail server"
+	if err := PatchNode(node, NodePatch{AutoReboot: &no, Excluded: &yes, Slot: &slot, DisplayName: &name}); err != nil {
+		t.Fatal(err)
+	}
+	if err := PatchNode(node, NodePatch{Excluded: &no}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); n.AutoReboot || n.Excluded || n.Slot != 999 || n.Name() != "Mail server" {
 		t.Fatalf("policy: %+v", n)
 	}
-	if err := SetNodePolicy("missing", true, false, 1); err == nil {
-		t.Fatal("policy for unknown node accepted")
+	unknown, empty := 4711, ""
+	if err := PatchNode(node, NodePatch{Excluded: &yes, DisplayName: &empty, ScheduleID: &unknown}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unknown schedule: %v", err)
 	}
-	s, err := GetSettings()
+	if n, _ := GetNode(node); n.Excluded || n.DisplayName != "Mail server" {
+		t.Fatalf("a rejected change was applied in part: %+v", n)
+	}
+	if err := PatchNode(node, NodePatch{DisplayName: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); n.Name() != "host-a" {
+		t.Fatalf("name not reset: %+v", n)
+	}
+	if err := PatchNode("missing", NodePatch{Slot: &slot}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("policy for unknown node: %v", err)
+	}
+	s, err := GetSchedule(DefaultSchedule)
 	if err != nil || s.WindowStart != "03:00" || s.WindowEnd != "05:30" || s.Timezone != "Europe/Vienna" || !s.Enabled || s.LastRunDate != nil {
-		t.Fatalf("default settings: %+v %v", s, err)
+		t.Fatalf("default schedule: %+v %v", s, err)
 	}
-	s.WindowStart, s.WindowEnd = "02:15", "04:45"
-	if err := SaveSettings(s); err != nil {
+	if n, saved, err := GetNotifications(); err != nil || saved || n.Enabled {
+		t.Fatalf("notifications must be off until saved: %+v %v %v", n, saved, err)
+	}
+	if err := SaveNotifications(Notifications{Enabled: true, SlackURL: "https://hooks.example.test/x"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := MarkScheduleDone(DefaultSchedule, "2026-11-28"); err != nil {
-		t.Fatal(err)
-	}
-	if s, _ = GetSettings(); s.WindowStart != "02:15" || s.LastRunDate == nil || *s.LastRunDate != "2026-11-28" {
-		t.Fatalf("saved settings: %+v", s)
+	if n, saved, err := GetNotifications(); err != nil || !saved || !n.Enabled || n.SlackURL != "https://hooks.example.test/x" {
+		t.Fatalf("saved notifications: %+v %v %v", n, saved, err)
 	}
 }
 
@@ -166,47 +197,35 @@ func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
 	if err := SaveMetrics(node, []byte(`{bad`)); err == nil {
 		t.Fatal("invalid JSON stored")
 	}
-	if err := SetDisplayName(node, "Mail server"); err != nil {
-		t.Fatal(err)
-	}
-	if err := SetDisplayName("missing", "x"); err == nil {
-		t.Fatal("name set on a missing node")
-	}
-	n, _ := GetNode(node)
-	if !strings.Contains(string(n.Metrics), `"load1": 1.5`) || n.DisplayName != "Mail server" {
-		t.Fatalf("node: %q %q", n.Metrics, n.DisplayName)
+	if n, _ := GetNode(node); !strings.Contains(string(n.Metrics), `"load1": 1.5`) {
+		t.Fatalf("node: %q", n.Metrics)
 	}
 
 	id, err := CreateJob(node, "apply_updates", "manual", "boot")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := UpdateJobProgress(node, id, "Unpacking libc6..."); err != nil {
+	// Old agents replace the output, current ones append to it.
+	_ = UpdateJobProgress(node, id, "whole tail", false)
+	_ = UpdateJobProgress(node, id, "Unpacking ", false)
+	if err := UpdateJobProgress(node, id, "libc6...", true); err != nil {
 		t.Fatal(err)
 	}
 	if j, _ := GetJob(id); j.Output != "Unpacking libc6..." {
 		t.Fatalf("progress: %q", j.Output)
 	}
-	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0, -1, nil); err != nil {
+	if err := RecordResult(node, id, "apply_updates", true, "", "done", false, 0, -1, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	_ = UpdateJobProgress(node, id, "late")
+	_ = UpdateJobProgress(node, id, "late", true)
 	if j, _ := GetJob(id); j.Output != "done" {
 		t.Fatalf("progress overwrote a finished job: %q", j.Output)
 	}
 
-	s, err := GetSettings()
-	if err != nil || len(s.BlackoutDates) != 0 || s.Paused {
-		t.Fatalf("settings defaults: %+v %v", s, err)
-	}
-	s.BlackoutDates = []string{"2026-12-24", "2026-12-31"}
-	if err := SaveSettings(s); err != nil {
-		t.Fatal(err)
-	}
 	if err := SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ = GetSettings(); len(s.BlackoutDates) != 2 || s.BlackoutDates[1] != "2026-12-31" || !s.Paused {
-		t.Fatalf("settings: %+v", s)
+	if paused, err := IsPaused(); err != nil || !paused {
+		t.Fatalf("paused: %v %v", paused, err)
 	}
 }

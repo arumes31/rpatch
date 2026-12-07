@@ -16,6 +16,10 @@ import (
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 )
 
+// lastLegacy is the last version that still has the unused tables of the
+// first design (audit_logs, groups, ...); migration 13 drops them.
+const lastLegacy = 12
+
 func migrationDatabase(t *testing.T) (*sql.DB, *migrate.Migrate) {
 	t.Helper()
 	raw := os.Getenv("RPATCH_MIGRATION_TEST_URL")
@@ -91,11 +95,8 @@ INSERT INTO audit_logs (id,node_id,action,status,output,created_at) VALUES
 					t.Fatal(err)
 				}
 			}
-			if err := m.Up(); err != nil {
+			if err := m.Migrate(lastLegacy); err != nil {
 				t.Fatal(err)
-			}
-			if err := m.Up(); err != migrate.ErrNoChange {
-				t.Fatalf("repeat migration: %v", err)
 			}
 			var id int
 			if err := conn.QueryRow(`INSERT INTO audit_logs(action,status,created_at) VALUES ('check_updates','success','2099-05-01') RETURNING id`).Scan(&id); err != nil {
@@ -135,7 +136,27 @@ INSERT INTO audit_logs (id,node_id,action,status,output,created_at) VALUES
 			if id != expected+1 {
 				t.Fatalf("rollback next ID %d, want %d", id, expected+1)
 			}
+			if err := m.Migrate(lastLegacy); err != nil {
+				t.Fatal(err)
+			}
+			// The newest version drops the legacy tables; down and up again work on data.
 			if err := m.Up(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Up(); err != migrate.ErrNoChange {
+				t.Fatalf("repeat migration: %v", err)
+			}
+			var legacy sql.NullString
+			if err := conn.QueryRow(`SELECT to_regclass('audit_logs')::text`).Scan(&legacy); err != nil || legacy.Valid {
+				t.Fatalf("audit_logs still exists: %v %v", legacy, err)
+			}
+			if err := m.Migrate(lastLegacy); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Up(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Migrate(lastLegacy); err != nil {
 				t.Fatal(err)
 			}
 			if populated {
@@ -166,7 +187,7 @@ CREATE TRIGGER audit_logs_partition_trigger BEFORE INSERT ON audit_logs FOR EACH
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Up(); err != nil {
+	if err := m.Migrate(lastLegacy); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(`INSERT INTO audit_logs(action,status,created_at) VALUES ('check_updates','success','2099-07-01'),('check_updates','success','2020-01-16')`); err != nil {

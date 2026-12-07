@@ -1,6 +1,7 @@
 package patching
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -167,5 +168,66 @@ func TestNextRunAndEffectiveMode(t *testing.T) {
 	}
 	if s := containerSummary(map[string]int{"b": 1, "a": 2}, []string{"c: boom"}); s != " Containers: 3 updated on a (2), b (1). Container failures: c: boom." {
 		t.Errorf("summary: %q", s)
+	}
+}
+
+func TestWindowPastMidnight(t *testing.T) {
+	set := db.Schedule{WindowStart: "23:00", WindowEnd: "02:00", Timezone: "Europe/Vienna", Enabled: true}
+	for at, want := range map[string]string{
+		"2026-11-28 22:59": "",
+		"2026-11-28 23:00": "2026-11-28",
+		"2026-11-29 01:59": "2026-11-28", // still the window that started yesterday
+		"2026-11-29 02:00": "",
+	} {
+		date, ok := due(set, vienna(t, at))
+		if ok != (want != "") || (ok && date != want) {
+			t.Errorf("%s: due=%v date=%s want %q", at, ok, date, want)
+		}
+	}
+	ran := "2026-11-28"
+	set.LastRunDate = &ran
+	if _, ok := due(set, vienna(t, "2026-11-29 01:00")); ok {
+		t.Error("the window ran twice in one night")
+	}
+	if next, err := nextStart(set, vienna(t, "2026-11-29 01:00")); err != nil || !next.Equal(vienna(t, "2026-11-29 23:00")) {
+		t.Errorf("next start %v %v", next, err)
+	}
+	if _, _, err := window(db.Schedule{WindowStart: "03:00", WindowEnd: "03:00", Timezone: "UTC"}, time.Now()); err == nil {
+		t.Error("empty window accepted")
+	}
+	// 02:30 does not exist on 2027-03-28 in Vienna; the window must not grow to a day.
+	if _, _, err := window(db.Schedule{WindowStart: "02:30", WindowEnd: "03:00", Timezone: "Europe/Vienna"}, vienna(t, "2027-03-28 12:00")); err == nil {
+		t.Error("a window lost in the DST change became an overnight window")
+	}
+}
+
+func TestFinalOutput(t *testing.T) {
+	stream := "line 1\nline 2\nline 3\n"
+	job := db.Job{Action: "apply_updates", Output: stream}
+	if got := finalOutput(job, Result{Output: "…line 3\n"}); got != stream {
+		t.Errorf("complete stream not kept: %q", got)
+	}
+	// The stream stops early (agent offline at the end): the result wins.
+	if got := finalOutput(job, Result{Output: "…line 4\n"}); got != "…line 4\n" {
+		t.Errorf("incomplete stream kept: %q", got)
+	}
+	job.Action = "check_updates"
+	if got := finalOutput(job, Result{Output: "3\n"}); got != "3\n" {
+		t.Errorf("check output replaced: %q", got)
+	}
+}
+
+func TestReviewFindings(t *testing.T) {
+	// A stream cut at the size limit keeps its start and gets the reported end.
+	long := strings.Repeat("a", db.MaxJobOutput)
+	got := finalOutput(db.Job{Action: "apply_updates", Output: long}, Result{Output: "…the end"})
+	if !strings.HasPrefix(got, long[:1000]) || !strings.HasSuffix(got, "the end") || len(got) > db.MaxJobOutput {
+		t.Errorf("capped log lost its start or end (%d bytes)", len(got))
+	}
+	// 02:30 does not exist on 2027-03-28 in Vienna: the next run is the day after.
+	sch := db.Schedule{WindowStart: "02:30", WindowEnd: "03:00", Timezone: "Europe/Vienna", Enabled: true}
+	start, err := nextStart(sch, vienna(t, "2027-03-28 00:10"))
+	if err != nil || start.Format("2006-01-02 15:04") != "2027-03-29 02:30" {
+		t.Errorf("next start after a lost window: %v %v", start, err)
 	}
 }

@@ -25,7 +25,7 @@ var AllowInsecureLoopback = os.Getenv("ALLOW_INSECURE_LOOPBACK") == "true"
 // COMMAND_PUB_KEY so that commands are still authenticated.
 func controllerEndpoint(raw, endpoint string) (*url.URL, error) {
 	if raw == "" {
-		raw = "localhost:8080"
+		return nil, fmt.Errorf("SERVER_URL is not set")
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw

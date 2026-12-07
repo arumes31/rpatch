@@ -30,7 +30,6 @@ func (m *mockPM) ApplyUpdates(ctx context.Context, packages []string) (updater.U
 }
 func (m *mockPM) RebootRequired() bool                     { return false }
 func (m *mockPM) PreFlightCheck(ctx context.Context) error { return nil }
-func (m *mockPM) Cleanup(ctx context.Context) error        { return nil }
 
 func useTempResults(t *testing.T) string {
 	t.Helper()
@@ -227,7 +226,6 @@ func TestExecuteCommand(t *testing.T) {
 	for _, c := range []CommandPayload{
 		{Action: "check_updates", ID: "job1"},
 		{Action: "apply_updates", ID: "job2"},
-		{Action: "cleanup", ID: "job3"},
 		{Action: "update_agent", ID: "job4"},
 		{Action: "self_destruct", ID: "job5"},
 		{Action: "unknown", ID: "job6"},
@@ -245,7 +243,7 @@ func TestExecuteCommand(t *testing.T) {
 		t.Fatal("self-destruct command did not reach the host operation boundary")
 	}
 	results := readResults(t)
-	for _, id := range []string{"job1", "job2", "job3", "job4", "job5"} {
+	for _, id := range []string{"job1", "job2", "job4", "job5"} {
 		if !results[id].Success {
 			t.Errorf("%s: want success, got %+v", id, results[id])
 		}
@@ -256,7 +254,7 @@ func TestExecuteCommand(t *testing.T) {
 	if r := results["job6"]; r.Success || r.Error == "" {
 		t.Errorf("unknown action must fail: %+v", r)
 	}
-	if len(results) != 6 {
+	if len(results) != 5 {
 		t.Errorf("invalid job ID must not be stored, got %d results", len(results))
 	}
 
@@ -289,23 +287,5 @@ func TestInterruptedJobIsReported(t *testing.T) {
 	reportInterruptedJob(&state.State{JobID: "job-int", Action: "apply_updates", Status: "running"})
 	if r := readResults(t)["job-int"]; r.Success || !strings.Contains(r.Error, "interrupted") {
 		t.Fatalf("got %+v", r)
-	}
-}
-
-func TestRemoteScriptsAreNeverExecuted(t *testing.T) {
-	useTempResults(t)
-	marker := t.TempDir() + "/ran"
-	oldSave, oldClear := saveStateFunc, clearStateFunc
-	t.Cleanup(func() { saveStateFunc, clearStateFunc = oldSave, oldClear })
-	saveStateFunc = func(state.State) error { return nil }
-	clearStateFunc = func() error { return nil }
-	script := "touch " + marker
-	executeCommand(context.Background(), &mockPM{}, CommandPayload{ID: "job-s", Action: "apply_updates",
-		PrePatchScript: script, PostPatchScript: script, HealthCheckCommand: script})
-	if _, err := os.Stat(marker); err == nil {
-		t.Fatal("a script from the command was executed")
-	}
-	if r := readResults(t)["job-s"]; !r.Success {
-		t.Fatalf("patch with ignored scripts must still succeed: %+v", r)
 	}
 }

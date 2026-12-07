@@ -3,131 +3,123 @@ package webhooks
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/arumes31/rpatch/server/internal/db"
 )
 
 type deliveryTransport func(*http.Request) (*http.Response, error)
 
 func (f deliveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-type deliveryBody struct {
-	io.Reader
-	closed chan struct{}
-}
-
-func (b deliveryBody) Close() error { close(b.closed); return nil }
-
-func TestProviderWebhookPayloads(t *testing.T) {
-	cases := []struct {
-		name     string
-		send     func(string)
-		expected map[string]string
-	}{
-		{"slack", func(u string) { NotifySlack(u, "hello") }, map[string]string{"text": "hello"}},
-		{"discord", func(u string) { NotifyDiscord(u, "hello") }, map[string]string{"content": "hello"}},
-		{"teams", func(u string) { NotifyTeams(u, "title", "hello") }, map[string]string{"@type": "MessageCard", "@context": "http://schema.org/extensions", "themeColor": "0076D7", "summary": "title", "text": "hello"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			previous := webhookClient
-			t.Cleanup(func() { webhookClient = previous })
-			closed := make(chan struct{})
-			received := make(chan map[string]string, 1)
-			webhookClient = &http.Client{Transport: deliveryTransport(func(r *http.Request) (*http.Response, error) {
-				payload := map[string]string{}
-				err := json.NewDecoder(r.Body).Decode(&payload)
-				if err != nil {
-					return nil, err
-				}
-				payload["method"] = r.Method
-				payload["content-type"] = r.Header.Get("Content-Type")
-				received <- payload
-				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: deliveryBody{strings.NewReader(""), closed}}, nil
-			})}
-			tc.send("https://hooks.example.invalid/hook")
-			select {
-			case <-closed:
-			case <-time.After(time.Second):
-				t.Fatal("delivery did not finish")
-			}
-			got := <-received
-			if got["method"] != "POST" || got["content-type"] != "application/json" {
-				t.Fatalf("incorrect request: %+v", got)
-			}
-			for key, value := range tc.expected {
-				if got[key] != value {
-					t.Errorf("%s=%q want %q", key, got[key], value)
-				}
-			}
-		})
-	}
-}
-
-func TestWebhookFailuresAndRejectedURLs(t *testing.T) {
+// capture records the JSON bodies posted per URL and answers with status.
+func capture(t *testing.T, status int) chan map[string]string {
+	t.Helper()
 	previous := webhookClient
 	t.Cleanup(func() { webhookClient = previous })
-	calls := make(chan struct{}, 10)
-	webhookClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
-		calls <- struct{}{}
-		return nil, errors.New("delivery unavailable")
-	})}
-	for _, send := range []func(string){func(u string) { sendWebhook(u, WebhookPayload{Event: "test"}) }, func(u string) { NotifySlack(u, "test") }, func(u string) { NotifyDiscord(u, "test") }, func(u string) { NotifyTeams(u, "title", "test") }} {
-		send("file:///etc/passwd")
-		select {
-		case <-calls:
-			t.Fatal("invalid URL reached transport")
-		default:
-		}
-		send("https://hooks.example.invalid/hook")
-		select {
-		case <-calls:
-		case <-time.After(time.Second):
-			t.Fatal("valid delivery never attempted")
-		}
-	}
-}
-
-func TestGenericWebhookAndEnvironmentSelection(t *testing.T) {
-	previous := webhookClient
-	t.Cleanup(func() { webhookClient = previous })
-	t.Setenv("SLACK_WEBHOOK_URL", "https://hooks.example.invalid/hook")
-	t.Setenv("TEAMS_WEBHOOK_URL", "file:///bad")
-	t.Setenv("DISCORD_WEBHOOK_URL", "")
-	closed := make(chan struct{})
-	received := make(chan WebhookPayload, 1)
+	got := make(chan map[string]string, 10)
 	webhookClient = &http.Client{Transport: deliveryTransport(func(r *http.Request) (*http.Response, error) {
-		var payload WebhookPayload
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		body := map[string]string{}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			return nil, err
 		}
-		received <- payload
-		return &http.Response{StatusCode: 503, Header: make(http.Header), Body: deliveryBody{strings.NewReader("unavailable"), closed}}, nil
+		body["url"], body["content-type"] = r.URL.Path, r.Header.Get("Content-Type")
+		got <- body
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody}, nil
 	})}
-	expected := WebhookPayload{Event: "job_failed", JobID: "job", NodeMac: "node", Message: "failure"}
-	NotifyWebhooks(expected)
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		t.Fatal("notification did not finish")
+	return got
+}
+
+func TestProviderWebhookPayloads(t *testing.T) {
+	got := capture(t, 200)
+	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack", DiscordURL: "https://hooks.example.invalid/discord", TeamsURL: "https://hooks.example.invalid/teams"}
+	for _, send := range senders(set, WebhookPayload{Event: "job_failed", Message: strings.Repeat("x", 3000)}) {
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := <-received; got != expected {
-		t.Fatalf("payload=%+v want %+v", got, expected)
+	bodies := map[string]map[string]string{}
+	for range 3 {
+		b := <-got
+		bodies[b["url"]] = b
+	}
+	if b := bodies["/slack"]; !strings.HasPrefix(b["text"], "[rpatch] xxx") || b["content-type"] != "application/json" {
+		t.Errorf("slack: %+v", b)
+	}
+	if b := bodies["/discord"]; len([]rune(b["content"])) > 2000 || !strings.HasPrefix(b["content"], "[rpatch] xxx") {
+		t.Errorf("discord: %d characters", len([]rune(b["content"])))
+	}
+	if b := bodies["/teams"]; b["@type"] != "MessageCard" || b["summary"] != "rpatch: job_failed" || b["text"] == "" {
+		t.Errorf("teams: %+v", b)
+	}
+}
+
+func TestNotifyWebhooksOnlyWhenEnabled(t *testing.T) {
+	got := capture(t, 200)
+	oldLoad := loadSettings
+	t.Cleanup(func() { loadSettings = oldLoad })
+	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack"}
+	loadSettings = func() (db.Notifications, bool, error) { return set, true, nil }
+	NotifyWebhooks(WebhookPayload{Event: "job_failed", Message: "off"})
+	set.Enabled = true
+	NotifyWebhooks(WebhookPayload{Event: "job_failed", Message: "on"})
+	select {
+	case b := <-got:
+		if b["text"] != "[rpatch] on" {
+			t.Fatalf("sent while notifications are off: %+v", b)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("nothing sent while notifications are on")
+	}
+	loadSettings = func() (db.Notifications, bool, error) { return set, false, errors.New("down") }
+	NotifyWebhooks(WebhookPayload{Event: "job_failed", Message: "unreadable settings"})
+	select {
+	case b := <-got:
+		t.Fatalf("sent without settings: %+v", b)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestWebhookErrorsHideTheURL(t *testing.T) {
+	capture(t, 503)
+	err := postJSON("Slack", "https://hooks.example.invalid/secret-token", map[string]string{"text": "x"})
+	if err == nil || strings.Contains(err.Error(), "secret-token") || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("err = %v", err)
+	}
+	webhookClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) { return nil, errors.New("unreachable") })}
+	if err := postJSON("Slack", "https://hooks.example.invalid/secret-token", nil); err == nil || strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("err = %v", err)
+	}
+	if err := postJSON("Slack", "file:///etc/passwd", nil); err == nil {
+		t.Fatal("invalid URL reached the transport")
 	}
 }
 
 func TestURLValidationRejectsLocalAndUnsupportedDestinations(t *testing.T) {
 	for _, u := range []string{"%", "ftp://example.com", "http://localhost", "http://127.0.0.1:8080", "http://10.0.0.1", "http://169.254.169.254"} {
-		if isValidURL(u) {
+		if ValidateURL(u) == nil {
 			t.Errorf("accepted %q", u)
 		}
 	}
 	for _, u := range []string{"https://example.com", "https://example.com:8443/hook"} {
-		if !isValidURL(u) {
+		if ValidateURL(u) != nil {
 			t.Errorf("rejected %q", u)
 		}
+	}
+}
+
+func TestFromEnv(t *testing.T) {
+	for _, k := range []string{"SLACK_WEBHOOK_URL", "DISCORD_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "SMTP_HOST"} {
+		t.Setenv(k, "")
+	}
+	if _, ok := FromEnv(); ok {
+		t.Fatal("settings without any variable")
+	}
+	t.Setenv("SMTP_HOST", "mail.example.test")
+	if n, ok := FromEnv(); !ok || !n.Enabled || n.SMTPHost != "mail.example.test" {
+		t.Fatalf("FromEnv = %+v %v", n, ok)
 	}
 }

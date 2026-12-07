@@ -21,8 +21,10 @@ var (
 )
 
 const (
-	AccessTokenDuration  = time.Hour * 1
-	RefreshTokenDuration = time.Hour * 24 * 7
+	AccessTokenDuration = time.Hour * 1
+	// RefreshTokenDuration is also how long a host may stay switched off
+	// and still reconnect; after it the host must be installed again.
+	RefreshTokenDuration = time.Hour * 24 * 30
 
 	// TokenAudience is the "aud" claim carried by every agent token.
 	TokenAudience = "rpatch-agent"
@@ -38,14 +40,17 @@ type TokenPair struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
-// InitSecrets loads secrets from environment variables. In production, the
-// server main function calls this and panics if either variable is empty.
-// During testing, SetTestSecrets can be used instead.
+// MinJWTSecret is the shortest JWT_SECRET the server starts with.
+const MinJWTSecret = 32
+
+// InitSecrets loads the secrets from the environment. The server main calls
+// it and stops when one is missing or JWT_SECRET is too short; tests use
+// SetTestSecrets.
 func InitSecrets() {
 	registrationSecret = []byte(os.Getenv("REGISTRATION_SECRET"))
 	jwtSecret = []byte(os.Getenv("JWT_SECRET"))
-	if len(registrationSecret) == 0 || len(jwtSecret) == 0 {
-		panic("REGISTRATION_SECRET and JWT_SECRET must be set")
+	if len(registrationSecret) == 0 || len(jwtSecret) < MinJWTSecret {
+		panic(fmt.Sprintf("REGISTRATION_SECRET must be set and JWT_SECRET must have at least %d characters", MinJWTSecret))
 	}
 }
 
@@ -53,15 +58,6 @@ func InitSecrets() {
 func SetTestSecrets() {
 	registrationSecret = []byte("test-registration-secret")
 	jwtSecret = []byte("test-jwt-secret-that-is-long-enough")
-}
-
-func init() {
-	// Auto-initialize from env vars if set; otherwise defer to explicit
-	// InitSecrets (production) or SetTestSecrets (tests).
-	if os.Getenv("REGISTRATION_SECRET") != "" && os.Getenv("JWT_SECRET") != "" {
-		registrationSecret = []byte(os.Getenv("REGISTRATION_SECRET"))
-		jwtSecret = []byte(os.Getenv("JWT_SECRET"))
-	}
 }
 
 // GenerateRegistrationSignature signs the registration material. The nonce is
@@ -158,7 +154,7 @@ func ValidateToken(tokenStr string) (*jwt.MapClaims, error) {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 		return jwtSecret, nil
-	})
+	}, jwt.WithExpirationRequired())
 
 	if err != nil {
 		return nil, err

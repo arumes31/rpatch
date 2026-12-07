@@ -29,7 +29,9 @@ type LoginRequest struct {
 	Signature string `json:"signature"`
 }
 
+// RevokeRequest names the node by "id"; "mac" is the older name of the field.
 type RevokeRequest struct {
+	ID  string `json:"id"`
 	MAC string `json:"mac"`
 }
 
@@ -166,7 +168,10 @@ func HandleRevokeEnrollment(w http.ResponseWriter, r *http.Request) {
 
 	var req RevokeRequest
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !validNodeID.MatchString(req.MAC) {
+	if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.ID != "" {
+		req.MAC = req.ID
+	}
+	if !validNodeID.MatchString(req.MAC) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}

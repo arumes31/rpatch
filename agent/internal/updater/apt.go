@@ -137,9 +137,3 @@ func (m *AptManager) PreFlightCheck(ctx context.Context) error {
 	// A busy dpkg lock is not an error: apt waits for it (lockWait).
 	return nil
 }
-
-func (m *AptManager) Cleanup(ctx context.Context) error {
-	cmd := execCommandContext(ctx, "apt-get", append(lockWait, "autoremove", "-y")...)
-	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	return cmd.Run()
-}

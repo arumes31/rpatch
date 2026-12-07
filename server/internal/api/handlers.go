@@ -316,23 +316,6 @@ echo "To remove it later: sudo rpatch-uninstall"
 `, escapeBash(url), escapeBash(pub), escapeBash(group), escapeBash(ts), escapeBash(nonce), escapeBash(sig), insecure)
 }
 
-func HandleStream(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", `{"message": "System stream initialized", "level": "system"}`); err != nil {
-		return
-	}
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	} else {
-		log.Println("ResponseWriter does not support flushing")
-	}
-
-	<-r.Context().Done()
-}
-
 // agentFiles are the only files served from AGENT_DIR: the agent binaries
 // and the signed release manifests the agents verify before a self-update.
 // Nothing from the request reaches the file system.

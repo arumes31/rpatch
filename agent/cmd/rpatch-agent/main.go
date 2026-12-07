@@ -97,15 +97,12 @@ type HeartbeatPayload struct {
 }
 
 type CommandPayload struct {
-	ID                 string   `json:"id"`
-	Action             string   `json:"action"`
-	Packages           []string `json:"packages,omitempty"`
-	PrePatchScript     string   `json:"pre_patch_script,omitempty"`
-	PostPatchScript    string   `json:"post_patch_script,omitempty"`
-	HealthCheckCommand string   `json:"health_check_command,omitempty"`
-	NodeID             string   `json:"node_id,omitempty"`
-	ExpiresAt          int64    `json:"expires_at,omitempty"`
-	Signature          string   `json:"signature,omitempty"`
+	ID        string   `json:"id"`
+	Action    string   `json:"action"`
+	Packages  []string `json:"packages,omitempty"`
+	NodeID    string   `json:"node_id,omitempty"`
+	ExpiresAt int64    `json:"expires_at,omitempty"`
+	Signature string   `json:"signature,omitempty"`
 }
 
 type TokenPair struct {
@@ -152,11 +149,7 @@ func performSelfDiagnosis() {
 	}
 
 	fmt.Print("4. Network (Server) check: ")
-	serverURL := os.Getenv("SERVER_URL")
-	if serverURL == "" {
-		serverURL = "localhost:8080"
-	}
-	req, err := controllerRequest(context.Background(), "GET", serverURL, "/health", nil)
+	req, err := controllerRequest(context.Background(), "GET", os.Getenv("SERVER_URL"), "/health", nil)
 	if err != nil {
 		fmt.Printf("FAILED: %v\n", err)
 		return
@@ -282,9 +275,6 @@ func RunAgent(ctx context.Context) {
 	go runWatchdog(ctx)
 
 	serverURL := os.Getenv("SERVER_URL")
-	if serverURL == "" {
-		serverURL = "localhost:8080"
-	}
 	// Refuse to start rather than send credentials to, or take commands from,
 	// a controller whose identity cannot be established.
 	if _, err := controllerEndpoint(serverURL, ""); err != nil {
@@ -434,9 +424,31 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 		data, _ := json.Marshal(newHeartbeat(nodeID, pm))
 		return write(MsgTypeHeartbeat, data)
 	}
+	// sendProgress sends job output produced since the last call: a few
+	// chunks at a time, so the session keeps serving heartbeats and
+	// shutdown while a long backlog drains. more: output is left.
+	sendProgress := func() (more bool, err error) {
+		for range 8 {
+			data, ok := progress.take()
+			if !ok {
+				return false, nil
+			}
+			if err := write(MsgTypeProgress, data); err != nil {
+				progress.resend() // send it on the next connection
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	resultsHeld := false // results wait until the rest of the output is sent
 	// Results stay queued until the controller acknowledges them; a result
-	// sent again after a reconnect is recorded only once.
+	// sent again after a reconnect is recorded only once. The rest of a
+	// job's output goes first, so the controller has the whole log.
 	flushResults := func() error {
+		more, err := sendProgress()
+		if resultsHeld = more; err != nil || more {
+			return err
+		}
 		for _, data := range pendingResults() {
 			if err := write(MsgTypeResult, data); err != nil {
 				return err
@@ -474,10 +486,10 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 				err = sendHeartbeat()
 			}
 		case <-progressTicker.C:
-			if data, ok := progress.take(); ok {
-				if err = write(MsgTypeProgress, data); err != nil {
-					progress.resend() // send it on the next connection
-				}
+			if resultsHeld {
+				err = flushResults()
+			} else {
+				_, err = sendProgress()
 			}
 		case <-resultsReady:
 			err = flushResults()
@@ -575,9 +587,6 @@ type agentManifest struct {
 
 var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResult {
 	serverURL := os.Getenv("SERVER_URL")
-	if serverURL == "" {
-		serverURL = "localhost:8080"
-	}
 	client := controllerClient(5 * time.Minute)
 
 	binPath := "/download/rpatch-agent-" + runtime.GOOS + "-" + runtime.GOARCH

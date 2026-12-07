@@ -75,6 +75,9 @@ func Enabled() bool {
 	return signingKey != nil
 }
 
+// signedFields is the v1 signature format. The three script fields are
+// always empty (agents never ran scripts) but stay in the encoding, so
+// agents and servers of different versions keep verifying each other.
 type signedFields struct {
 	ID                 string   `json:"id"`
 	Action             string   `json:"action"`
@@ -93,14 +96,11 @@ func Message(cmd models.CommandPayload) ([]byte, error) {
 		pkgs = []string{}
 	}
 	data, err := json.Marshal(signedFields{
-		ID:                 cmd.ID,
-		Action:             cmd.Action,
-		Packages:           pkgs,
-		PrePatchScript:     cmd.PrePatchScript,
-		PostPatchScript:    cmd.PostPatchScript,
-		HealthCheckCommand: cmd.HealthCheckCommand,
-		NodeID:             cmd.NodeID,
-		ExpiresAt:          cmd.ExpiresAt,
+		ID:        cmd.ID,
+		Action:    cmd.Action,
+		Packages:  pkgs,
+		NodeID:    cmd.NodeID,
+		ExpiresAt: cmd.ExpiresAt,
 	})
 	if err != nil {
 		return nil, err

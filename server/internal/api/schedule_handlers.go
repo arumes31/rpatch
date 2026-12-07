@@ -22,9 +22,7 @@ var (
 	createSchedule        = db.CreateSchedule
 	saveSchedule          = db.SaveSchedule
 	deleteSchedule        = db.DeleteSchedule
-	setNodeSchedule       = db.SetNodeSchedule
 	setScheduleOrder      = db.SetScheduleOrder
-	setContainerPolicy    = db.SetContainerPolicy
 	getContainerSettings  = db.GetContainerSettings
 	saveContainerSettings = db.SaveContainerSettings
 )
@@ -42,8 +40,9 @@ func validateSchedule(s *db.Schedule, needName bool) string {
 	start, err1 := time.Parse("15:04", s.WindowStart)
 	end, err2 := time.Parse("15:04", s.WindowEnd)
 	_, err3 := time.LoadLocation(s.Timezone)
-	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || !end.After(start) {
-		return "window_start and window_end must be HH:MM with end after start, timezone an IANA name"
+	// An end before the start means the window runs past midnight.
+	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || end.Equal(start) {
+		return "window_start and window_end must be different HH:MM times, timezone an IANA name"
 	}
 	s.Name = strings.TrimSpace(s.Name)
 	if (needName && s.Name == "") || utf8.RuneCountInString(s.Name) > 64 || !validDisplayName(s.Name) {

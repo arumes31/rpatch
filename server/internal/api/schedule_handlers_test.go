@@ -63,7 +63,7 @@ func TestScheduleHandlers(t *testing.T) {
 		{"POST", "/api/v1/schedules", `{"name":"Evening",` + win + `}`, http.StatusCreated},
 		{"POST", "/api/v1/schedules", `{"name":"  ",` + win + `}`, http.StatusBadRequest},
 		{"POST", "/api/v1/schedules", `{"name":"Taken",` + win + `}`, http.StatusConflict},
-		{"POST", "/api/v1/schedules", `{"name":"Bad","window_start":"21:00","window_end":"20:00","timezone":"UTC"}`, http.StatusBadRequest},
+		{"POST", "/api/v1/schedules", `{"name":"Bad","window_start":"21:00","window_end":"21:00","timezone":"UTC"}`, http.StatusBadRequest},
 		{"PUT", "/api/v1/schedules/2", `{"name":"Renamed",` + win + `}`, http.StatusNoContent},
 		{"PUT", "/api/v1/schedules/9", `{` + win + `}`, http.StatusNotFound},
 		{"PUT", "/api/v1/schedules/x", `{` + win + `}`, http.StatusNotFound},
@@ -84,22 +84,27 @@ func TestScheduleHandlers(t *testing.T) {
 }
 
 func TestNodePolicyScheduleOnly(t *testing.T) {
-	oldPolicy, oldGet, oldSet := setNodePolicy, getSchedule, setNodeSchedule
-	t.Cleanup(func() { setNodePolicy, getSchedule, setNodeSchedule = oldPolicy, oldGet, oldSet })
-	policyCalls := 0
-	setNodePolicy = func(string, bool, bool, int) error { policyCalls++; return nil }
+	oldPatch, oldGet := patchNode, getSchedule
+	t.Cleanup(func() { patchNode, getSchedule = oldPatch, oldGet })
 	getSchedule = func(id int) (db.Schedule, error) {
 		if id != 2 {
 			return db.Schedule{}, sql.ErrNoRows
 		}
-		return db.Schedule{ID: 2}, nil
+		return db.Schedule{ID: 2, Kind: db.KindHosts}, nil
 	}
-	moved := 0
-	setNodeSchedule = func(_ string, id int) error {
-		if id != 2 {
+	moved, policyCalls := 0, 0
+	patchNode = func(_ string, p db.NodePatch) error {
+		if p.ScheduleID == nil {
+			policyCalls++
+			return nil
+		}
+		if *p.ScheduleID != 2 {
 			return sql.ErrNoRows
 		}
-		moved = id
+		if p.AutoReboot != nil || p.Slot != nil || p.Excluded != nil {
+			policyCalls++
+		}
+		moved = *p.ScheduleID
 		return nil
 	}
 	mux := scheduleMux()
@@ -121,10 +126,8 @@ func TestNodePolicyScheduleOnly(t *testing.T) {
 }
 
 func TestContainerSettingsAndPolicy(t *testing.T) {
-	oldSave, oldPolicy, oldCP, oldGet := saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule
-	t.Cleanup(func() {
-		saveContainerSettings, setNodePolicy, setContainerPolicy, getSchedule = oldSave, oldPolicy, oldCP, oldGet
-	})
+	oldSave, oldPatch, oldGet := saveContainerSettings, patchNode, getSchedule
+	t.Cleanup(func() { saveContainerSettings, patchNode, getSchedule = oldSave, oldPatch, oldGet })
 	getSchedule = func(id int) (db.Schedule, error) {
 		switch id {
 		case 4:
@@ -137,14 +140,16 @@ func TestContainerSettingsAndPolicy(t *testing.T) {
 	var saved *db.ContainerSettings
 	saveContainerSettings = func(c db.ContainerSettings) error { saved = &c; return nil }
 	policyCalls := 0
-	setNodePolicy = func(string, bool, bool, int) error { policyCalls++; return nil }
 	var mode string
 	var sched *int
-	setContainerPolicy = func(_ string, m string, s *int) error {
-		if s != nil && *s == 9 {
-			return sql.ErrNoRows
+	patchNode = func(_ string, p db.NodePatch) error {
+		if p.AutoReboot != nil || p.Slot != nil || p.Excluded != nil || p.ContainerMode == nil {
+			policyCalls++
 		}
-		mode, sched = m, s
+		if p.ContainerScheduleID != nil && *p.ContainerScheduleID != 4 {
+			return sql.ErrNoRows // unknown, or a host schedule
+		}
+		mode, sched = *p.ContainerMode, p.ContainerScheduleID
 		return nil
 	}
 	put := func(h http.HandlerFunc, path, body string) int {

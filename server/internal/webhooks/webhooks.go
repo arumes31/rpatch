@@ -1,15 +1,23 @@
+// Package webhooks sends rpatch notifications to Slack, Discord, Teams and
+// by mail. The targets are configured on the Notifications page and stored
+// in the database; nothing is sent until they are enabled there.
 package webhooks
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
+	"strings"
+
+	"github.com/arumes31/rpatch/server/internal/db"
 )
 
+// WebhookPayload is one notification.
 type WebhookPayload struct {
 	Event   string `json:"event"`
 	Message string `json:"message"`
@@ -17,148 +25,113 @@ type WebhookPayload struct {
 	NodeMac string `json:"node_mac,omitempty"`
 }
 
-var NotifyWebhooks = func(payload WebhookPayload) {
-	go notifyMail(payload)
-	urls := []string{
-		os.Getenv("SLACK_WEBHOOK_URL"),
-		os.Getenv("TEAMS_WEBHOOK_URL"),
-		os.Getenv("DISCORD_WEBHOOK_URL"),
-	}
+// loadSettings is a seam for tests.
+var loadSettings = db.GetNotifications
 
-	for _, u := range urls {
-		if u == "" {
-			continue
-		}
-		if !isValidURL(u) {
-			log.Print("Invalid or insecure webhook URL")
-			continue
-		}
-		go sendWebhook(u, payload)
+// NotifyWebhooks sends payload to every configured target, in the
+// background. It does nothing while notifications are off.
+var NotifyWebhooks = func(payload WebhookPayload) {
+	set, _, err := loadSettings()
+	if err != nil {
+		log.Printf("Notification not sent: cannot read the settings: %v", err)
+		return
+	}
+	if !set.Enabled {
+		return
+	}
+	for _, send := range senders(set, payload) {
+		go func() {
+			if err := send(); err != nil {
+				log.Printf("Notification delivery failed: %v", err)
+			}
+		}()
 	}
 }
 
-func sendWebhook(targetURL string, payload WebhookPayload) {
-	if !isValidURL(targetURL) {
-		return
+// senders returns one delivery per configured target that takes this event.
+func senders(set db.Notifications, p WebhookPayload) []func() error {
+	text := "[rpatch] " + p.Message
+	var out []func() error
+	if set.SlackURL != "" {
+		out = append(out, func() error { return postJSON("Slack", set.SlackURL, map[string]string{"text": text}) })
 	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("Failed to marshal webhook payload: %v", err)
-		return
+	if set.DiscordURL != "" {
+		// Discord rejects content over 2000 characters.
+		out = append(out, func() error {
+			return postJSON("Discord", set.DiscordURL, map[string]string{"content": truncate(text, 1900)})
+		})
 	}
+	if set.TeamsURL != "" {
+		out = append(out, func() error {
+			return postJSON("Teams", set.TeamsURL, map[string]string{
+				"@type": "MessageCard", "@context": "http://schema.org/extensions",
+				"themeColor": "0F766E", "summary": "rpatch: " + p.Event, "text": text,
+			})
+		})
+	}
+	if subject, ok := mailSubjects[p.Event]; ok && set.SMTPHost != "" && set.MailFrom != "" && set.MailTo != "" {
+		out = append(out, func() error { return sendNotificationMail(set, subject, p.Message) })
+	}
+	return out
+}
 
-	req, err := http.NewRequest("POST", targetURL, bytes.NewBuffer(data)) // #nosec G704 -- webhookClient validates resolved IPs when dialing and rejects redirects.
-	if err != nil {
-		log.Printf("Failed to create webhook request: %v", err)
-		return
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	req.Header.Set("Content-Type", "application/json")
+	return string(r[:n]) + "…"
+}
 
-	resp, err := webhookClient.Do(req) // #nosec G704 -- Transport checks every resolved IP and dials it directly; redirects are disabled.
+// postJSON posts body to a webhook; name labels errors without the URL,
+// which holds the webhook's secret.
+func postJSON(name, targetURL string, body any) error {
+	if err := ValidateURL(targetURL); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	data, err := json.Marshal(body)
 	if err != nil {
-		log.Printf("Webhook delivery failed: %v", err)
-		return
+		return err
+	}
+	resp, err := webhookClient.Post(targetURL, "application/json", bytes.NewReader(data)) // #nosec G704 -- the transport checks every resolved IP, dials it directly and follows no redirects.
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err // without the URL
+		}
+		return fmt.Errorf("%s webhook: %w", name, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-
 	if resp.StatusCode >= 400 {
-		log.Printf("Webhook returned error status: %d", resp.StatusCode) // #nosec G706 -- StatusCode is an integer formatted with %d.
+		return fmt.Errorf("%s webhook answered HTTP %d", name, resp.StatusCode)
 	}
+	return nil
 }
 
-func NotifySlack(webhookURL string, msg string) {
-	if !isValidURL(webhookURL) {
-		return
-	}
-	payload := map[string]string{"text": msg}
-	go func() {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			log.Printf("Slack webhook error: %v", err)
-			return
-		}
-		resp, err := webhookClient.Post(webhookURL, "application/json", bytes.NewBuffer(data))
-		if err != nil {
-			log.Printf("Slack webhook error: %v", err)
-			return
-		}
-		if resp != nil {
-			defer func() { _ = resp.Body.Close() }()
-		}
-	}()
-}
-
-func NotifyDiscord(webhookURL string, msg string) {
-	if !isValidURL(webhookURL) {
-		return
-	}
-	payload := map[string]string{"content": msg}
-	go func() {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			log.Printf("Discord webhook error: %v", err)
-			return
-		}
-		resp, err := webhookClient.Post(webhookURL, "application/json", bytes.NewBuffer(data))
-		if err != nil {
-			log.Printf("Discord webhook error: %v", err)
-			return
-		}
-		if resp != nil {
-			defer func() { _ = resp.Body.Close() }()
-		}
-	}()
-}
-
-func NotifyTeams(webhookURL string, title, text string) {
-	if !isValidURL(webhookURL) {
-		return
-	}
-	payload := map[string]string{
-		"@type":      "MessageCard",
-		"@context":   "http://schema.org/extensions",
-		"themeColor": "0076D7",
-		"summary":    title,
-		"text":       text,
-	}
-	go func() {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			log.Printf("Teams webhook error: %v", err)
-			return
-		}
-		resp, err := webhookClient.Post(webhookURL, "application/json", bytes.NewBuffer(data))
-		if err != nil {
-			log.Printf("Teams webhook error: %v", err)
-			return
-		}
-		if resp != nil {
-			defer func() { _ = resp.Body.Close() }()
-		}
-	}()
-}
-
-func isValidURL(u string) bool {
+// ValidateURL accepts http(s) webhook URLs that do not name a local or
+// private address (the dialer checks the resolved addresses again).
+func ValidateURL(u string) error {
 	p, err := url.Parse(u)
-	if err != nil || (p.Scheme != "http" && p.Scheme != "https") {
-		return false
+	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
+		return fmt.Errorf("webhook URL must be http(s)")
 	}
-
-	host, _, err := net.SplitHostPort(p.Host)
-	if err != nil {
-		host = p.Host
-	}
-
-	// Block loopback addresses to prevent SSRF
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return false
-	}
-
-	// Block private/link-local IP ranges to prevent SSRF
+	host := p.Hostname()
 	ip := net.ParseIP(host)
-	if ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
-		return false
+	if strings.EqualFold(host, "localhost") || (ip != nil && !publicWebhookIP(ip)) {
+		return errNonPublicWebhook
 	}
+	return nil
+}
 
-	return true
+// FromEnv reads the notification variables rpatch used before the settings
+// moved to the database (SLACK_WEBHOOK_URL, SMTP_HOST, ...). ok is false
+// when none is set.
+func FromEnv() (n db.Notifications, ok bool) {
+	n = db.Notifications{
+		Enabled:  true,
+		SlackURL: os.Getenv("SLACK_WEBHOOK_URL"), DiscordURL: os.Getenv("DISCORD_WEBHOOK_URL"), TeamsURL: os.Getenv("TEAMS_WEBHOOK_URL"),
+		SMTPHost: os.Getenv("SMTP_HOST"), SMTPPort: os.Getenv("SMTP_PORT"), SMTPUser: os.Getenv("SMTP_USER"), SMTPPass: os.Getenv("SMTP_PASS"),
+		MailFrom: os.Getenv("MAIL_FROM"), MailTo: os.Getenv("MAIL_TO"),
+	}
+	return n, n.SlackURL != "" || n.DiscordURL != "" || n.TeamsURL != "" || n.SMTPHost != ""
 }

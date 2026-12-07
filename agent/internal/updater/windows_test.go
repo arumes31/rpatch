@@ -85,15 +85,6 @@ func TestWindowsManager(t *testing.T) {
 			t.Errorf("PreFlightCheck failed: %v", err)
 		}
 	})
-
-	t.Run("Cleanup", func(t *testing.T) {
-		execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-			return getMockCommand(ctx, name, arg...)
-		}
-		if err := m.Cleanup(ctx); err != nil {
-			t.Errorf("Cleanup failed: %v", err)
-		}
-	})
 }
 
 func TestCheckDiskSpace(t *testing.T) {

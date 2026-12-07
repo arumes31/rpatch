@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -43,16 +45,6 @@ var socketTransport = &http.Transport{
 
 func newSocketClient() *client {
 	return &client{http: &http.Client{Transport: socketTransport}, base: "http://docker"}
-}
-
-// Available reports whether a Docker daemon answers on Socket.
-func Available() bool {
-	if _, err := os.Stat(Socket); err != nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return newSocketClient().do(ctx, http.MethodGet, "/_ping", nil, nil) == nil
 }
 
 // apiError is a non-2xx answer of the daemon.
@@ -112,12 +104,74 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 // unescaped because the daemon routes on raw slashes (library/nginx:1).
 var validRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$`)
 
+// dockerConfigFile is where `docker login` stores registry logins.
+var dockerConfigFile = func() string {
+	if dir := os.Getenv("DOCKER_CONFIG"); dir != "" {
+		return filepath.Join(dir, "config.json")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".docker", "config.json")
+}
+
+// registryAuth returns the X-Registry-Auth header for ref's registry from
+// the logins `docker login` stored for the agent's user (root), or "".
+// shortcut: credential helpers (credsStore, credHelpers) are not asked; add them when a host needs one.
+func registryAuth(ref string) string {
+	data, err := os.ReadFile(dockerConfigFile())
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Auths map[string]struct {
+			Auth          string `json:"auth"`
+			IdentityToken string `json:"identitytoken"`
+		} `json:"auths"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		return ""
+	}
+	// The registry is the first part of a name when it looks like a host.
+	host, _, found := strings.Cut(ref, "/")
+	// Docker's rule: a dot, a port, "localhost" or an uppercase letter.
+	if !found || (!strings.ContainsAny(host, ".:") && host != "localhost" && host == strings.ToLower(host)) {
+		host = "docker.io"
+	}
+	keys := []string{host, "https://" + host, "https://" + host + "/v1/", "https://" + host + "/v2/"}
+	if host == "docker.io" {
+		keys = []string{"https://index.docker.io/v1/", "index.docker.io", "docker.io", "registry-1.docker.io"}
+	}
+	for _, k := range keys {
+		entry, ok := cfg.Auths[k]
+		if !ok {
+			continue
+		}
+		login := map[string]string{"serveraddress": k}
+		if entry.IdentityToken != "" {
+			login["identitytoken"] = entry.IdentityToken
+		}
+		if raw, err := base64.StdEncoding.DecodeString(entry.Auth); err == nil {
+			if user, pass, ok := strings.Cut(string(raw), ":"); ok {
+				login["username"], login["password"] = user, pass
+			}
+		}
+		if len(login) == 1 {
+			return ""
+		}
+		header, _ := json.Marshal(login)
+		return base64.URLEncoding.EncodeToString(header)
+	}
+	return ""
+}
+
 // pull downloads ref. The daemon streams progress as JSON lines and reports
 // a failure inside the stream, after a 200 status.
 func (c *client) pull(ctx context.Context, ref string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/images/create?fromImage="+url.QueryEscape(ref), nil)
 	if err != nil {
 		return err
+	}
+	if auth := registryAuth(ref); auth != "" {
+		req.Header.Set("X-Registry-Auth", auth)
 	}
 	resp, err := c.http.Do(req) // #nosec G704 -- local Docker socket.
 	if err != nil {

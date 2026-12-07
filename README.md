@@ -64,7 +64,7 @@ control.
   Ed25519-signed per host and expire after 15 minutes. Agent self-updates are signed by a key only CI holds, and agents run
   fixed package-manager and Docker steps, never shell code from the network.
 - **Notifications.** Window summaries, stops, missed windows, failed and slow
-  jobs to Discord, Slack, Teams and mail.
+  jobs to Discord, Slack, Teams and mail, set up on the Notifications page (off by default).
 
 Supported hosts: Debian, Ubuntu and Alpine (apt, apk), systemd or OpenRC,
 amd64 and arm64.
@@ -258,11 +258,12 @@ enrollment:
 
 ```bash
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -d '{"mac":"<node id from /api/v1/nodes>"}' https://patch.example.com/api/v1/nodes/revoke
+  -d '{"id":"<node id from /api/v1/nodes>"}' https://patch.example.com/api/v1/nodes/revoke
 ```
 
 A reinstalled host can only enroll again after its old enrollment was revoked,
-or 7 days after its last token refresh.
+or 30 days after its last token refresh. A host that was switched off for
+more than 30 days must be installed again.
 
 ## Daily use
 
@@ -270,6 +271,8 @@ or 7 days after its last token refresh.
 
 - **Settings → Patch schedules**: edit the Default schedule or add others, each
   with its own window, timezone, blackout dates and on/off switch.
+- A window may run past midnight: an end before the start (23:00 to 02:00) is
+  on the next day.
 - **Fleet page**: pick each host's schedule in its row.
 - **Settings → Patch order**: move hosts up and down within a schedule. The
   first host is patched first.
@@ -338,8 +341,16 @@ host once rpatch has updated that host's containers.
 
 ### Notifications
 
-Set any of `DISCORD_WEBHOOK_URL`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, and
-for mail `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO`.
+Notifications are off until you turn them on. Open **Notifications** in the
+menu, enter the Slack, Discord or Teams webhook URLs and, for mail, the SMTP
+server with sender and recipients, tick **Send notifications** and save. The
+SMTP password is stored in the database and never shown again. Webhook URLs
+must point to a public address.
+
+Upgrading from a version that used `SLACK_WEBHOOK_URL`, `SMTP_HOST` and the
+related variables: at its first start the new version copies them to the
+Notifications page (switched on). After that the variables are ignored and
+can be removed from `.env`.
 
 | Event | When | Mail |
 | :--- | :--- | :---: |
@@ -356,7 +367,7 @@ for mail `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO`.
 | Variable | Required | Description |
 | :--- | :---: | :--- |
 | `DB_URL` | ✓ | PostgreSQL URL. The compose file builds it from `POSTGRES_PASSWORD`. |
-| `JWT_SECRET` | ✓ | Signs agent tokens and admin sessions. Random, 32+ bytes. |
+| `JWT_SECRET` | ✓ | Signs agent tokens and admin sessions. Random, at least 32 characters; the server does not start with a shorter one. |
 | `REGISTRATION_SECRET` | ✓ | Signs install tokens and enrollment grants. |
 | `ADMIN_TOKEN` | ✓ | Dashboard login and API bearer token. The UI and admin API are locked while it is unset. |
 | `BASE_URL` | ✓ | External URL, e.g. `https://patch.example.com`. Must be HTTPS except for loopback. Used in install commands. |
@@ -365,10 +376,6 @@ for mail `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO`.
 | `RPATCH_CONTROL_HOST` | | Hostname of the host running rpatch; it is patched last. |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | | Serve HTTPS directly (TLS 1.2+) instead of behind a TLS proxy. Paths inside the container. |
 | `PORT` | | Listen port inside the container. Default `8080`. |
-| `DISCORD_WEBHOOK_URL` / `SLACK_WEBHOOK_URL` / `TEAMS_WEBHOOK_URL` | | Webhook notifications. |
-| `SMTP_HOST` / `SMTP_PORT` | | Mail server; STARTTLS when offered. Default port `587`. |
-| `SMTP_USER` / `SMTP_PASS` | | Mailbox login, only sent over TLS. |
-| `MAIL_FROM` / `MAIL_TO` | | Sender and comma-separated recipients. Mail is off unless `SMTP_HOST`, `MAIL_FROM` and `MAIL_TO` are set. |
 
 Compose only: `POSTGRES_PASSWORD` (required), and `RPATCH_BIND` (address the
 server port binds to, default `127.0.0.1`).
@@ -455,13 +462,13 @@ Every endpoint accepts the session cookie or `Authorization: Bearer $ADMIN_TOKEN
 | `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics |
 | `GET /api/v1/stats` | Fleet totals |
 | `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"}` |
-| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; a body with only `display_name`, `schedule_id` or `container_mode` keeps the rest. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
-| `POST /api/v1/nodes/revoke` | `{"mac":"<node id>"}` releases a host's enrollment |
-| `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}` | Job history / one job with output |
+| `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; only the fields in the body change, and a request changes all of them or none. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
+| `POST /api/v1/nodes/revoke` | `{"id":"<node id>"}` releases a host's enrollment (`mac` is the older name of the field) |
+| `GET /api/v1/jobs?node=&limit=` / `GET /api/v1/jobs/{id}[?offset=]` | Job history / one job with output. For a running job, `offset=<output_offset of the last answer>` returns only the output added since. |
 | `GET`/`POST /api/v1/schedules` | Schedules with next run and host count / create `{"name","kind":"hosts"\|"containers","window_start","window_end","timezone","enabled","blackout_dates"}` |
 | `PUT`/`DELETE /api/v1/schedules/{id}` | Update / delete. Hosts move to Default (host schedules) or back to `after_host` (container schedules). Default cannot be deleted. |
 | `PUT /api/v1/schedules/{id}/order` | `{"nodes":["<id>",…]}` patch order, first patched first |
-| `GET`/`PUT /api/v1/settings` | The Default schedule plus `paused` |
+| `GET`/`PUT /api/v1/notifications` | `{"enabled","slack_url","discord_url","teams_url","smtp_host","smtp_port","smtp_user","smtp_pass","mail_from","mail_to"}`. `GET` never returns the password (`smtp_pass_set` says whether one is stored); an empty `smtp_pass` in `PUT` keeps it. |
 | `GET`/`PUT /api/v1/containers/settings` | `{"cleanup":true,"include_stopped":true,"revive_stopped":false,"label_enable":false,"stop_timeout":300}` |
 | `GET /api/v1/window` | Running window, current host, next run |
 | `POST /api/v1/window/run[?schedule=<id>]` | Start a window now (one schedule or all hosts) |
