@@ -221,7 +221,7 @@ func TestReviewFindings(t *testing.T) {
 	// A stream cut at the size limit keeps its start and gets the reported end.
 	long := strings.Repeat("a", db.MaxJobOutput)
 	got := finalOutput(db.Job{Action: "apply_updates", Output: long}, Result{Output: "…the end"})
-	if !strings.HasPrefix(got, long) || !strings.HasSuffix(got, "the end") {
+	if !strings.HasPrefix(got, long[:1000]) || !strings.HasSuffix(got, "the end") || len(got) > db.MaxJobOutput {
 		t.Errorf("capped log lost its start or end (%d bytes)", len(got))
 	}
 	// 02:30 does not exist on 2027-03-28 in Vienna: the next run is the day after.
