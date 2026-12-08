@@ -693,13 +693,20 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 		return updater.UpdateResult{Success: false, Error: err}
 	}
 
-	backupPath := agentPath + ".bak"
-	if err := os.Rename(agentPath, backupPath); err != nil && !os.IsNotExist(err) {
-		return updater.UpdateResult{Success: false, Error: err}
+	// One rename replaces the binary atomically. Windows cannot replace a
+	// running exe, only rename it, so it is moved aside first.
+	backupPath := ""
+	if runtime.GOOS == "windows" {
+		backupPath = agentPath + ".bak"
+		if err := os.Rename(agentPath, backupPath); err != nil && !os.IsNotExist(err) {
+			return updater.UpdateResult{Success: false, Error: err}
+		}
 	}
 
 	if err := os.Rename(tmpName, agentPath); err != nil {
-		_ = os.Rename(backupPath, agentPath) // Rollback
+		if backupPath != "" {
+			_ = os.Rename(backupPath, agentPath) // Rollback
+		}
 		return updater.UpdateResult{Success: false, Error: err}
 	}
 

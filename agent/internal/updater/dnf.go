@@ -27,13 +27,8 @@ func (m *DnfManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
 	return UpdateResult{Success: true, Output: out.String(), Error: nil}, nil
 }
 
-func (m *DnfManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	args := []string{"upgrade", "-y"}
-	if len(packages) > 0 {
-		args = append([]string{"install", "-y"}, packages...)
-	}
-
-	cmd := execCommandContext(ctx, "dnf", args...)
+func (m *DnfManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
+	cmd := execCommandContext(ctx, "dnf", "upgrade", "-y")
 
 	var out bytes.Buffer
 	cmd.Stdout = &out

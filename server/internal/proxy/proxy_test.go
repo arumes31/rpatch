@@ -33,3 +33,22 @@ func TestScheme(t *testing.T) {
 		})
 	}
 }
+
+func TestIsTrustedIPv6(t *testing.T) {
+	for _, trusted := range []string{"fd00::2", "[fd00::2]", "fd00:0::2"} {
+		t.Setenv("TRUSTED_PROXY", trusted)
+		for remote, want := range map[string]bool{"[fd00::2]:5555": true, "fd00::2": true, "[fd00::3]:5555": false} {
+			if got := IsTrusted(remote); got != want {
+				t.Errorf("TRUSTED_PROXY=%q: IsTrusted(%q) = %v", trusted, remote, got)
+			}
+		}
+	}
+	t.Setenv("TRUSTED_PROXY", "proxy.local")
+	if !IsTrusted("proxy.local:80") || IsTrusted("192.0.2.1:80") {
+		t.Error("hostname proxy must match exactly")
+	}
+	t.Setenv("TRUSTED_PROXY", "192.0.2.1")
+	if !IsTrusted("192.0.2.1:80") || !IsTrusted("192.0.2.1") {
+		t.Error("IPv4 proxy not trusted")
+	}
+}

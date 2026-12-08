@@ -69,29 +69,17 @@ func TestContainerExclusionAndUpdate(t *testing.T) {
 }
 
 func TestHandleDeleteNode(t *testing.T) {
-	oldGet, oldOpen, oldDisc, oldDel := getNode, openJob, disconnectNode, deleteNode
-	t.Cleanup(func() {
-		getNode, openJob, disconnectNode, deleteNode = oldGet, oldOpen, oldDisc, oldDel
-	})
+	oldDisc, oldDel := disconnectNode, deleteNode
+	t.Cleanup(func() { disconnectNode, deleteNode = oldDisc, oldDel })
 	var steps []string
-	getNode = func(id string) (db.Node, error) {
-		if id == "missing" {
-			return db.Node{}, sql.ErrNoRows
-		}
-		return db.Node{ID: id}, nil
-	}
-	openJob = func(id string) (string, error) {
-		if id == "busy" {
-			return "j9", nil
-		}
-		return "", nil
-	}
 	disconnectNode = func(string) bool { steps = append(steps, "disconnect"); return true }
 	deleteNode = func(id string) error {
 		steps = append(steps, "delete")
 		switch id {
-		case "race":
+		case "busy":
 			return db.ErrNodeBusy
+		case "missing":
+			return sql.ErrNoRows
 		case "down":
 			return errors.New("down")
 		}
@@ -108,15 +96,11 @@ func TestHandleDeleteNode(t *testing.T) {
 		t.Fatalf("delete: %d %v", c, steps)
 	}
 	steps = nil
-	if c, body := do("busy"); c != http.StatusConflict || !strings.Contains(body, "j9") || steps != nil {
-		t.Fatalf("busy host: %d %s %v (nothing may be revoked)", c, body, steps)
+	if c, body := do("busy"); c != http.StatusConflict || !strings.Contains(body, "running job") || strings.Join(steps, ",") != "delete" {
+		t.Fatalf("busy host: %d %s %v (the agent must stay connected)", c, body, steps)
 	}
 	if c, _ := do("missing"); c != http.StatusNotFound {
 		t.Fatalf("missing: %d", c)
-	}
-	steps = nil
-	if c, _ := do("race"); c != http.StatusConflict || strings.Join(steps, ",") != "delete" {
-		t.Fatalf("job opened meanwhile: %d %v (the agent must stay connected)", c, steps)
 	}
 	if c, _ := do("down"); c != http.StatusInternalServerError {
 		t.Fatalf("delete failure: %d", c)

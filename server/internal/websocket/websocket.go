@@ -35,11 +35,15 @@ func tailUTF8(s string, n int) string {
 }
 
 const (
-	// maxMessageBytes caps a single agent message.
-	maxMessageBytes = 64 << 10
+	// maxMessageBytes caps a single agent message; a result carries up to
+	// 300 packages plus 16 KiB output and error each.
+	maxMessageBytes = 1 << 20
 	// readTimeout must exceed the agent heartbeat interval (30s).
 	readTimeout = 2 * time.Minute
 )
+
+// isEnrolled is a test seam.
+var isEnrolled = db.IsEnrolled
 
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
@@ -80,7 +84,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// The access token outlives an enrollment revocation by up to its lifetime,
 	// so the enrollment claim is the authority on whether the node may connect.
-	enrolled, err := db.IsEnrolled(nodeID)
+	enrolled, err := isEnrolled(nodeID)
 	if err != nil {
 		log.Printf("Enrollment lookup for %q failed: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
 		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
@@ -113,9 +117,6 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("Agent %q disconnected", nodeID) // #nosec G706 -- %q escapes control characters.
-		if err := db.MarkNodeOffline(nodeID); err != nil {
-			log.Printf("Failed to update node status for %q on disconnect: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
-		}
 	}
 
 	for {
@@ -157,7 +158,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				// ran between the upgrade and the registration found nothing
 				// to disconnect. Revocation deletes the claim before it
 				// disconnects, so one of the two always sees the other.
-				if ok, err := db.IsEnrolled(nodeID); err != nil || !ok {
+				if ok, err := isEnrolled(nodeID); err != nil || !ok {
 					fleet.Registry.UnregisterConn(nodeID, conn)
 					_ = conn.WriteControl(websocket.CloseMessage,
 						websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "enrollment revoked"),

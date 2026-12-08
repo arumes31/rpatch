@@ -310,7 +310,7 @@ type Container struct {
 }
 
 // maxListed caps the containers in a heartbeat; listBudget keeps the list
-// well under the controller's 64 KiB message limit.
+// well under the controller's 1 MiB message limit.
 const (
 	maxListed  = 200
 	listBudget = 32 << 10

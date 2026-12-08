@@ -26,13 +26,8 @@ func (m *YumManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
 	return UpdateResult{Success: true, Output: out.String(), Error: nil}, nil
 }
 
-func (m *YumManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	args := []string{"update", "-y"}
-	if len(packages) > 0 {
-		args = append(args, packages...)
-	}
-
-	cmd := execCommandContext(ctx, "yum", args...)
+func (m *YumManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
+	cmd := execCommandContext(ctx, "yum", "update", "-y")
 
 	var out bytes.Buffer
 	cmd.Stdout = &out

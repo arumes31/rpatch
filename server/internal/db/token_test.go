@@ -112,39 +112,50 @@ func TestEnrollNode(t *testing.T) {
 	})
 }
 
-func TestEnrollNodeWithoutDatabase(t *testing.T) {
+func TestFailsClosedWithoutDatabase(t *testing.T) {
 	previous := DB
 	DB = nil
 	t.Cleanup(func() { DB = previous })
 	expires := time.Now().Add(time.Hour)
-	nonceExpires := time.Now().Add(time.Minute)
-	if err := EnrollNode("memory-node", "memory-enroll-1", nonceExpires, "token", expires); err != nil {
-		t.Fatal(err)
+	if err := EnrollNode("node", "nonce", expires, "token", expires); !errors.Is(err, errNoDB) {
+		t.Fatalf("EnrollNode: %v", err)
 	}
-	// The claim survives without any stored refresh token.
-	if err := EnrollNode("memory-node", "memory-enroll-2", nonceExpires, "token", expires); !errors.Is(err, ErrAlreadyEnrolled) {
-		t.Fatalf("takeover accepted: %v", err)
+	if err := RevokeEnrollment("node"); !errors.Is(err, errNoDB) {
+		t.Fatalf("RevokeEnrollment: %v", err)
 	}
-	if err := EnrollNode("memory-other", "memory-enroll-1", nonceExpires, "token", expires); !errors.Is(err, ErrNonceUsed) {
-		t.Fatalf("nonce replay accepted: %v", err)
+	if ok, err := RotateRefreshToken("node", "old", "new", expires); ok || !errors.Is(err, errNoDB) {
+		t.Fatalf("RotateRefreshToken: %v %v", ok, err)
 	}
-	if err := RevokeEnrollment("memory-node"); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnrollNode("memory-node", "memory-enroll-3", nonceExpires, "token", expires); err != nil {
-		t.Fatalf("re-enrollment after revocation: %v", err)
-	}
-	if _, err := RotateRefreshToken("memory-node", "old", "new", expires); err == nil {
-		t.Fatal("rotation must fail closed without a database")
+	if ok, err := IsEnrolled("node"); ok || !errors.Is(err, errNoDB) {
+		t.Fatalf("IsEnrolled: %v %v", ok, err)
 	}
 }
 
 func TestRotateRefreshToken(t *testing.T) {
 	expires := time.Now().Add(time.Hour)
+	purge := func(mock sqlmock.Sqlmock) {
+		expectNodeLock(mock, "node")
+		mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1\s+AND \(expires_at`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	redeem := `UPDATE refresh_tokens SET rotated_at`
+	retry := `DELETE FROM refresh_tokens s USING refresh_tokens o`
 	t.Run("rotates and extends enrollment", func(t *testing.T) {
 		mock := tokenDatabase(t)
-		expectNodeLock(mock, "node")
-		mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1 AND token_hash = \$2 AND expires_at`).WithArgs("node", digest("old")).WillReturnResult(sqlmock.NewResult(0, 1))
+		purge(mock)
+		mock.ExpectExec(redeem).WithArgs("node", digest("old"), digest("new")).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO refresh_tokens").WithArgs("node", digest("new"), expires).WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectExec("INSERT INTO node_enrollments").WithArgs("node", expires).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		if ok, err := RotateRefreshToken("node", "old", "new", expires); err != nil || !ok {
+			t.Fatalf("RotateRefreshToken = %v, %v", ok, err)
+		}
+	})
+	t.Run("retry within grace replaces successor", func(t *testing.T) {
+		mock := tokenDatabase(t)
+		purge(mock)
+		mock.ExpectExec(redeem).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(retry).WithArgs("node", digest("old")).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`UPDATE refresh_tokens SET replaced_by`).WithArgs("node", digest("old"), digest("new")).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO refresh_tokens").WithArgs("node", digest("new"), expires).WillReturnResult(sqlmock.NewResult(1, 1))
 		mock.ExpectExec("INSERT INTO node_enrollments").WithArgs("node", expires).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
@@ -154,8 +165,9 @@ func TestRotateRefreshToken(t *testing.T) {
 	})
 	t.Run("reuse revokes node", func(t *testing.T) {
 		mock := tokenDatabase(t)
-		expectNodeLock(mock, "node")
-		mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1 AND token_hash`).WillReturnResult(sqlmock.NewResult(0, 0))
+		purge(mock)
+		mock.ExpectExec(redeem).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(retry).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1$`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 2))
 		mock.ExpectCommit()
 		if ok, err := RotateRefreshToken("node", "old", "new", expires); err != nil || ok {
@@ -164,28 +176,14 @@ func TestRotateRefreshToken(t *testing.T) {
 	})
 	t.Run("storage failure rolls back", func(t *testing.T) {
 		mock := tokenDatabase(t)
-		expectNodeLock(mock, "node")
-		mock.ExpectExec("DELETE FROM refresh_tokens").WillReturnResult(sqlmock.NewResult(0, 1))
+		purge(mock)
+		mock.ExpectExec(redeem).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO refresh_tokens").WillReturnError(sql.ErrConnDone)
 		mock.ExpectRollback()
 		if ok, err := RotateRefreshToken("node", "old", "new", expires); !errors.Is(err, sql.ErrConnDone) || ok {
 			t.Fatalf("RotateRefreshToken = %v, %v", ok, err)
 		}
 	})
-}
-
-func TestMarkNodeOffline(t *testing.T) {
-	mock := tokenDatabase(t)
-	mock.ExpectExec(`UPDATE nodes SET status = 'offline' WHERE mac_address = \$1`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
-	if err := MarkNodeOffline("node"); err != nil {
-		t.Fatal(err)
-	}
-	previous := DB
-	DB = nil
-	defer func() { DB = previous }()
-	if err := MarkNodeOffline("node"); err == nil {
-		t.Fatal("expected unavailable database")
-	}
 }
 
 func TestRevokeEnrollment(t *testing.T) {
@@ -199,36 +197,16 @@ func TestRevokeEnrollment(t *testing.T) {
 	}
 }
 
-func TestConsumeRegistrationNonce(t *testing.T) {
-	previous := DB
-	DB = nil
-	t.Cleanup(func() { DB = previous })
+func TestConsumeNonce(t *testing.T) {
+	mock := tokenDatabase(t)
 	expires := time.Now().Add(time.Minute)
-	if ok, err := ConsumeRegistrationNonce("memory-nonce", expires); err != nil || !ok {
-		t.Fatalf("first use rejected: %v %v", ok, err)
-	}
-	if ok, err := ConsumeRegistrationNonce("memory-nonce", expires); err != nil || ok {
-		t.Fatalf("replay accepted: %v %v", ok, err)
-	}
-
-	connection, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	DB = connection
-	t.Cleanup(func() { _ = connection.Close() })
-	sum := sha256.Sum256([]byte("db-nonce"))
-	hash := hex.EncodeToString(sum[:])
 	for _, rows := range []int64{1, 0} {
 		mock.ExpectExec("DELETE FROM registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec("INSERT INTO registration_nonces").WithArgs(hash, expires).WillReturnResult(sqlmock.NewResult(0, rows))
-		ok, err := ConsumeRegistrationNonce("db-nonce", expires)
+		mock.ExpectExec("INSERT INTO registration_nonces").WithArgs(digest("db-nonce"), expires).WillReturnResult(sqlmock.NewResult(0, rows))
+		ok, err := consumeNonce(DB, "db-nonce", expires)
 		if err != nil || ok != (rows == 1) {
-			t.Fatalf("ConsumeRegistrationNonce = %v, %v; rows %d", ok, err, rows)
+			t.Fatalf("consumeNonce = %v, %v; rows %d", ok, err, rows)
 		}
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -247,24 +225,6 @@ func TestIsEnrolled(t *testing.T) {
 			WillReturnError(errors.New("unavailable"))
 		if _, err := IsEnrolled("node"); err == nil {
 			t.Fatal("lookup error was swallowed")
-		}
-	})
-	t.Run("memory", func(t *testing.T) {
-		previous := DB
-		DB = nil
-		t.Cleanup(func() { DB = previous })
-		exp := time.Now().Add(time.Hour)
-		if err := EnrollNode("mem-enrolled", "nonce-mem-enrolled", exp, "refresh", exp); err != nil {
-			t.Fatal(err)
-		}
-		if ok, err := IsEnrolled("mem-enrolled"); err != nil || !ok {
-			t.Fatalf("enrolled node: %v, %v", ok, err)
-		}
-		if err := RevokeEnrollment("mem-enrolled"); err != nil {
-			t.Fatal(err)
-		}
-		if ok, _ := IsEnrolled("mem-enrolled"); ok {
-			t.Fatal("revoked node still enrolled")
 		}
 	})
 }

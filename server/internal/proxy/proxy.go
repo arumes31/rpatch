@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -14,12 +15,17 @@ func IsTrusted(remoteAddr string) bool {
 	if trustedProxy == "" {
 		return false
 	}
-	// Strip port from remoteAddr if present
-	host := remoteAddr
-	if idx := strings.LastIndex(remoteAddr, ":"); idx != -1 {
-		host = remoteAddr[:idx]
+	// Strip the port if present ("[fd00::2]:5555" -> "fd00::2").
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
 	}
-	return host == trustedProxy
+	trustedProxy = strings.TrimSuffix(strings.TrimPrefix(trustedProxy, "["), "]")
+	hostIP, trustedIP := net.ParseIP(host), net.ParseIP(trustedProxy)
+	if hostIP == nil || trustedIP == nil {
+		return host == trustedProxy // not an IP (a hostname): exact match
+	}
+	return hostIP.Equal(trustedIP)
 }
 
 // Scheme returns the scheme the client used to reach the server. The

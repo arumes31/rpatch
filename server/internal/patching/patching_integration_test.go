@@ -214,6 +214,10 @@ func TestDispatchBusyAndWaitTimeout(t *testing.T) {
 	if again, err := Dispatch("n1", "reboot", "manual"); err != ErrBusy || again != id {
 		t.Fatalf("second job: %q %v", again, err)
 	}
+	// Waiting for another window's job leaves it open at the timeout.
+	if j, err := waitJob(context.Background(), id, 50*time.Millisecond, false); err != nil || j.State != "sent" {
+		t.Fatalf("foreign wait: %+v %v", j, err)
+	}
 	j, err := Wait(context.Background(), id, 50*time.Millisecond)
 	if err != nil || j.State != "failed" || !strings.Contains(j.Error, "timeout") {
 		t.Fatalf("Wait: %+v %v", j, err)
@@ -298,6 +302,52 @@ func TestSchedulerRunNow(t *testing.T) {
 	}
 	if st := s.Status(); st.NextRun == "" {
 		t.Fatalf("status without next run: %+v", st)
+	}
+}
+
+// A scheduled window that opens and closes during a queued manual window is
+// reported as missed.
+func TestQueuedWindowReportsMissedWindows(t *testing.T) {
+	testDB(t)
+	enroll(t, "n1", "host", "boot", 1) // offline: skipped
+	f := &fakeFleet{online: map[string]bool{}}
+	installFake(t, f)
+	base := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	var clock sync.Mutex
+	offset := time.Duration(0)
+	oldNow, oldNotify := now, notify
+	t.Cleanup(func() { now, notify = oldNow, oldNotify })
+	now = func() time.Time { clock.Lock(); defer clock.Unlock(); return base.Add(offset) }
+	startedAt = base.Add(-time.Hour) // restored by installFake
+	// The manual window takes 45 minutes.
+	notify = func(p webhooks.WebhookPayload) {
+		if p.Event == "window_summary" {
+			clock.Lock()
+			offset = 45 * time.Minute
+			clock.Unlock()
+		}
+		oldNotify(p)
+	}
+	id, err := db.CreateSchedule(db.Schedule{Name: "Inside", WindowStart: "12:10", WindowEnd: "12:40", Timezone: "UTC", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := moveTo("n1", id); err != nil {
+		t.Fatal(err)
+	}
+	s := &Scheduler{wake: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Start(ctx)
+	t.Cleanup(func() { cancel(); <-s.Done() })
+	if _, err := s.RunNow(0, "all hosts"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(lastNote(f, "window_missed"), `"Inside"`) {
+		if time.Now().After(deadline) {
+			t.Fatalf("missed window not reported; summary %q", lastNote(f, "window_summary"))
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

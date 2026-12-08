@@ -40,8 +40,8 @@ type ResultPayload struct {
 }
 
 const (
-	// maxResultOutput keeps a result well under the controller's 64 KiB
-	// WebSocket read limit.
+	// maxResultOutput (for Output and Error) keeps a result with 300
+	// packages well under the controller's 1 MiB WebSocket read limit.
 	maxResultOutput = 16 << 10
 	rebootDelay     = 10 * time.Second
 )
@@ -85,6 +85,7 @@ func tail(s string, n int) string {
 // holds a partial result.
 func queueResult(r ResultPayload) error {
 	r.Output = tail(r.Output, maxResultOutput)
+	r.Error = tail(r.Error, maxResultOutput)
 	if !validJobID.MatchString(r.JobID) {
 		return fmt.Errorf("invalid job ID %q", r.JobID)
 	}
@@ -331,7 +332,7 @@ func applyUpdates(ctx context.Context, pm updater.PackageManager, cmd CommandPay
 		log.Printf("Failed to save state: %v", err)
 	}
 
-	res, err := pm.ApplyUpdates(ctx, cmd.Packages)
+	res, err := pm.ApplyUpdates(ctx)
 	if err == nil && !res.Success {
 		err = errors.New("package manager reported failure")
 	}

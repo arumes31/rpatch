@@ -5,8 +5,6 @@ package updater
 
 import (
 	"context"
-	"encoding/json"
-	"os"
 	"strings"
 )
 
@@ -33,10 +31,9 @@ $SearchResult.Updates.Count
 // module is missing.
 const psWindowsUpdateVersion = "2.2.1.5"
 
-// applyUpdatesScript installs updates with PSWindowsUpdate. The package list
-// is passed as data through RPATCH_PACKAGES_JSON, never as script text, and
-// the module is only loaded if its Authenticode signature is valid and was
-// issued to the module's publisher.
+// applyUpdatesScript installs all updates with PSWindowsUpdate. The module
+// is only loaded if its Authenticode signature is valid and was issued to
+// the module's publisher.
 const applyUpdatesScript = `
 $ErrorActionPreference = 'Stop'
 if (!(Get-Module -ListAvailable -Name PSWindowsUpdate)) {
@@ -50,21 +47,11 @@ foreach ($file in @('PSWindowsUpdate.dll', 'PSWindowsUpdate.psd1')) {
 	}
 }
 Import-Module (Join-Path $module.ModuleBase 'PSWindowsUpdate.psd1')
-$pkgNames = @($env:RPATCH_PACKAGES_JSON | ConvertFrom-Json)
-if ($pkgNames.Count -gt 0 -and $pkgNames[0] -ne "") {
-	Install-WindowsUpdate -Title $pkgNames -AcceptAll -IgnoreReboot
-} else {
-	Install-WindowsUpdate -AcceptAll -IgnoreReboot
-}
+Install-WindowsUpdate -AcceptAll -IgnoreReboot
 `
 
-func (m *WindowsManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	pkgBytes, _ := json.Marshal(packages)
+func (m *WindowsManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
 	cmd := execCommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", applyUpdatesScript)
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
-	}
-	cmd.Env = append(cmd.Env, "RPATCH_PACKAGES_JSON="+string(pkgBytes))
 	out, err := cmd.CombinedOutput()
 	return UpdateResult{Success: err == nil, Output: string(out), Error: err}, err
 }

@@ -147,8 +147,7 @@ func ImportConfig(c Config) (int, error) {
 		n, _ := res.RowsAffected()
 		hosts += int(n)
 	}
-	cs := c.Containers
-	cs.Normalize() // a version 1 file has cleanup instead of keep_images
+	cs := c.Containers // normalized by the caller's validation
 	if _, err := tx.Exec(`UPDATE settings SET container_keep_images = $1, container_include_stopped = $2, container_revive_stopped = $3,
 		container_label_enable = $4, container_stop_timeout = $5, daily_check = $6, daily_check_time = $7::time WHERE id = 1`,
 		cs.KeepImages, cs.IncludeStopped, cs.ReviveStopped, cs.LabelEnable, cs.StopTimeout, c.DailyCheck.Enabled, c.DailyCheck.Time); err != nil {

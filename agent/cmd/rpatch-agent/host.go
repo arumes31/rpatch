@@ -237,7 +237,7 @@ type jobProgress struct {
 
 const (
 	// progressChunk keeps a progress message well under the controller's
-	// 64 KiB WebSocket read limit, also when JSON escaping grows it.
+	// 1 MiB WebSocket read limit, also when JSON escaping grows it.
 	progressChunk = 8 << 10
 	// maxProgressBuffer bounds what waits while the controller is away.
 	maxProgressBuffer = 1 << 20

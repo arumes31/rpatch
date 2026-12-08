@@ -75,29 +75,12 @@ func HandleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, err := getNode(id); errors.Is(err, sql.ErrNoRows) {
-		http.NotFound(w, r)
-		return
-	} else if err != nil {
-		log.Printf("Reading node failed: %v", err)
-		http.Error(w, "Failed to delete the host", http.StatusInternalServerError)
-		return
-	}
-	// Checked before the enrollment is revoked, so a busy host keeps working.
-	if open, err := openJob(id); err != nil || open != "" {
-		if err != nil {
-			log.Printf("Reading open jobs failed: %v", err)
-			http.Error(w, "Failed to delete the host", http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "the host has a running job", "job_id": open})
-		return
-	}
-	// deleteNode re-checks for a job and revokes the enrollment atomically;
-	// only a host that is gone is disconnected.
+	// deleteNode checks for an open job and revokes the enrollment
+	// atomically, so a busy host keeps working; only a host that is gone is
+	// disconnected.
 	switch err := deleteNode(id); {
 	case errors.Is(err, db.ErrNodeBusy):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "the host has a running job"})
+		http.Error(w, "The host has a running job", http.StatusConflict)
 	case errors.Is(err, sql.ErrNoRows):
 		http.NotFound(w, r)
 	case err != nil:

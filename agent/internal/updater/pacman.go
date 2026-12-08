@@ -29,19 +29,17 @@ func (m *PacmanManager) CheckUpdates(ctx context.Context) (UpdateResult, error) 
 	cmd.Stderr = &out
 
 	err = cmd.Run()
-	if err != nil {
+	// pacman -Qu exits 1 when nothing is outdated.
+	nothingOutdated := cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 1 && strings.TrimSpace(out.String()) == ""
+	if err != nil && !nothingOutdated {
 		return UpdateResult{Success: false, Output: out.String(), Error: err}, err
 	}
 	return UpdateResult{Success: true, Output: out.String(), Error: nil}, nil
 }
 
-func (m *PacmanManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	args := []string{"-Su", "--noconfirm"}
-	if len(packages) > 0 {
-		args = append([]string{"-S", "--noconfirm"}, packages...)
-	}
-
-	cmd := execCommandContext(ctx, "pacman", args...)
+func (m *PacmanManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
+	// -Syu, not -Su: a partial upgrade against stale databases is unsupported on Arch.
+	cmd := execCommandContext(ctx, "pacman", "-Syu", "--noconfirm")
 
 	var out bytes.Buffer
 	cmd.Stdout = &out

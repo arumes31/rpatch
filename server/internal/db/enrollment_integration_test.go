@@ -63,20 +63,13 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if n := countTokens(); n != 1 {
 		t.Fatalf("%d refresh tokens after enrollment, want 1", n)
 	}
-	var status string
-	if err := conn.QueryRow(`SELECT status FROM nodes WHERE mac_address = $1`, mac).Scan(&status); err != nil || status != "enrolled" {
-		t.Fatalf("placeholder node status %q err=%v", status, err)
-	}
-	// The first heartbeat replaces the placeholder; going offline keeps it.
+	// The first heartbeat replaces the placeholder.
 	if _, err := UpdateHeartbeat(mac, "host-1", "linux", "6.1", "6.1.0", "boot", "v1", false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := MarkNodeOffline(mac); err != nil {
-		t.Fatal(err)
-	}
 	var hostname string
-	if err := conn.QueryRow(`SELECT hostname, status FROM nodes WHERE mac_address = $1`, mac).Scan(&hostname, &status); err != nil || hostname != "host-1" || status != "offline" {
-		t.Fatalf("node after disconnect: hostname=%q status=%q err=%v", hostname, status, err)
+	if err := conn.QueryRow(`SELECT hostname FROM nodes WHERE mac_address = $1`, mac).Scan(&hostname); err != nil || hostname != "host-1" {
+		t.Fatalf("node after heartbeat: hostname=%q err=%v", hostname, err)
 	}
 	// Normalize the winner's token for the rest of the test.
 	if _, err := conn.Exec(`UPDATE refresh_tokens SET token_hash = $2 WHERE mac_address = $1`, mac, hashToken("token-1")); err != nil {
@@ -97,8 +90,9 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Concurrent redemptions of one token: exactly one rotates, the others
-	// detect reuse, and no replacement survives the revocation.
+	// Concurrent redemptions of one token within the grace period (an agent
+	// retrying after a lost response): each gets a pair that replaces the
+	// previous successor, so exactly one unredeemed token is left.
 	results := make(chan bool, workers)
 	for i := range workers {
 		wg.Add(1)
@@ -119,8 +113,20 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 			rotated++
 		}
 	}
-	if rotated != 1 {
-		t.Fatalf("%d concurrent rotations succeeded, want 1", rotated)
+	if rotated != workers {
+		t.Fatalf("%d of %d retries within the grace period succeeded", rotated, workers)
+	}
+	var live int
+	if err := conn.QueryRow(`SELECT count(*) FROM refresh_tokens WHERE mac_address = $1 AND rotated_at IS NULL`, mac).Scan(&live); err != nil || live != 1 {
+		t.Fatalf("%d unredeemed tokens after retries, want 1 (%v)", live, err)
+	}
+
+	// Reuse after the grace period is theft: every token of the node is revoked.
+	if _, err := conn.Exec(`UPDATE refresh_tokens SET rotated_at = CURRENT_TIMESTAMP - interval '3 minutes' WHERE mac_address = $1 AND rotated_at IS NOT NULL`, mac); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := RotateRefreshToken(mac, "token-1", "late", expires); err != nil || ok {
+		t.Fatalf("reuse after the grace period = %v, %v", ok, err)
 	}
 	if n := countTokens(); n != 0 {
 		t.Fatalf("%d refresh tokens survived reuse revocation", n)
@@ -138,7 +144,15 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if ok, err := RotateRefreshToken(mac, "token-2", "token-3", expires); err != nil || !ok {
 		t.Fatalf("rotation after re-enrollment = %v, %v", ok, err)
 	}
-	if n := countTokens(); n != 1 {
-		t.Fatalf("%d refresh tokens after rotation, want 1", n)
+	// The redeemed token-2 is kept for the grace period.
+	if n := countTokens(); n != 2 {
+		t.Fatalf("%d refresh tokens after rotation, want 2", n)
+	}
+	// A lost response: the agent retries with token-2 and gets a fresh pair.
+	if ok, err := RotateRefreshToken(mac, "token-2", "token-4", expires); err != nil || !ok {
+		t.Fatalf("retry within the grace period = %v, %v", ok, err)
+	}
+	if ok, err := RotateRefreshToken(mac, "token-3", "token-5", expires); err != nil || ok {
+		t.Fatalf("replaced successor still valid = %v, %v", ok, err)
 	}
 }

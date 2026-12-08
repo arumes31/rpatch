@@ -212,6 +212,12 @@ func failJob(id, reason string) {
 // marked failed. It is woken when a result is recorded and re-reads the job
 // every waitPoll as a safety net.
 func Wait(ctx context.Context, id string, timeout time.Duration) (db.Job, error) {
+	return waitJob(ctx, id, timeout, true)
+}
+
+// waitJob is Wait; failOnTimeout false leaves a job still open at the
+// timeout as it is (another window's job, which ExpireJobs ends).
+func waitJob(ctx context.Context, id string, timeout time.Duration, failOnTimeout bool) (db.Job, error) {
 	deadline := now().Add(timeout)
 	logged := false
 	for {
@@ -229,6 +235,9 @@ func Wait(ctx context.Context, id string, timeout time.Duration) (db.Job, error)
 		left := deadline.Sub(now())
 		if left < 0 {
 			stop()
+			if !failOnTimeout {
+				return j, nil
+			}
 			failJob(id, "timeout: no result within "+timeout.String())
 			j, _ = db.GetJob(id)
 			return j, nil
@@ -550,15 +559,8 @@ func (s *Scheduler) Status() Status {
 	if err != nil {
 		return st
 	}
-	used := map[int]bool{}
-	if nodes, err := db.ListNodes(); err == nil {
-		for _, n := range nodes {
-			used[n.ScheduleID] = true
-			if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
-				used[*n.ContainerScheduleID] = true
-			}
-		}
-	}
+	nodes, _ := db.ListNodes()
+	used := schedulesInUse(nodes)
 	var first time.Time
 	for _, sch := range schedules {
 		if !sch.Enabled || !used[sch.ID] {
@@ -632,11 +634,15 @@ func (s *Scheduler) nextQueued() (QueuedWindow, bool) {
 // Start runs the scheduler until ctx ends; Done closes when it stopped.
 func (s *Scheduler) Start(ctx context.Context) {
 	s.done = make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { wg.Wait(); close(s.done) }()
+	// Expiry runs on its own: a window waiting for a foreign job must not stop
+	// that job from expiring.
 	go func() {
-		defer close(s.done)
+		defer wg.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var lastPurge, lastConditions time.Time
 		for {
 			expired, err := db.ExpireJobs()
 			if err != nil {
@@ -646,6 +652,19 @@ func (s *Scheduler) Start(ctx context.Context) {
 				jobDone(j.ID)
 				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname), JobID: j.ID, NodeMac: j.NodeID})
 			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		var lastPurge, lastConditions time.Time
+		for {
 			if now().Sub(lastPurge) > time.Hour {
 				lastPurge = now()
 				if n, err := db.PurgeJobs(jobRetentionDays); err != nil {
@@ -657,14 +676,16 @@ func (s *Scheduler) Start(ctx context.Context) {
 					log.Printf("Purging the audit log failed: %v", err)
 				}
 			}
-			if now().Sub(lastConditions) >= conditionInterval {
+			if conditionsDue(lastConditions) {
 				lastConditions = now()
 				checkConditions()
 			}
 			s.dailyCheck(ctx)
 			// Queued manual windows run when no window runs any more.
 			if q, ok := s.nextQueued(); ok && ctx.Err() == nil {
+				started := now()
 				s.run(ctx, true, q.ScheduleID, "")
+				s.reportOpenedAndClosed(started, now())
 				continue
 			}
 			select {
@@ -760,6 +781,18 @@ func ringReason(pred db.Schedule, date string) string {
 	return ""
 }
 
+// schedulesInUse returns the IDs of the schedules that have hosts.
+func schedulesInUse(nodes []db.Node) map[int]bool {
+	used := map[int]bool{}
+	for _, n := range nodes {
+		used[n.ScheduleID] = true
+		if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
+			used[*n.ContainerScheduleID] = true
+		}
+	}
+	return used
+}
+
 // reportOpenedAndClosed sends window_missed for windows that opened and
 // closed while another window ran from 'from' to 'to'. Windows still open
 // are picked up by the next tick.
@@ -772,13 +805,7 @@ func (s *Scheduler) reportOpenedAndClosed(from, to time.Time) {
 	if err != nil {
 		return
 	}
-	used := map[int]bool{}
-	for _, n := range nodes {
-		used[n.ScheduleID] = true
-		if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
-			used[*n.ContainerScheduleID] = true
-		}
-	}
+	used := schedulesInUse(nodes)
 	for _, sch := range schedules {
 		if !sch.Enabled || !used[sch.ID] {
 			continue
@@ -919,7 +946,9 @@ func waitForJob(ctx context.Context, n db.Node, action string, timeout time.Dura
 			return Wait(ctx, id, timeout)
 		}
 		log.Printf("Window: %s is busy with job %s; waiting before %s", n.Hostname, id, action)
-		if _, err := Wait(ctx, id, timeout); err != nil {
+		// The foreign job may be a container update: wait as long as
+		// ExpireJobs gives one, and never fail it here.
+		if _, err := waitJob(ctx, id, containerTimeout+5*time.Minute, false); err != nil {
 			return db.Job{}, err
 		}
 		id, err = Dispatch(n.ID, action, "schedule")

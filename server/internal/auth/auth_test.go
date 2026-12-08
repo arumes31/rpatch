@@ -56,7 +56,7 @@ func TestValidateRegistration(t *testing.T) {
 		t.Error("Empty nonce should fail validation")
 	}
 
-	oldTime := time.Now().Add(-20 * time.Minute).Format(time.RFC3339)
+	oldTime := time.Now().Add(-6 * time.Minute).Format(time.RFC3339)
 	oldSig := GenerateRegistrationSignature("test", oldTime, "nonce")
 	if ValidateRegistration("test", oldTime, "nonce", oldSig) {
 		t.Error("Expired timestamp should fail validation")
@@ -136,7 +136,7 @@ func TestTokenTypesAreEnforced(t *testing.T) {
 	}
 }
 
-func TestLegacyUntypedTokens(t *testing.T) {
+func TestUntypedTokensAreRejected(t *testing.T) {
 	legacy, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub": "node", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
 	}).SignedString(jwtSecret)
@@ -146,8 +146,8 @@ func TestLegacyUntypedTokens(t *testing.T) {
 	if _, err := ValidateAccessToken(legacy); err == nil {
 		t.Fatal("untyped token accepted as access token")
 	}
-	if _, err := ValidateRefreshToken(legacy); err != nil {
-		t.Fatalf("legacy refresh token rejected: %v", err)
+	if _, err := ValidateRefreshToken(legacy); err == nil {
+		t.Fatal("untyped token accepted as refresh token")
 	}
 }
 

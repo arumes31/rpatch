@@ -206,13 +206,13 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 	}
 	// Two statements, so the node row is not held while job rows are locked:
 	// RecordResult locks the job row before the node row.
-	if _, err := DB.Exec(`INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, status, last_heartbeat, metrics, clock_skew)
-			SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::varchar, $8::boolean, 'online', CURRENT_TIMESTAMP, $9::jsonb, $10::int
+	if _, err := DB.Exec(`INSERT INTO nodes (mac_address, hostname, os_name, os_version, kernel_version, boot_id, agent_version, reboot_required, last_heartbeat, metrics, clock_skew)
+			SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::varchar, $8::boolean, CURRENT_TIMESTAMP, $9::jsonb, $10::int
 			WHERE EXISTS (SELECT 1 FROM node_enrollments WHERE mac_address = $1::varchar FOR KEY SHARE)
 			ON CONFLICT (mac_address) DO UPDATE SET hostname = EXCLUDED.hostname, os_name = EXCLUDED.os_name,
 				os_version = EXCLUDED.os_version, kernel_version = EXCLUDED.kernel_version, boot_id = EXCLUDED.boot_id,
 				agent_version = EXCLUDED.agent_version, reboot_required = EXCLUDED.reboot_required,
-				status = 'online', last_heartbeat = CURRENT_TIMESTAMP, clock_skew = EXCLUDED.clock_skew,
+				last_heartbeat = CURRENT_TIMESTAMP, clock_skew = EXCLUDED.clock_skew,
 				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END`,
 		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m, clockSkew); err != nil {
 		return nil, err

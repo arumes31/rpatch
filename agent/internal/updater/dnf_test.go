@@ -32,7 +32,7 @@ func TestDnfManagerFull(t *testing.T) {
 		execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
 			return getMockCommand(ctx, name, arg...)
 		}
-		if _, err := m.ApplyUpdates(ctx, nil); err != nil {
+		if _, err := m.ApplyUpdates(ctx); err != nil {
 			t.Errorf("ApplyUpdates failed: %v", err)
 		}
 	})
