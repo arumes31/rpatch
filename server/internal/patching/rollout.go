@@ -15,8 +15,9 @@ import (
 // (set from the build; the agents are built from the same commit).
 var AgentVersion = "dev"
 
-// agentWait is how long a node may take to come back with the new version.
-var agentWait = 3 * time.Minute
+// agentWait is how long a node may take to come back with the new version;
+// longer than the agent's 5-minute download timeout.
+var agentWait = 6 * time.Minute
 
 // RolloutStatus describes the running or last agent update.
 type RolloutStatus struct {

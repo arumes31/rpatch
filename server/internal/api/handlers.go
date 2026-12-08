@@ -124,10 +124,7 @@ func HandleSetupToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func HandleSetup(w http.ResponseWriter, r *http.Request) {
-	group := r.URL.Query().Get("group")
-	if group == "" {
-		group = "default"
-	}
+	group := groupParam(r)
 	if !isValidGroupName(group) {
 		http.Error(w, "Invalid group name", http.StatusBadRequest)
 		return
@@ -299,7 +296,7 @@ if [ -f /etc/init.d/rpatch-agent ]; then
   rm -f /etc/init.d/rpatch-agent
 fi
 rm -rf /etc/rpatch /var/lib/rpatch
-rm -f /usr/local/bin/rpatch-agent /var/log/rpatch-agent.log
+rm -f /usr/local/bin/rpatch-agent /usr/local/bin/rpatch-agent.bak /var/log/rpatch-agent.log
 if [ -f /etc/apt/apt.conf.d/99rpatch-no-unattended ]; then
   rm -f /etc/apt/apt.conf.d/99rpatch-no-unattended
   echo "unattended-upgrades config restored; re-enable its timer with: systemctl enable --now apt-daily-upgrade.timer"
@@ -338,6 +335,8 @@ func HandleAgentDownload(w http.ResponseWriter, r *http.Request) {
 	if dir == "" {
 		dir = "/app/agents"
 	}
+	// The ~10 MB binary takes longer than the server's WriteTimeout on slow links.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeFileFS(w, r, os.DirFS(dir), name)
 }

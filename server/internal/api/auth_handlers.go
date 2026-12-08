@@ -53,17 +53,12 @@ func HandleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Also rejects timestamps more than 5 minutes off, against replays.
 	if !auth.ValidateRegistration(req.Group, req.Timestamp, req.Nonce, req.Signature) {
 		http.Error(w, "Invalid registration signature", http.StatusUnauthorized)
 		return
 	}
-
-	// Verify timestamp freshness to prevent replay attacks
-	t, err := time.Parse(time.RFC3339, req.Timestamp)
-	if err != nil || time.Since(t) > 5*time.Minute || time.Until(t) > 5*time.Minute {
-		http.Error(w, "Stale or invalid timestamp", http.StatusUnauthorized)
-		return
-	}
+	t, _ := time.Parse(time.RFC3339, req.Timestamp) // valid: checked above
 
 	pair, err := auth.GenerateTokenPair(req.MAC)
 	if err != nil {
@@ -130,10 +125,11 @@ func HandleAgentRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Token rotation: the old token is redeemed at most once. A correctly
-	// signed, unexpired refresh token that is no longer stored has already
-	// been rotated, so it is treated as theft and every refresh token of the
-	// node is revoked, including replacements issued by concurrent requests.
+	// Token rotation: the old token is redeemed once, plus retries within a
+	// 2-minute grace period (see RotateRefreshToken). A correctly signed,
+	// unexpired refresh token that is no longer valid is treated as theft and
+	// every refresh token of the node is revoked, including replacements
+	// issued by concurrent requests.
 	expiresAt := time.Now().Add(auth.RefreshTokenDuration)
 	rotated, err := db.RotateRefreshToken(req.MAC, req.RefreshToken, pair.RefreshToken, expiresAt)
 	if err != nil {
@@ -175,6 +171,7 @@ func HandleRevokeEnrollment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
+	setAuditDetail(r, req.MAC)
 
 	if err := db.RevokeEnrollment(req.MAC); err != nil {
 		log.Printf("Failed to revoke enrollment: %v", err)
@@ -183,10 +180,6 @@ func HandleRevokeEnrollment(w http.ResponseWriter, r *http.Request) {
 	}
 	// The access token of a connected node is still valid; drop its live
 	// session too. Reconnects are refused because the enrollment is gone.
-	if fleet.Registry.Disconnect(req.MAC) {
-		if err := db.MarkNodeOffline(req.MAC); err != nil {
-			log.Printf("Failed to mark revoked node offline: %v", err)
-		}
-	}
+	fleet.Registry.Disconnect(req.MAC)
 	w.WriteHeader(http.StatusNoContent)
 }

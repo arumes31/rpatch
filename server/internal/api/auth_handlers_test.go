@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,22 +49,26 @@ func signedLogin(mac string, timestamp string) LoginRequest {
 }
 
 func TestHandleAgentLogin_Success(t *testing.T) {
-	// Enrollment claims are kept in memory without a database, so use a node
-	// ID that is unique per run.
-	loginReq := signedLogin(fmt.Sprintf("login-success-%d", time.Now().UnixNano()), time.Now().Format(time.RFC3339))
-	body, _ := json.Marshal(loginReq)
-
-	req, _ := http.NewRequest("POST", "/api/v1/auth/login", bytes.NewBuffer(body))
-	rr := httptest.NewRecorder()
-
-	// We don't have a real DB in this unit test, but db.DB is nil,
-	// and our StoreRefreshToken handles nil DB gracefully by returning nil error.
-	HandleAgentLogin(rr, req)
-
-	if status := rr.Code; status != http.StatusOK {
-		t.Errorf("handler returned wrong status code: got %v want %v", status, http.StatusOK)
+	login := signedLogin("node", time.Now().Format(time.RFC3339))
+	body, _ := json.Marshal(login)
+	mock := apiDatabase(t)
+	enroll := func(nonceRows int64) {
+		expectNodeLock(mock, "node")
+		mock.ExpectQuery("SELECT EXISTS").WithArgs("node").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectExec("DELETE FROM registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("INSERT INTO registration_nonces").WillReturnResult(sqlmock.NewResult(0, nonceRows))
 	}
+	enroll(1)
+	mock.ExpectExec("INSERT INTO node_enrollments").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO nodes").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO refresh_tokens").WithArgs("node", sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
 
+	rr := httptest.NewRecorder()
+	HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
 	var pair auth.TokenPair
 	if err := json.Unmarshal(rr.Body.Bytes(), &pair); err != nil {
 		t.Fatalf("Failed to unmarshal response: %v", err)
@@ -74,21 +77,13 @@ func TestHandleAgentLogin_Success(t *testing.T) {
 		t.Error("Returned tokens should not be empty")
 	}
 
-	// The same signed registration cannot be redeemed twice; the node is
-	// already claimed by the first redemption.
+	// A redeemed registration nonce cannot mint tokens again.
+	enroll(0)
+	mock.ExpectRollback()
 	replay := httptest.NewRecorder()
 	HandleAgentLogin(replay, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body)))
-	if replay.Code != http.StatusConflict || strings.Contains(replay.Body.String(), "access_token") {
-		t.Fatalf("replayed registration: status=%d body=%s", replay.Code, replay.Body.String())
-	}
-
-	// A replayed signature cannot mint tokens for a different node ID either.
-	loginReq.MAC += "-other"
-	other, _ := json.Marshal(loginReq)
-	replay = httptest.NewRecorder()
-	HandleAgentLogin(replay, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(other)))
 	if replay.Code != http.StatusUnauthorized || !strings.Contains(replay.Body.String(), "already used") {
-		t.Fatalf("replayed registration for another node: status=%d body=%s", replay.Code, replay.Body.String())
+		t.Fatalf("replayed registration: status=%d body=%s", replay.Code, replay.Body.String())
 	}
 }
 
@@ -110,29 +105,6 @@ func TestHandleAgentLoginRejectsEnrolledNode(t *testing.T) {
 	HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
 	if rr.Code != http.StatusConflict || strings.Contains(rr.Body.String(), "access_token") {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
-	}
-}
-
-func TestHandleAgentLoginRejectsTakeoverWithoutDatabase(t *testing.T) {
-	mac := fmt.Sprintf("memory-takeover-%d", time.Now().UnixNano())
-	first, err := json.Marshal(signedLogin(mac, time.Now().Format(time.RFC3339)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rr := httptest.NewRecorder()
-	HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(first)))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("first enrollment: status=%d body=%s", rr.Code, rr.Body.String())
-	}
-	// A different, fresh registration grant cannot claim the same node.
-	second, err := json.Marshal(signedLogin(mac, time.Now().Format(time.RFC3339)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rr = httptest.NewRecorder()
-	HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(second)))
-	if rr.Code != http.StatusConflict || strings.Contains(rr.Body.String(), "access_token") {
-		t.Fatalf("takeover: status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
 
@@ -253,7 +225,7 @@ func TestHandleAgentLoginRejectsStaleSignedRequest(t *testing.T) {
 	}
 	rr := httptest.NewRecorder()
 	HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
-	if rr.Code != http.StatusUnauthorized || !strings.Contains(rr.Body.String(), "Stale") {
+	if rr.Code != http.StatusUnauthorized || !strings.Contains(rr.Body.String(), "Invalid registration signature") {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
@@ -317,14 +289,16 @@ func TestHandleAgentRefreshRotation(t *testing.T) {
 			digest := hex.EncodeToString(hash[:])
 			if !tc.invalid && !tc.mismatch && !tc.access {
 				expectNodeLock(mock, "node")
-				consume := mock.ExpectExec("DELETE FROM refresh_tokens WHERE mac_address = \\$1 AND token_hash = \\$2").WithArgs("node", digest)
+				mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1\s+AND \(expires_at`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 0))
+				consume := mock.ExpectExec("UPDATE refresh_tokens SET rotated_at").WithArgs("node", digest, sqlmock.AnyArg())
 				switch {
 				case tc.consumeError:
 					consume.WillReturnError(errors.New("unavailable"))
 					mock.ExpectRollback()
 				case tc.reused:
 					consume.WillReturnResult(sqlmock.NewResult(0, 0))
-					mock.ExpectExec("DELETE FROM refresh_tokens WHERE mac_address = \\$1").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 2))
+					mock.ExpectExec("DELETE FROM refresh_tokens s USING").WithArgs("node", digest).WillReturnResult(sqlmock.NewResult(0, 0))
+					mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1$`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 2))
 					mock.ExpectCommit()
 				default:
 					consume.WillReturnResult(sqlmock.NewResult(0, 1))

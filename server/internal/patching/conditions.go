@@ -14,6 +14,16 @@ import (
 // conditionInterval is how often the host conditions are checked.
 const conditionInterval = 10 * time.Minute
 
+// conditionStartDelay skips the checks after a start until the agents have
+// reconnected; otherwise every host would be reported offline, then resolved.
+const conditionStartDelay = 5 * time.Minute
+
+// conditionsDue reports whether the conditions, last checked at last, are
+// checked now.
+func conditionsDue(last time.Time) bool {
+	return now().Sub(startedAt) >= conditionStartDelay && now().Sub(last) >= conditionInterval
+}
+
 // reminderInterval repeats the notice of a condition that lasts.
 const reminderInterval = 24 * time.Hour
 
@@ -59,7 +69,7 @@ func evaluate(nodes []db.Node, online func(string) bool, rules map[string]db.Eve
 			add("enrollment_expiring", "the enrollment expires on "+n.EnrollmentExpires.UTC().Format("2006-01-02")+"; reinstall the agent", 0)
 		}
 		// As the agent rollout: a server without a release version has nothing to compare.
-		if d, ok := on("agent_outdated"); ok && AgentVersion != "" && AgentVersion != "dev" && n.AgentVersion != AgentVersion {
+		if d, ok := on("agent_outdated"); ok && AgentVersion != "" && AgentVersion != "dev" && n.AgentVersion != "" && n.AgentVersion != AgentVersion {
 			add("agent_outdated", fmt.Sprintf("agent %s differs from the server's %s for more than %d days", n.AgentVersion, AgentVersion, d), days(d))
 		}
 		if m, ok := on("clock_skew"); ok && n.ClockSkew != nil && max(*n.ClockSkew, -*n.ClockSkew) > m*60 {

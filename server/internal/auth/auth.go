@@ -62,7 +62,7 @@ func SetTestSecrets() {
 
 // GenerateRegistrationSignature signs the registration material. The nonce is
 // generated server-side per setup script and can only be redeemed once (see
-// db.ConsumeRegistrationNonce), so a leaked script cannot be replayed to mint
+// db.EnrollNode), so a leaked script cannot be replayed to mint
 // tokens for arbitrary node IDs.
 func GenerateRegistrationSignature(group, timestamp, nonce string) string {
 	h := hmac.New(sha256.New, registrationSecret)
@@ -180,17 +180,14 @@ func ValidateAccessToken(tokenStr string) (*jwt.MapClaims, error) {
 	return claims, nil
 }
 
-// ValidateRefreshToken validates an agent refresh token. Tokens issued before
-// the typ/aud claims were introduced carry neither claim; they are still
-// accepted here because refresh tokens are additionally checked against the
-// hashed copy stored in the database, which only ever holds refresh tokens.
+// ValidateRefreshToken validates an agent refresh token: signature, expiry,
+// audience and token type.
 func ValidateRefreshToken(tokenStr string) (*jwt.MapClaims, error) {
 	claims, err := ValidateToken(tokenStr)
 	if err != nil {
 		return nil, err
 	}
-	typ, hasType := (*claims)["typ"]
-	if hasType && (typ != TokenTypeRefresh || !hasAudience(*claims)) {
+	if (*claims)["typ"] != TokenTypeRefresh || !hasAudience(*claims) {
 		return nil, errors.New("not a refresh token")
 	}
 	return claims, nil
@@ -209,10 +206,12 @@ func hasAudience(claims jwt.MapClaims) bool {
 	return false
 }
 
+// ValidateRegistration checks the signature and that the timestamp is within
+// 5 minutes of now, which limits replays.
 func ValidateRegistration(group, timestamp, nonce, signature string) bool {
 	// Always perform both checks to avoid timing leaks
 	t, err := time.Parse(time.RFC3339, timestamp)
-	timestampValid := err == nil && time.Since(t) <= 10*time.Minute && time.Until(t) <= 5*time.Minute
+	timestampValid := err == nil && time.Since(t) <= 5*time.Minute && time.Until(t) <= 5*time.Minute
 
 	expected := GenerateRegistrationSignature(group, timestamp, nonce)
 	signatureValid := hmac.Equal([]byte(signature), []byte(expected))
@@ -222,8 +221,7 @@ func ValidateRegistration(group, timestamp, nonce, signature string) bool {
 
 const (
 	// AdminAudience and TokenTypeAdmin mark browser sessions of the admin UI.
-	// The explicit typ makes ValidateRefreshToken reject them (it only accepts
-	// tokens without typ for legacy refresh tokens).
+	// The explicit typ makes ValidateRefreshToken reject them.
 	AdminAudience        = "rpatch-admin"
 	TokenTypeAdmin       = "admin"
 	AdminSessionDuration = 12 * time.Hour

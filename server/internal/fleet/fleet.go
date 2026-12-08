@@ -80,6 +80,10 @@ func (am *AgentManager) send(mac, msgType string, payload interface{}) error {
 	if !ok {
 		return models.ErrAgentOffline
 	}
+	// The fleet-wide lock is held: a stalled agent must not block the others.
+	if err := conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
 	return conn.WriteJSON(struct {
 		Type    string      `json:"type"`
 		Payload interface{} `json:"payload"`

@@ -37,7 +37,6 @@ var (
 	setContainerExcluded = db.SetContainerExcluded
 	dispatchContainer    = patching.DispatchContainer
 	getNode              = db.GetNode
-	openJob              = db.OpenJob
 	disconnectNode       = fleet.Registry.Disconnect
 	deleteNode           = db.DeleteNode
 )
@@ -214,7 +213,7 @@ func writeDispatch(w http.ResponseWriter, id string, err error) {
 	case errors.Is(err, patching.ErrNoDocker), errors.Is(err, patching.ErrUnknownContainer):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, patching.ErrBusy):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "node already has a running job", "job_id": id})
+		http.Error(w, "Node already has a running job", http.StatusConflict)
 	case errors.Is(err, sql.ErrNoRows):
 		http.Error(w, "Unknown node", http.StatusNotFound)
 	case err != nil:

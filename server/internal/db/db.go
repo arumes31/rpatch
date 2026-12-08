@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sync"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -77,16 +76,6 @@ func runMigrations(dbURL string) error {
 	return nil
 }
 
-// MarkNodeOffline sets a node's status to offline without touching the
-// details reported by its last heartbeat.
-func MarkNodeOffline(mac string) error {
-	if DB == nil {
-		return errors.New("database not initialized")
-	}
-	_, err := DB.Exec("UPDATE nodes SET status = 'offline' WHERE mac_address = $1", mac)
-	return err
-}
-
 func hashToken(token string) string {
 	h := sha256.New()
 	h.Write([]byte(token))
@@ -116,6 +105,9 @@ func lockNode(tx *sql.Tx, mac string) error {
 
 // withNodeLock runs fn in a transaction holding the node's advisory lock.
 func withNodeLock(mac string, fn func(tx *sql.Tx) error) (err error) {
+	if DB == nil {
+		return errNoDB
+	}
 	tx, err := DB.Begin()
 	if err != nil {
 		return err
@@ -134,39 +126,11 @@ func withNodeLock(mac string, fn func(tx *sql.Tx) error) (err error) {
 	return tx.Commit()
 }
 
-var (
-	memEnrollmentsMu sync.Mutex
-	memEnrollments   = map[string]time.Time{}
-)
-
 // EnrollNode claims mac for a new enrollment, redeems the registration nonce
 // and stores the node's first refresh token as one atomic step. The claim is
 // a stable ownership record that outlives refresh token rotation: it is only
-// released when it expires or an operator revokes it. Without a database the
-// claims are tracked in memory.
+// released when it expires or an operator revokes it.
 func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string, expiresAt time.Time) error {
-	if DB == nil {
-		memEnrollmentsMu.Lock()
-		defer memEnrollmentsMu.Unlock()
-		now := time.Now()
-		for k, exp := range memEnrollments {
-			if !now.Before(exp) {
-				delete(memEnrollments, k)
-			}
-		}
-		if _, ok := memEnrollments[mac]; ok {
-			return ErrAlreadyEnrolled
-		}
-		fresh, err := ConsumeRegistrationNonce(nonce, nonceExpiresAt)
-		if err != nil {
-			return err
-		}
-		if !fresh {
-			return ErrNonceUsed
-		}
-		memEnrollments[mac] = expiresAt
-		return nil
-	}
 	return withNodeLock(mac, func(tx *sql.Tx) error {
 		var enrolled bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM node_enrollments WHERE mac_address = $1 AND expires_at > CURRENT_TIMESTAMP)", mac).Scan(&enrolled); err != nil {
@@ -188,7 +152,7 @@ func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string
 		}
 		// refresh_tokens references nodes; the first heartbeat fills in the
 		// placeholder hostname and the node details.
-		if _, err := tx.Exec(`INSERT INTO nodes (hostname, mac_address, status) VALUES ($1, $1, 'enrolled')
+		if _, err := tx.Exec(`INSERT INTO nodes (hostname, mac_address) VALUES ($1, $1)
 			ON CONFLICT (mac_address) DO NOTHING`, mac); err != nil {
 			return err
 		}
@@ -197,30 +161,51 @@ func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string
 	})
 }
 
-// RotateRefreshToken redeems oldToken and stores newToken in its place. It
-// reports false if oldToken was not stored: a correctly signed token that is
-// no longer stored has already been rotated, so every refresh token of the
-// node is revoked. Rotation and revocation hold the node lock, so a
-// replacement issued by a concurrent request cannot survive the revocation.
+// RotateRefreshToken redeems oldToken and stores newToken in its place. A
+// redeemed token stays redeemable for 2 minutes, while its successor is
+// unused: an agent that lost the response, or could not save the new pair,
+// retries with the old token and gets a fresh pair that replaces the
+// successor. Otherwise it reports false: a correctly signed token that is no
+// longer valid has already been rotated, so every refresh token of the node
+// is revoked. Rotation and revocation hold the node lock, so a replacement
+// issued by a concurrent request cannot survive the revocation.
 func RotateRefreshToken(mac, oldToken, newToken string, expiresAt time.Time) (bool, error) {
-	if DB == nil {
-		return false, errors.New("database not initialized")
+	affected := func(res sql.Result, err error) (int64, error) {
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
 	}
+	oldHash, newHash := hashToken(oldToken), hashToken(newToken)
 	var rotated bool
 	err := withNodeLock(mac, func(tx *sql.Tx) error {
-		res, err := tx.Exec("DELETE FROM refresh_tokens WHERE mac_address = $1 AND token_hash = $2 AND expires_at > CURRENT_TIMESTAMP", mac, hashToken(oldToken))
-		if err != nil {
+		// Expired tokens and redeemed tokens past the grace period are useless.
+		if _, err := tx.Exec(`DELETE FROM refresh_tokens WHERE mac_address = $1
+			AND (expires_at <= CURRENT_TIMESTAMP OR rotated_at <= CURRENT_TIMESTAMP - interval '2 minutes')`, mac); err != nil {
 			return err
 		}
-		n, err := res.RowsAffected()
+		n, err := affected(tx.Exec(`UPDATE refresh_tokens SET rotated_at = CURRENT_TIMESTAMP, replaced_by = $3
+			WHERE mac_address = $1 AND token_hash = $2 AND rotated_at IS NULL`, mac, oldHash, newHash))
 		if err != nil {
 			return err
 		}
 		if n == 0 {
-			_, err := tx.Exec("DELETE FROM refresh_tokens WHERE mac_address = $1", mac)
-			return err
+			// A retry within the grace period replaces the unused successor.
+			n, err = affected(tx.Exec(`DELETE FROM refresh_tokens s USING refresh_tokens o
+				WHERE o.mac_address = $1 AND o.token_hash = $2 AND o.rotated_at IS NOT NULL
+				AND s.mac_address = $1 AND s.token_hash = o.replaced_by AND s.rotated_at IS NULL`, mac, oldHash))
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				_, err := tx.Exec("DELETE FROM refresh_tokens WHERE mac_address = $1", mac)
+				return err
+			}
+			if _, err := tx.Exec("UPDATE refresh_tokens SET replaced_by = $3 WHERE mac_address = $1 AND token_hash = $2", mac, oldHash, newHash); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec("INSERT INTO refresh_tokens (mac_address, token_hash, expires_at) VALUES ($1, $2, $3)", mac, hashToken(newToken), expiresAt); err != nil {
+		if _, err := tx.Exec("INSERT INTO refresh_tokens (mac_address, token_hash, expires_at) VALUES ($1, $2, $3)", mac, newHash, expiresAt); err != nil {
 			return err
 		}
 		// Keep the enrollment claimed for as long as the node holds a token.
@@ -237,12 +222,6 @@ func RotateRefreshToken(mac, oldToken, newToken string, expiresAt time.Time) (bo
 // RevokeEnrollment releases a node's enrollment claim and revokes all of its
 // refresh tokens, allowing the node to enroll again with a new grant.
 func RevokeEnrollment(mac string) error {
-	if DB == nil {
-		memEnrollmentsMu.Lock()
-		defer memEnrollmentsMu.Unlock()
-		delete(memEnrollments, mac)
-		return nil
-	}
 	return withNodeLock(mac, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("DELETE FROM refresh_tokens WHERE mac_address = $1", mac); err != nil {
 			return err
@@ -257,44 +236,15 @@ func RevokeEnrollment(mac string) error {
 // node's still-unexpired access token useless.
 func IsEnrolled(mac string) (bool, error) {
 	if DB == nil {
-		memEnrollmentsMu.Lock()
-		defer memEnrollmentsMu.Unlock()
-		exp, ok := memEnrollments[mac]
-		return ok && time.Now().Before(exp), nil
+		return false, errNoDB
 	}
 	var enrolled bool
 	err := DB.QueryRow("SELECT EXISTS(SELECT 1 FROM node_enrollments WHERE mac_address = $1 AND expires_at > CURRENT_TIMESTAMP)", mac).Scan(&enrolled)
 	return enrolled, err
 }
 
-var (
-	memNoncesMu sync.Mutex
-	memNonces   = map[string]time.Time{}
-)
-
-// ConsumeRegistrationNonce marks a registration nonce as used. It returns
-// false if the nonce was already redeemed. Without a database the nonces are
-// tracked in memory.
-func ConsumeRegistrationNonce(nonce string, expiresAt time.Time) (bool, error) {
-	if DB == nil {
-		hash := hashToken(nonce)
-		memNoncesMu.Lock()
-		defer memNoncesMu.Unlock()
-		now := time.Now()
-		for k, exp := range memNonces {
-			if exp.Before(now) {
-				delete(memNonces, k)
-			}
-		}
-		if _, used := memNonces[hash]; used {
-			return false, nil
-		}
-		memNonces[hash] = expiresAt
-		return true, nil
-	}
-	return consumeNonce(DB, nonce, expiresAt)
-}
-
+// consumeNonce marks a registration nonce as used. It returns false if the
+// nonce was already redeemed.
 func consumeNonce(ex execer, nonce string, expiresAt time.Time) (bool, error) {
 	if _, err := ex.Exec("DELETE FROM registration_nonces WHERE expires_at < CURRENT_TIMESTAMP"); err != nil {
 		return false, err

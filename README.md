@@ -446,7 +446,8 @@ can be removed from `.env`.
 | `job_failed` | any job failed | |
 | `job_slow` | a patch takes much longer than usual for that host | |
 
-**Host events** are checked every 10 minutes. Each has a switch and a
+**Host events** are checked every 10 minutes, starting 5 minutes after the
+server started (so reconnecting agents are not reported offline). Each has a switch and a
 threshold on the Notifications page (all on by default). While a condition
 lasts it is notified once a day, and once more (`Resolved: …`) when it ends
 or the host is removed. They go to webhooks and mail. What was notified is
@@ -460,7 +461,7 @@ sent.
 | `reboot_pending` | 7 days | a reboot is required for longer |
 | `security_pending` | 7 days | security updates are pending for longer |
 | `enrollment_expiring` | 7 days | the enrollment expires sooner |
-| `agent_outdated` | 7 days | the agent version differs from the server's for longer (not on `dev` builds) |
+| `agent_outdated` | 7 days | the agent version differs from the server's for longer (not on `dev` builds; not for hosts that never connected) |
 | `clock_skew` | 5 minutes | the host clock is off by more (agents of this version send their time; the host row shows a *clock off* tag) |
 
 **Send test** sends a test message to every saved target, also while
@@ -603,7 +604,7 @@ the minute is over, a correct token included.
 | `GET /api/v1/stats` | Fleet totals |
 | `GET /api/v1/overview` | `{"nodes","stats","window","schedules"}`: the bodies of `/nodes`, `/stats`, `/window` and `/schedules` in one response |
 | `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"\|"self_destruct"}`. `self_destruct` uninstalls the agent (it reports success first, then removes itself; a failure after the report is not reported and leaves the agent installed). |
-| `DELETE /api/v1/nodes/{id}` | Remove a host: revoke its enrollment, delete it with its container exclusions, disconnect it; jobs stay, its conditions are resolved at the next check. 409 `{"error","job_id"}` while a job is open. |
+| `DELETE /api/v1/nodes/{id}` | Remove a host: revoke its enrollment, delete it with its container exclusions, disconnect it; jobs stay, its conditions are resolved at the next check. 409 while a job is open. |
 | `PUT /api/v1/nodes/{id}/containers/{name}` | `{"excluded":true\|false}` excludes one container of the host from updates (or includes it again); excluding needs a container the agent lists (409 otherwise: older agents ignore exclusions) |
 | `POST /api/v1/nodes/{id}/containers/{name}/update` | Update only this container now (`update_containers` job); 409 while the host is busy or when its agent does not list the container (older agents would update all) |
 | `PUT /api/v1/nodes/{id}/policy` | `{"auto_reboot":true,"excluded":false,"slot":10,"display_name":"Mail","schedule_id":1,"container_mode":"after_host"}`. All fields are optional; only the fields in the body change, and a request changes all of them or none. `container_mode` is `after_host`, `schedule` (with `container_schedule_id`), `check` or `off`. |
@@ -630,7 +631,9 @@ the minute is over, a correct token included.
 
 - **Enrollment.** An install token is HMAC-signed, valid for 1 hour and
   enrolls exactly one agent. The agent then holds its own JWT pair:
-  - refresh tokens are single-use, and reusing one revokes all tokens of that host;
+  - refresh tokens are single-use: a retry with the same token within 2 minutes
+    (an agent that lost the answer) gets a fresh pair that replaces the first
+    one; a later reuse revokes all tokens of that host;
   - a host ID is never handed out twice while it is enrolled.
 - **Agent connections.** The WebSocket binds the node identity to the token. A
   revoked host is disconnected and cannot reconnect.

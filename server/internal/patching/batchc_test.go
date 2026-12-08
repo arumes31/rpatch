@@ -112,7 +112,7 @@ func TestEvaluateConditions(t *testing.T) {
 		{"a", "host_offline"}: 0, {"a", "disk_full"}: 0,
 		{"b", "reboot_pending"}: 7 * 24 * time.Hour, {"b", "security_pending"}: 7 * 24 * time.Hour,
 		{"b", "agent_outdated"}: 7 * 24 * time.Hour, {"b", "clock_skew"}: 0, {"b", "enrollment_expiring"}: 0,
-		{"d", "agent_outdated"}: 7 * 24 * time.Hour, // no host_offline for d
+		// nothing for d: neither host_offline nor agent_outdated
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v", got)
@@ -133,5 +133,27 @@ func TestEvaluateConditions(t *testing.T) {
 	AgentVersion = "dev"
 	if _, ok := evaluate(nodes, func(string) bool { return true }, rules, at)[conditionKey{"b", "agent_outdated"}]; ok {
 		t.Error("a dev server compares agent versions")
+	}
+}
+
+func TestConditionsWaitForReconnects(t *testing.T) {
+	oldNow, oldStarted := now, startedAt
+	t.Cleanup(func() { now, startedAt = oldNow, oldStarted })
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	startedAt = start
+	for _, tc := range []struct {
+		at, last time.Duration
+		want     bool
+	}{
+		{0, -time.Hour, false},               // agents have not reconnected yet
+		{4 * time.Minute, -time.Hour, false}, // still within the start delay
+		{5 * time.Minute, -time.Hour, true},
+		{10 * time.Minute, 5 * time.Minute, false}, // interval not over
+		{15 * time.Minute, 5 * time.Minute, true},
+	} {
+		now = func() time.Time { return start.Add(tc.at) }
+		if got := conditionsDue(start.Add(tc.last)); got != tc.want {
+			t.Errorf("at +%v, last +%v: %v", tc.at, tc.last, got)
+		}
 	}
 }
