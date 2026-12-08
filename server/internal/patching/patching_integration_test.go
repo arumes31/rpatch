@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -349,6 +350,60 @@ func TestQueuedWindowReportsMissedWindows(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// A job times out while a window is stuck waiting for another host: expiry
+// does not wait for the window.
+func TestJobsExpireWhileWindowRuns(t *testing.T) {
+	testDB(t)
+	enroll(t, "w1", "window-host", "boot", 1)
+	enroll(t, "x1", "other-host", "boot", 2)
+	f := &fakeFleet{online: map[string]bool{"w1": true, "x1": true}} // agents never answer
+	installFake(t, f)
+	oldInterval := expireInterval
+	expireInterval = 20 * time.Millisecond
+	t.Cleanup(func() { expireInterval = oldInterval })
+	s := &Scheduler{wake: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Start(ctx)
+	t.Cleanup(func() { cancel(); <-s.Done() })
+	// w1 has the lower slot, so the window blocks on it before reaching x1.
+	if _, err := s.RunNow(0, "all hosts"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !slices.Contains(sentCopy(f), "w1:apply_updates") {
+		if time.Now().After(deadline) {
+			t.Fatalf("window did not start: %v", sentCopy(f))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The window now waits up to hours for w1. A job of x1 that is long overdue:
+	id, err := Dispatch("x1", "check_updates", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec("UPDATE jobs SET created_at = created_at - INTERVAL '3 hours' WHERE id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if j, _ := db.GetJob(id); j.State == "failed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job did not expire while the window ran")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !s.Status().Running {
+		t.Fatal("window ended early; the test proves nothing")
+	}
+}
+
+func sentCopy(f *fakeFleet) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sent)
 }
 
 func TestRebootFailuresCountTowardsTheLimit(t *testing.T) {
