@@ -335,10 +335,19 @@ func HandleAgentDownload(w http.ResponseWriter, r *http.Request) {
 	if dir == "" {
 		dir = "/app/agents"
 	}
-	// The ~10 MB binary takes longer than the server's WriteTimeout on slow
-	// links; still finite (twice the agent's 5-minute download timeout), so a
-	// client that stops reading cannot hold the connection forever.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeFileFS(w, r, os.DirFS(dir), name)
+	http.ServeFileFS(progressWriter{w, http.NewResponseController(w)}, r, os.DirFS(dir), name)
+}
+
+// progressWriter renews the write deadline before every write: the ~10 MB
+// binary takes longer than the server's WriteTimeout on slow links, while a
+// client that stops reading is still dropped after a minute.
+type progressWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (p progressWriter) Write(b []byte) (int, error) {
+	_ = p.rc.SetWriteDeadline(time.Now().Add(time.Minute))
+	return p.ResponseWriter.Write(b)
 }
