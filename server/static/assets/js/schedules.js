@@ -10,7 +10,6 @@ let formDirty = false, session = 0;
 function startSession(id) { editSchedule = id; formDirty = false; session++; }
 
 export async function loadSchedules() {
-  loadDailyCheck();
   const res = await api('/api/v1/schedules');
   if (!res.ok) return;
   S.schedules = await res.json();
@@ -174,8 +173,9 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   refresh();
 });
 
-// The daily update check (Settings).
-async function loadDailyCheck() {
+// The daily update check (Settings): loaded when the tab opens and after a save,
+// so a schedule save does not throw away unsaved edits here.
+export async function loadDailyCheck() {
   const fs = document.getElementById('d-fields');
   const res = await api('/api/v1/daily-check').catch(() => null);
   if (!res || !res.ok) { fs.disabled = true; return; }
@@ -189,6 +189,7 @@ document.getElementById('d-form').addEventListener('submit', async (e) => {
   const body = { enabled: document.getElementById('d-enabled').checked, time: document.getElementById('d-time').value };
   const res = await api('/api/v1/daily-check', { method: 'PUT', body: JSON.stringify(body) });
   toast(res.ok ? 'Daily update check saved' : (await res.text()).trim());
+  if (res.ok) loadDailyCheck();
 });
 
 // Configuration export / import (Settings).
@@ -204,5 +205,6 @@ document.getElementById('cfg-form').addEventListener('submit', async (e) => {
   toast(`Imported ${r.schedules} schedule(s) and the policies of ${r.hosts} host(s)`);
   document.getElementById('cfg-file').value = '';
   await loadSchedules();
+  loadDailyCheck(); // the file may carry the daily check too
   refresh();
 });

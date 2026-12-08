@@ -1,8 +1,8 @@
 // Containers tab: Docker hosts, container schedules and update options.
-import { S, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hasDocker, containerSchedules, confirmDialog } from './api.js';
+import { S, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hasDocker, containerSchedules, confirmDialog, errorText } from './api.js';
 import { refresh } from './main.js';
 import { runAction, savePolicy } from './fleet.js';
-import { showLatestJob } from './jobs.js';
+import { showHostJobs } from './jobs.js';
 import { loadSchedules, fillSchedule, readSchedule, saveSchedule } from './schedules.js';
 
 let editCSched = null; // container schedule shown; 0 = a new one
@@ -48,8 +48,8 @@ export function renderContainers() {
         sched.classList.toggle('hidden', n.container_mode !== 'schedule');
       });
     };
-    mode.addEventListener('change', () => { sched.classList.toggle('hidden', mode.value !== 'schedule'); save(); });
-    sched.addEventListener('change', save);
+    mode.addEventListener('change', () => { mode.dataset.changed = '1'; sched.classList.toggle('hidden', mode.value !== 'schedule'); save(); });
+    sched.addEventListener('change', () => { sched.dataset.changed = '1'; save(); });
     const ups = n.containers_pending < 0 ? '–' : String(n.containers_pending);
     // The list comes from the host's Docker: untrusted text, rendered as text only.
     const list = (Array.isArray(d.list) ? d.list : []).slice(0, 200).filter((c) => c && typeof c.name === 'string');
@@ -67,7 +67,7 @@ export function renderContainers() {
       el('td', {}, el('div', { class: 'actions' },
         iconButton('check', `Check containers on ${nameOf(n)}`, (e) => runAction(n, 'check_containers', e.currentTarget), busy || !n.online),
         iconButton('patch', `Update containers on ${nameOf(n)} now`, (e) => runAction(n, 'update_containers', e.currentTarget), busy || !n.online),
-        iconButton('logs', `Job history of ${nameOf(n)}`, () => showLatestJob(n))))));
+        iconButton('logs', `Job history of ${nameOf(n)}`, () => showHostJobs(n))))));
     if (open) tbody.append(el('tr', { class: 'c-list' }, el('td', { colspan: '7' }, containerTable(n, list, busy))));
   }
   if (!docker.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No host reports Docker. Agents report it once they run this rpatch version.')));
@@ -101,7 +101,7 @@ async function updateOne(n, name, btn) {
   btn.disabled = true;
   try {
     const res = await api(`/api/v1/nodes/${encodeURIComponent(n.id)}/containers/${encodeURIComponent(name)}/update`, { method: 'POST' });
-    toast(res.ok ? `Updating ${name} on ${nameOf(n)}` : `${name}: ${(await res.text()).trim()}`);
+    toast(res.ok ? `Updating ${name} on ${nameOf(n)}` : `${name}: ${await errorText(res)}`);
   } finally { refresh(); }
 }
 

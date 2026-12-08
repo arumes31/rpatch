@@ -1,6 +1,6 @@
 :root {
   --bg: #3a4049; --panel: #444b55; --panel2: #4d555f; --line: #5b636e;
-  --text: #eef1f4; --muted: #cbd2da; --accent: #2dd4bf; --accent2: #2dd4bf;
+  --text: #eef1f4; --muted: #cbd2da; --accent: #2dd4bf;
   --ok: #86efac; --warn: #fde047; --bad: #fca5a5; --info: #93c5fd; --off: #c3cad2;
   --mono: 'JetBrains Mono', ui-monospace, monospace;
   --head: #333940; --hover: #4a525c; --code: #dfe5ea; --on-accent: #06231f;
@@ -16,7 +16,7 @@
 }
 :root[data-theme="light"] {
   --bg: #e9edf1; --panel: #ffffff; --panel2: #f1f4f7; --line: #cdd4dc;
-  --text: #1f262e; --muted: #4f5965; --accent: #0f766e; --accent2: #0f766e;
+  --text: #1f262e; --muted: #4f5965; --accent: #0f766e;
   --ok: #15803d; --warn: #a16207; --bad: #b91c1c; --info: #1d4ed8; --off: #5b6470;
   --head: #dde3e9; --hover: #f3f6f9; --code: #26313d; --on-accent: #ffffff;
   color-scheme: light;
@@ -40,11 +40,11 @@ nav a[aria-current="page"] { color: var(--on-accent); background: var(--accent);
 main { flex: 1; min-width: 0; padding: var(--s5) var(--s5) var(--s6); max-width: 1500px; margin: 0 auto; }
 
 /* Controls */
-button, .btn { font: inherit; font-weight: 600; line-height: 1.25; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: var(--r); padding: 0.4rem var(--s3); cursor: pointer; transition: background-color var(--dur), border-color var(--dur), color var(--dur); }
-button:hover:not(:disabled) { border-color: var(--accent2); background: var(--hover); }
+button { font: inherit; font-weight: 600; line-height: 1.25; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: var(--r); padding: 0.4rem var(--s3); cursor: pointer; transition: background-color var(--dur), border-color var(--dur), color var(--dur); }
+button:hover:not(:disabled) { border-color: var(--accent); background: var(--hover); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
-button.primary { background: var(--accent2); color: var(--on-accent); border-color: var(--accent2); }
-button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent2) 85%, var(--text)); border-color: transparent; }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 85%, var(--text)); border-color: transparent; }
 button.danger, button.danger:hover:not(:disabled) { background: var(--bad); color: #2a0606; border-color: var(--bad); }
 :root[data-theme="light"] button.danger { color: #fff; }
 .icon { width: 30px; height: 30px; padding: 0; display: inline-grid; place-items: center; flex-shrink: 0; }
@@ -112,7 +112,6 @@ tbody tr:has(td.empty):hover td { background: none; }
 .name-edit { width: 12rem; }
 .actions { display: flex; gap: var(--s1); justify-content: flex-end; align-items: center; }
 .policy { display: flex; gap: var(--s2); align-items: center; font-size: var(--fs-sm); color: var(--muted); }
-.policy input[type=number] { width: 4.2rem; }
 .bulk { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; padding: var(--s2) var(--s4); border-bottom: 1px solid var(--line); font-size: var(--fs-sm); }
 .bulk .muted { flex: 1; }
 .res { display: grid; gap: 2px; font-size: var(--fs-xs); min-width: 8.5rem; }

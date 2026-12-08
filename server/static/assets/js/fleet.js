@@ -1,15 +1,14 @@
 // Fleet tab: tiles, patch order timeline and the host table.
-import { S, selected, STATUS, ACTION, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hostSchedules, windowText, confirmDialog } from './api.js';
+import { S, selected, STATUS, ACTION, el, pill, toast, ago, fmtTime, api, iconButton, keepFocus, num, nameOf, hostSchedules, windowText, confirmDialog, errorText } from './api.js';
 import { refresh } from './main.js';
-import { loadSchedules } from './schedules.js';
-import { showLatestJob } from './jobs.js';
+import { showHostJobs } from './jobs.js';
 
 export async function runAction(node, action, btn) {
   if (btn) btn.disabled = true;
   try {
     const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) });
     if (res.ok) toast(`${ACTION[action]} started on ${nameOf(node)}`);
-    else toast(`${nameOf(node)}: ${(await res.text()).trim()}`);
+    else toast(`${nameOf(node)}: ${await errorText(res)}`);
   } finally {
     refresh();
   }
@@ -36,7 +35,7 @@ function uninstallButton(node, busy) {
     try {
       if (node.online) {
         const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/action`, { method: 'POST', body: JSON.stringify({ action: 'self_destruct' }) });
-        if (!res.ok) { toast(`${nameOf(node)}: ${(await res.text()).trim()}`); return; }
+        if (!res.ok) { toast(`${nameOf(node)}: ${await errorText(res)}`); return; }
         toast(`Uninstalling the agent on ${nameOf(node)}…`);
         const job = await waitForJob((await res.json()).job_id);
         if (!job || job.state !== 'ok') { toast(`Uninstall on ${nameOf(node)} failed: ${job ? job.error || job.state : 'no result within 2 minutes'}. The host was not removed.`); return; }
@@ -83,7 +82,6 @@ async function writePolicy(node, body) {
   const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
   const what = body.display_name !== undefined ? 'name' : body.schedule_id !== undefined ? 'schedule' : 'policy';
   toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
-  if (res.ok && what === 'schedule') loadSchedules();
   refresh();
   return res.ok;
 }
@@ -152,7 +150,8 @@ function nameCell(n) {
     if (S.stats.agent_version && n.agent_version !== S.stats.agent_version) tags.append(pill('agent ' + (n.agent_version || '?').slice(0, 7), 's-warn'));
     // The default clock_skew threshold (5 minutes); the event's own threshold may differ.
     if (typeof n.clock_skew === 'number' && Math.abs(n.clock_skew) > 300) tags.append(pill(`clock off ${Math.round(n.clock_skew / 60)} min`, 's-warn'));
-    const rename = iconButton('rename', `Rename ${nameOf(n)}`, edit);
+    // The label names the hostname, so the focus finds the button again after a rename.
+    const rename = iconButton('rename', `Rename ${n.hostname}`, edit);
     cell.replaceChildren(el('div', { class: 'actions', style: 'justify-content:flex-start' }, el('b', { title: n.hostname }, nameOf(n)), rename),
       el('span', { class: 'muted' }, (n.display_name ? n.hostname + ' · ' : '') + (n.os_version || n.os)), tags);
   };
@@ -167,7 +166,12 @@ function nameCell(n) {
       }
       show();
     };
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(true); if (e.key === 'Escape') { e.stopPropagation(); done(false); } });
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+      if (e.key === 'Escape') e.stopPropagation();
+      done(e.key === 'Enter');
+      cell.querySelector('button').focus(); // the input is gone: keep the keyboard on the row
+    });
     input.addEventListener('blur', () => done(true));
     cell.replaceChildren(input);
     input.focus();
@@ -254,9 +258,9 @@ export function renderNodes() {
     const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}` },
       ...hostSchedules().map((s) => el('option', { value: String(s.id) }, s.name)));
     sched.value = String(n.schedule_id);
-    sched.addEventListener('change', () => savePolicy(n, { schedule_id: parseInt(sched.value, 10) }));
+    sched.addEventListener('change', () => { sched.dataset.changed = '1'; savePolicy(n, { schedule_id: parseInt(sched.value, 10) }); });
 
-    const logs = iconButton('logs', `Job history of ${nameOf(n)}`, () => showLatestJob(n));
+    const logs = iconButton('logs', `Job history of ${nameOf(n)}`, () => showHostJobs(n));
     tbody.append(el('tr', {},
       el('td', {}, pick),
       nameCell(n),
@@ -459,7 +463,6 @@ async function bulkPolicy(body, what) {
     const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) })));
     const ok = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
     toast(`${what}: saved for ${ok} of ${targets.length} host${targets.length === 1 ? '' : 's'}${ok < targets.length ? `, ${targets.length - ok} failed` : ''}`);
-    if (body.schedule_id !== undefined) loadSchedules();
   } finally {
     policyBusy = false;
     refresh(); // its re-render enables the controls again
@@ -468,12 +471,15 @@ async function bulkPolicy(body, what) {
 for (const b of document.querySelectorAll('[data-policy]')) {
   b.addEventListener('click', () => bulkPolicy({ [b.dataset.policy]: b.dataset.value === 'true' }, b.textContent));
 }
-document.getElementById('bulk-schedule').addEventListener('change', (e) => {
+// Arrow keys on the closed select fire change too: confirm before saving.
+document.getElementById('bulk-schedule').addEventListener('change', async (e) => {
   const sel = e.target;
   if (!sel.value) return;
-  const name = sel.selectedOptions[0].textContent;
-  bulkPolicy({ schedule_id: parseInt(sel.value, 10) }, `Schedule ${name}`);
+  const id = parseInt(sel.value, 10), name = sel.selectedOptions[0].textContent;
+  const count = S.nodes.filter((n) => selected.has(n.id)).length;
+  const ok = await confirmDialog({ title: `Move ${count} host${count === 1 ? '' : 's'} to ${name}?`, text: 'Their patch windows follow this schedule from now on.', confirm: 'Move' });
   sel.value = '';
+  if (ok) bulkPolicy({ schedule_id: id }, `Schedule ${name}`);
 });
 for (const b of document.querySelectorAll('[data-bulk]')) {
   b.addEventListener('click', async () => {

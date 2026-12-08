@@ -2,7 +2,7 @@
 import { S, api } from './api.js';
 import { renderNodes, renderTiles, renderWindow, renderRunSchedules, refreshRollout, tickCountdown } from './fleet.js';
 import { loadJobs } from './jobs.js';
-import { loadSchedules, renderOrder } from './schedules.js';
+import { loadSchedules, loadDailyCheck, renderOrder } from './schedules.js';
 import { renderContainers, loadContainerOptions } from './containers.js';
 import { loadNotifications } from './notifications.js';
 import { loadAudit } from './audit.js';
@@ -72,7 +72,7 @@ function showTab() {
     if (t === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
   if (tab === 'jobs') loadJobs();
-  if (tab === 'settings') loadSchedules();
+  if (tab === 'settings') { loadSchedules(); loadDailyCheck(); }
   if (tab === 'containers') { renderContainers(); loadContainerOptions(); }
   if (tab === 'notifications') loadNotifications();
   if (tab === 'audit') loadAudit();

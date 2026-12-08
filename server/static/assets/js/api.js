@@ -1,5 +1,5 @@
 // Shared helpers, constants and state of the main page.
-export const ICONS = {
+const ICONS = {
   check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   patch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v3h16v-3"/></svg>',
   reboot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>',
@@ -19,7 +19,6 @@ export const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 
 // S holds the data of the last refresh; modules read and replace its fields.
 export const S = { nodes: [], windowInfo: {}, schedules: [], stats: {} };
 export const selected = new Set();
-export const scheduleOf = (n) => S.schedules.find((s) => s.id === n.schedule_id);
 export const hostSchedules = () => S.schedules.filter((s) => s.kind !== 'containers');
 export const containerSchedules = () => S.schedules.filter((s) => s.kind === 'containers');
 export const hasDocker = (n) => !!(n.metrics && typeof n.metrics === 'object' && n.metrics.docker);
@@ -45,7 +44,7 @@ export function toast(msg) {
 export function ago(iso) {
   if (!iso) return 'never';
   const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
-  if (s < 0 || s < 60) return 'just now';
+  if (s < 60) return 'just now';
   if (s < 3600) return Math.floor(s / 60) + 'm ago';
   if (s < 86400) return Math.floor(s / 3600) + 'h ago';
   return Math.floor(s / 86400) + 'd ago';
@@ -65,6 +64,16 @@ export async function api(path, opts = {}) {
   return res;
 }
 
+// errorText is the server's error message: plain text, or the error field of a JSON body.
+export async function errorText(res) {
+  const text = (await res.text()).trim();
+  try {
+    const j = JSON.parse(text);
+    if (j && typeof j.error === 'string') return j.error;
+  } catch { /* plain text */ }
+  return text;
+}
+
 export function iconButton(icon, label, onclick, disabled) {
   const b = el('button', { class: 'icon', title: label, 'aria-label': label, onclick });
   b.innerHTML = ICONS[icon];
@@ -73,17 +82,24 @@ export function iconButton(icon, label, onclick, disabled) {
 }
 
 // keepFocus prepares a re-render of box. It returns null while the user is
-// in a control that a re-render would reset (an open select, a text field);
-// otherwise a function that puts the focus back.
+// in a control that a re-render would reset (a select that may be open, a
+// text field); otherwise a function that puts the focus back. A select whose
+// change handler set data-changed was just picked from and does not block.
 export function keepFocus(box) {
   const a = box.contains(document.activeElement) ? document.activeElement : null;
   if (!a) return () => {};
-  if (a.tagName === 'SELECT' || a.type === 'text') return null;
+  if ((a.tagName === 'SELECT' && !a.dataset.changed) || a.type === 'text') return null;
   const label = a.getAttribute('aria-label');
   return () => {
     const again = label && [...box.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === label);
-    if (again) again.focus();
+    if (!again) return;
+    again.focus();
+    if (a.dataset.changed) again.dataset.changed = '1'; // the rebuilt select is still the picked one
   };
+}
+// Opening or moving through a select blocks the re-render again until it changes.
+for (const type of ['mousedown', 'keydown']) {
+  document.addEventListener(type, (e) => { if (e.target.tagName === 'SELECT') delete e.target.dataset.changed; }, true);
 }
 
 // confirmDialog asks in a modal <dialog> (the browser traps focus, Escape

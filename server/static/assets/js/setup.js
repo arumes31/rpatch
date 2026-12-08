@@ -3,6 +3,14 @@ const commandEl = document.getElementById('install-command');
 const baseURL = commandEl.dataset.baseUrl;
 // Each command carries its own one-time install token (one host each).
 let tokenRequest = 0; // only the newest request may write the command
+// known: the host IDs from before the shown command could be used (null: unknown).
+let known = null;
+async function listNodes() {
+  const res = await fetch('/api/v1/nodes');
+  if (res.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
 async function updateCommand() {
   const expiryEl = document.getElementById('token-expiry');
   const id = ++tokenRequest;
@@ -21,6 +29,12 @@ async function updateCommand() {
     return;
   }
   if (id !== tokenRequest) return;
+  // Snapshot the hosts before the command is shown, so a host that enrolls
+  // before "Wait for the host" is clicked still counts as new.
+  let ids = null;
+  try { ids = new Set((await listNodes()).map((n) => n.id)); } catch { /* the click takes the snapshot */ }
+  if (id !== tokenRequest) return;
+  known = ids;
   const url = `${baseURL}/api/v1/setup?os=linux`;
   const curl = baseURL.startsWith('https://') ? "curl --proto '=https' --tlsv1.2 -fsS" : 'curl -fsS';
   commandEl.textContent = `${curl} -H "X-Setup-Token: ${token}" "${url}" | sh`;
@@ -32,8 +46,14 @@ updateCommand();
 
 document.getElementById('copy').addEventListener('click', async (e) => {
   const btn = e.currentTarget; // currentTarget is null after the await
-  await navigator.clipboard.writeText(commandEl.textContent.trim());
-  btn.textContent = 'Copied';
+  try {
+    await navigator.clipboard.writeText(commandEl.textContent.trim());
+    btn.textContent = 'Copied';
+  } catch {
+    // No clipboard API (plain HTTP) or no permission: select it for Ctrl+C.
+    getSelection().selectAllChildren(commandEl);
+    btn.textContent = 'Press Ctrl+C';
+  }
   setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
 });
 
@@ -42,23 +62,22 @@ document.getElementById('verify').addEventListener('click', async (e) => {
   const text = document.getElementById('verify-text');
   const btn = e.currentTarget;
   btn.disabled = true;
-  const list = async () => {
-    const res = await fetch('/api/v1/nodes');
-    if (res.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
-    return res.ok ? res.json() : [];
-  };
-  const known = new Set((await list()).map((n) => n.id));
-  for (let i = 0; i < 90; i++) {
-    text.textContent = `Waiting for a new host… (${i * 2}s)`;
-    await new Promise((r) => setTimeout(r, 2000));
-    const fresh = (await list()).find((n) => n.online && !known.has(n.id));
-    if (fresh) {
-      text.textContent = `${fresh.hostname} is enrolled and online.`;
-      updateCommand(); // that token is used up
-      btn.disabled = false;
-      return;
+  try {
+    const before = known || new Set((await listNodes()).map((n) => n.id));
+    for (let i = 0; i < 90; i++) {
+      text.textContent = `Waiting for a new host… (${i * 2}s)`;
+      await new Promise((r) => setTimeout(r, 2000));
+      const fresh = (await listNodes()).find((n) => n.online && !before.has(n.id));
+      if (fresh) {
+        text.textContent = `${fresh.hostname} is enrolled and online.`;
+        updateCommand(); // that token is used up
+        return;
+      }
     }
+    text.textContent = 'No new host yet. Check the installer output on the host.';
+  } catch (err) {
+    if (err.message !== 'unauthorized') text.textContent = 'Could not reach the server. Click Wait for the host to try again.';
+  } finally {
+    btn.disabled = false;
   }
-  text.textContent = 'No new host yet. Check the installer output on the host.';
-  btn.disabled = false;
 });

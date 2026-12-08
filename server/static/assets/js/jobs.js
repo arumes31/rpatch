@@ -1,13 +1,34 @@
 // Jobs tab and the job output drawer.
 import { S, JOBSTATE, ACTION, el, pill, toast, fmtTime, duration, api, nameOf } from './api.js';
 
-let jobsSeq = 0;
+// jobsHost: the host the Jobs tab is filtered to ({ id, name }), or null for all.
+let jobsSeq = 0, jobsHost = null, focusFilter = false;
+function renderJobsFilter() {
+  document.getElementById('jobs-host').textContent = jobsHost ? 'Host: ' + jobsHost.name : '';
+  document.getElementById('jobs-all').classList.toggle('hidden', !jobsHost);
+}
+
+// showHostJobs opens the Jobs tab with the job history of one host.
+export function showHostJobs(node) {
+  jobsHost = { id: node.id, name: nameOf(node) };
+  renderJobsFilter();
+  focusFilter = true; // the history button is on a tab that is hidden now
+  if (location.hash === '#jobs') loadJobs(); else location.hash = '#jobs';
+}
+document.getElementById('jobs-all').addEventListener('click', () => {
+  jobsHost = null;
+  renderJobsFilter();
+  document.getElementById('jobs-title').focus(); // the button hides itself
+  loadJobs();
+});
+
 export async function loadJobs() {
   // Responses can arrive out of order: only the newest request's applies.
   const seq = ++jobsSeq;
+  if (focusFilter) { focusFilter = false; document.getElementById('jobs-all').focus(); }
   let jobs;
   try {
-    const res = await api('/api/v1/jobs?limit=100');
+    const res = await api('/api/v1/jobs?limit=100' + (jobsHost ? '&node=' + encodeURIComponent(jobsHost.id) : ''));
     if (!res.ok) throw new Error('HTTP ' + res.status);
     jobs = await res.json();
   } catch (err) {
@@ -36,7 +57,7 @@ export async function loadJobs() {
     tbody.append(tr);
     if (j.id === focused) tr.focus({ preventScroll: true });
   }
-  if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No jobs yet. ', el('a', { href: '#fleet' }, 'Check a host for updates'), '.')));
+  if (!jobs.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, jobsHost ? `No jobs for ${jobsHost.name} yet. ` : 'No jobs yet. ', el('a', { href: '#fleet' }, 'Check a host for updates'), '.')));
 }
 
 // following: the running job the drawer shows; opener: the control that
@@ -88,19 +109,6 @@ async function openJob(id, follow) {
   }
   d.classList.add('open'); d.setAttribute('aria-hidden', 'false');
   document.getElementById('drawer-close').focus();
-}
-
-export async function showLatestJob(node) {
-  let jobs;
-  try {
-    const res = await api(`/api/v1/jobs?node=${encodeURIComponent(node.id)}&limit=1`);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    jobs = await res.json();
-  } catch (err) {
-    if (err.message !== 'unauthorized') toast(`Could not load the jobs of ${nameOf(node)}; try again`);
-    return;
-  }
-  if (jobs.length) openJob(jobs[0].id); else toast(`No jobs for ${nameOf(node)} yet`);
 }
 
 document.getElementById('drawer-close').addEventListener('click', () => {
