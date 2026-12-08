@@ -41,7 +41,7 @@ func TestAptManagerFull(t *testing.T) {
 		execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
 			return getMockCommand(ctx, name, arg...)
 		}
-		if _, err := m.ApplyUpdates(ctx, nil); err != nil {
+		if _, err := m.ApplyUpdates(ctx); err != nil {
 			t.Errorf("ApplyUpdates failed: %v", err)
 		}
 	})
@@ -74,7 +74,7 @@ func TestAptWaitsForTheDpkgLock(t *testing.T) {
 		return getMockCommand(ctx, name, arg...)
 	}
 	m := &AptManager{}
-	_, _ = m.ApplyUpdates(context.Background(), nil)
+	_, _ = m.ApplyUpdates(context.Background())
 	if len(calls) != 2 {
 		t.Fatalf("calls: %v", calls)
 	}
@@ -101,7 +101,7 @@ func TestAptRecoversInterruptedDpkg(t *testing.T) {
 		return exec.CommandContext(ctx, "true")
 	}
 	var live bytes.Buffer
-	res, err := (&AptManager{}).ApplyUpdates(WithProgress(context.Background(), &live), nil)
+	res, err := (&AptManager{}).ApplyUpdates(WithProgress(context.Background(), &live))
 	if err != nil || !res.Success {
 		t.Fatalf("not recovered: %v\n%s", err, res.Output)
 	}
@@ -121,7 +121,7 @@ func TestAptRecoversInterruptedDpkg(t *testing.T) {
 		}
 		return inner(ctx, name, arg...)
 	}
-	if _, err := (&AptManager{}).ApplyUpdates(context.Background(), nil); err != nil {
+	if _, err := (&AptManager{}).ApplyUpdates(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Join(args, " ") != "-r a" {

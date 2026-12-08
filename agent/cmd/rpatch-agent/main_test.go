@@ -25,7 +25,7 @@ type mockPM struct{}
 func (m *mockPM) CheckUpdates(ctx context.Context) (updater.UpdateResult, error) {
 	return updater.UpdateResult{Success: true}, nil
 }
-func (m *mockPM) ApplyUpdates(ctx context.Context, packages []string) (updater.UpdateResult, error) {
+func (m *mockPM) ApplyUpdates(ctx context.Context) (updater.UpdateResult, error) {
 	return updater.UpdateResult{Success: true}, nil
 }
 func (m *mockPM) RebootRequired() bool                     { return false }

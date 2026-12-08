@@ -46,17 +46,11 @@ func (m *AptManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
 }
 
-func (m *AptManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	// Feature 1: Dependency-aware ordering (Kernel should typically be last)
-	ordered := orderPackages(packages)
-
+func (m *AptManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
 	// --with-new-pkgs installs new dependencies such as a new kernel ABI,
 	// which plain "upgrade" holds back; it never removes packages. Keep
 	// local config files instead of prompting.
-	args := append([]string{"-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"}, "upgrade", "--with-new-pkgs")
-	if len(ordered) > 0 {
-		args = append([]string{"-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "install"}, ordered...)
-	}
+	args := []string{"-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "upgrade", "--with-new-pkgs"}
 
 	var out bytes.Buffer
 	w := outputTo(ctx, &out)
@@ -94,22 +88,6 @@ func (m *AptManager) ApplyUpdates(ctx context.Context, packages []string) (Updat
 		}
 	}
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
-}
-
-func orderPackages(packages []string) []string {
-	if len(packages) == 0 {
-		return packages
-	}
-
-	var normal, late []string
-	for _, p := range packages {
-		if strings.Contains(p, "linux-image") || strings.Contains(p, "kernel") {
-			late = append(late, p)
-		} else {
-			normal = append(normal, p)
-		}
-	}
-	return append(normal, late...)
 }
 
 func (m *AptManager) RebootRequired() bool {

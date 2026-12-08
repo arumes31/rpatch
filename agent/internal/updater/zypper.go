@@ -33,13 +33,8 @@ func (m *ZypperManager) CheckUpdates(ctx context.Context) (UpdateResult, error) 
 	return UpdateResult{Success: true, Output: out.String(), Error: nil}, nil
 }
 
-func (m *ZypperManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	args := []string{"--non-interactive", "update"}
-	if len(packages) > 0 {
-		args = append([]string{"--non-interactive", "install"}, packages...)
-	}
-
-	cmd := execCommandContext(ctx, "zypper", args...)
+func (m *ZypperManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
+	cmd := execCommandContext(ctx, "zypper", "--non-interactive", "update")
 
 	var out bytes.Buffer
 	cmd.Stdout = &out

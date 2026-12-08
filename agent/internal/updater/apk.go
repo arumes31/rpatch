@@ -33,13 +33,8 @@ func (m *ApkManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
 	return UpdateResult{Success: true, Output: out.String(), Error: nil}, nil
 }
 
-func (m *ApkManager) ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error) {
-	args := []string{"upgrade"}
-	if len(packages) > 0 {
-		args = append([]string{"add"}, packages...)
-	}
-
-	cmd := execCommandContext(ctx, "apk", args...)
+func (m *ApkManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
+	cmd := execCommandContext(ctx, "apk", "upgrade")
 
 	var out bytes.Buffer
 	w := outputTo(ctx, &out)
@@ -60,7 +55,7 @@ func (m *ApkManager) PreFlightCheck(ctx context.Context) error {
 		return err
 	}
 
-	if _, err := statFunc("/var/run/apk.lock"); err == nil {
+	if _, err := statFunc("/lib/apk/db/lock"); err == nil {
 		return fmt.Errorf("package manager is currently locked")
 	}
 	return nil

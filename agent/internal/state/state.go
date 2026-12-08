@@ -11,11 +11,9 @@ var stateFile string
 
 // State represents the persistent state of a patch job.
 type State struct {
-	JobID     string   `json:"job_id"`
-	Action    string   `json:"action"`
-	Packages  []string `json:"packages"`
-	Status    string   `json:"status"` // "running", "completed", "failed"
-	StartTime int64    `json:"start_time"`
+	JobID  string `json:"job_id"`
+	Action string `json:"action"`
+	Status string `json:"status"` // "running", "completed", "failed"
 }
 
 // SaveState persists the current job state to disk.

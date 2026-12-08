@@ -177,7 +177,7 @@ func TestSelfDestruct(t *testing.T) {
 			t.Errorf("calls %q, removed %q", calls, removed)
 		}
 	}
-	const files = "; rm -rf /etc/rpatch /var/lib/rpatch; rm -f '/path/to/exe'"
+	const files = "; rm -rf /etc/rpatch /var/lib/rpatch; rm -f '/path/to/exe' '/path/to/exe.bak'"
 	t.Run("Systemd", func(t *testing.T) {
 		// The init script of an older install must not replace the systemd stop.
 		linux(t, []string{"/run/systemd/system", "/etc/systemd/system/rpatch-agent.service", "/etc/init.d/rpatch-agent"}, true,

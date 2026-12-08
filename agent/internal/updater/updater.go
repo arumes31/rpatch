@@ -35,8 +35,8 @@ var (
 type PackageManager interface {
 	// CheckUpdates checks for available updates.
 	CheckUpdates(ctx context.Context) (UpdateResult, error)
-	// ApplyUpdates applies all available updates or specific packages.
-	ApplyUpdates(ctx context.Context, packages []string) (UpdateResult, error)
+	// ApplyUpdates applies all available updates.
+	ApplyUpdates(ctx context.Context) (UpdateResult, error)
 	// RebootRequired checks if a reboot is needed after updates.
 	RebootRequired() bool
 	// PreFlightCheck verifies conditions (e.g. disk space, process locks) before patching.
@@ -93,7 +93,7 @@ func SelfDestruct() error {
 			errs = append(errs, err)
 		}
 		// Remove the binary from a detached process after a delay.
-		script := fmt.Sprintf(`ping 127.0.0.1 -n 3 > nul & del /F /Q "%s"`, exePath)
+		script := fmt.Sprintf(`ping 127.0.0.1 -n 3 > nul & del /F /Q "%s" "%s.bak"`, exePath, exePath)
 		cmd = execCommand("cmd.exe", "/C", script)
 	} else {
 		// Unix: stopping the service ends this process, so a detached worker
@@ -112,8 +112,9 @@ func SelfDestruct() error {
 			service = "rc-service rpatch-agent stop; rc-update del rpatch-agent default; rm -f /etc/init.d/rpatch-agent /var/log/rpatch-agent.log"
 		}
 		// Single-quote the path to prevent shell injection.
-		escapedPath := "'" + strings.ReplaceAll(exePath, "'", "'\\''") + "'"
-		script := fmt.Sprintf(`sleep 2; %s; rm -rf /etc/rpatch /var/lib/rpatch; rm -f %s`, service, escapedPath)
+		quote := func(p string) string { return "'" + strings.ReplaceAll(p, "'", "'\\''") + "'" }
+		// .bak: left by agent versions that updated with two renames.
+		script := fmt.Sprintf(`sleep 2; %s; rm -rf /etc/rpatch /var/lib/rpatch; rm -f %s %s`, service, quote(exePath), quote(exePath+".bak"))
 		args := []string{"sh", "-c", script}
 		if _, err := lookPathFunc("systemd-run"); err == nil && systemd {
 			// A transient unit outside the agent's cgroup survives its stop.
