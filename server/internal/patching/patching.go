@@ -631,6 +631,9 @@ func (s *Scheduler) nextQueued() (QueuedWindow, bool) {
 	return q, true
 }
 
+// expireInterval is how often timed-out jobs are failed (a var for tests).
+var expireInterval = time.Minute
+
 // Start runs the scheduler until ctx ends; Done closes when it stopped.
 func (s *Scheduler) Start(ctx context.Context) {
 	s.done = make(chan struct{})
@@ -641,7 +644,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	// that job from expiring.
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(time.Minute)
+		ticker := time.NewTicker(expireInterval)
 		defer ticker.Stop()
 		for {
 			expired, err := db.ExpireJobs()
