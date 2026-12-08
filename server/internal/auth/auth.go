@@ -187,6 +187,7 @@ func ValidateRefreshToken(tokenStr string) (*jwt.MapClaims, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Untyped refresh tokens predate #159 (2026-10-22) and lived 7 days, so none can still be valid.
 	if (*claims)["typ"] != TokenTypeRefresh || !hasAudience(*claims) {
 		return nil, errors.New("not a refresh token")
 	}

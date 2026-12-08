@@ -352,7 +352,29 @@ func TestRevocationClosesLiveSessionAndRefusesReconnect(t *testing.T) {
 	t.Cleanup(fleet.Registry.Reset)
 	const mac = "revoked-node"
 	enroll(mac)
-	server := httptest.NewServer(http.HandlerFunc(HandleWebSocket))
+	// The mock is in place before the handler starts and is restored only
+	// after it exits, so its heartbeat never races with the swap of db.DB.
+	conn2, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := db.DB
+	db.DB = conn2
+	t.Cleanup(func() { db.DB = previous }) // on early failure; normally restored below
+	// The heartbeat may still run during the revocation.
+	mock.MatchExpectationsInOrder(false)
+	mock.ExpectExec("INSERT INTO nodes").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("UPDATE jobs SET state = 'ok'").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("DELETE FROM refresh_tokens").WithArgs(mac).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("DELETE FROM node_enrollments").WithArgs(mac).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	handlerDone := make(chan struct{}, 2) // the refused reconnect runs the handler again
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { handlerDone <- struct{}{} }()
+		HandleWebSocket(w, r)
+	}))
 	defer server.Close()
 	u := "ws" + strings.TrimPrefix(server.URL, "http")
 	token, err := auth.GenerateAgentJWT(mac)
@@ -384,21 +406,8 @@ func TestRevocationClosesLiveSessionAndRefusesReconnect(t *testing.T) {
 		t.Fatalf("read probe command: %v", err)
 	}
 
-	conn2, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := db.DB
-	db.DB = conn2
-	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("DELETE FROM refresh_tokens").WithArgs(mac).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DELETE FROM node_enrollments").WithArgs(mac).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
 	rr := httptest.NewRecorder()
 	api.HandleRevokeEnrollment(rr, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"mac":"`+mac+`"}`)))
-	db.DB = previous
-	_ = conn2.Close()
 	if rr.Code != http.StatusNoContent {
 		t.Fatalf("revoke: status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -407,6 +416,16 @@ func TestRevocationClosesLiveSessionAndRefusesReconnect(t *testing.T) {
 	if _, _, err := conn.ReadMessage(); err == nil {
 		t.Fatal("live connection survived revocation")
 	}
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not exit after revocation")
+	}
+	db.DB = previous
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn2.Close()
 	if err := fleet.Registry.SendCommand(mac, models.CommandPayload{ID: "after", Action: "check_updates"}); !errors.Is(err, models.ErrAgentOffline) {
 		t.Fatalf("revoked node still receives commands: %v", err)
 	}

@@ -150,8 +150,9 @@ function nameCell(n) {
     if (S.stats.agent_version && n.agent_version !== S.stats.agent_version) tags.append(pill('agent ' + (n.agent_version || '?').slice(0, 7), 's-warn'));
     // The default clock_skew threshold (5 minutes); the event's own threshold may differ.
     if (typeof n.clock_skew === 'number' && Math.abs(n.clock_skew) > 300) tags.append(pill(`clock off ${Math.round(n.clock_skew / 60)} min`, 's-warn'));
-    // The label names the hostname, so the focus finds the button again after a rename.
+    // The focus key is the host ID: hostnames may repeat, and a rename keeps it.
     const rename = iconButton('rename', `Rename ${n.hostname}`, edit);
+    rename.dataset.focus = 'rename-' + n.id;
     cell.replaceChildren(el('div', { class: 'actions', style: 'justify-content:flex-start' }, el('b', { title: n.hostname }, nameOf(n)), rename),
       el('span', { class: 'muted' }, (n.display_name ? n.hostname + ' · ' : '') + (n.os_version || n.os)), tags);
   };

@@ -634,11 +634,15 @@ func (s *Scheduler) nextQueued() (QueuedWindow, bool) {
 // Start runs the scheduler until ctx ends; Done closes when it stopped.
 func (s *Scheduler) Start(ctx context.Context) {
 	s.done = make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { wg.Wait(); close(s.done) }()
+	// Expiry runs on its own: a window waiting for a foreign job must not stop
+	// that job from expiring.
 	go func() {
-		defer close(s.done)
+		defer wg.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var lastPurge, lastConditions time.Time
 		for {
 			expired, err := db.ExpireJobs()
 			if err != nil {
@@ -648,6 +652,19 @@ func (s *Scheduler) Start(ctx context.Context) {
 				jobDone(j.ID)
 				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname), JobID: j.ID, NodeMac: j.NodeID})
 			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		var lastPurge, lastConditions time.Time
+		for {
 			if now().Sub(lastPurge) > time.Hour {
 				lastPurge = now()
 				if n, err := db.PurgeJobs(jobRetentionDays); err != nil {

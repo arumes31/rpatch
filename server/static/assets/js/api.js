@@ -89,9 +89,11 @@ export function keepFocus(box) {
   const a = box.contains(document.activeElement) ? document.activeElement : null;
   if (!a) return () => {};
   if ((a.tagName === 'SELECT' && !a.dataset.changed) || a.type === 'text') return null;
-  const label = a.getAttribute('aria-label');
+  // data-focus is a stable key where the label may repeat (duplicate hostnames).
+  const attr = a.dataset.focus ? 'data-focus' : 'aria-label';
+  const label = a.getAttribute(attr);
   return () => {
-    const again = label && [...box.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === label);
+    const again = label && [...box.querySelectorAll(`[${attr}]`)].find((e) => e.getAttribute(attr) === label);
     if (!again) return;
     again.focus();
     if (a.dataset.changed) again.dataset.changed = '1'; // the rebuilt select is still the picked one

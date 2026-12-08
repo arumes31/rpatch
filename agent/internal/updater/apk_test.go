@@ -45,8 +45,9 @@ func TestApkManagerFull(t *testing.T) {
 	})
 
 	t.Run("PreFlightCheck", func(t *testing.T) {
+		// apk leaves /lib/apk/db/lock in place on idle hosts; it must not fail the check.
 		statFunc = func(name string) (os.FileInfo, error) {
-			return nil, os.ErrNotExist
+			return nil, nil
 		}
 		if err := m.PreFlightCheck(ctx); err != nil {
 			t.Errorf("PreFlightCheck failed: %v", err)

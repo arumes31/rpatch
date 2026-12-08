@@ -180,11 +180,12 @@ func RotateRefreshToken(mac, oldToken, newToken string, expiresAt time.Time) (bo
 	var rotated bool
 	err := withNodeLock(mac, func(tx *sql.Tx) error {
 		// Expired tokens and redeemed tokens past the grace period are useless.
+		// clock_timestamp(): CURRENT_TIMESTAMP is the transaction start, before the lock wait.
 		if _, err := tx.Exec(`DELETE FROM refresh_tokens WHERE mac_address = $1
-			AND (expires_at <= CURRENT_TIMESTAMP OR rotated_at <= CURRENT_TIMESTAMP - interval '2 minutes')`, mac); err != nil {
+			AND (expires_at <= clock_timestamp() OR rotated_at <= clock_timestamp() - interval '2 minutes')`, mac); err != nil {
 			return err
 		}
-		n, err := affected(tx.Exec(`UPDATE refresh_tokens SET rotated_at = CURRENT_TIMESTAMP, replaced_by = $3
+		n, err := affected(tx.Exec(`UPDATE refresh_tokens SET rotated_at = clock_timestamp(), replaced_by = $3
 			WHERE mac_address = $1 AND token_hash = $2 AND rotated_at IS NULL`, mac, oldHash, newHash))
 		if err != nil {
 			return err

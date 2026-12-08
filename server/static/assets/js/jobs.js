@@ -6,6 +6,9 @@ let jobsSeq = 0, jobsHost = null, focusFilter = false;
 function renderJobsFilter() {
   document.getElementById('jobs-host').textContent = jobsHost ? 'Host: ' + jobsHost.name : '';
   document.getElementById('jobs-all').classList.toggle('hidden', !jobsHost);
+  // The old filter's rows must not stay under the new label: drop them and any answer still on its way.
+  jobsSeq++;
+  document.getElementById('jobs').replaceChildren(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'Loading jobs…')));
 }
 
 // showHostJobs opens the Jobs tab with the job history of one host.

@@ -5,6 +5,10 @@ const baseURL = commandEl.dataset.baseUrl;
 let tokenRequest = 0; // only the newest request may write the command
 // known: the host IDs from before the shown command could be used (null: unknown).
 let known = null;
+// "Wait for the host" is off while a command (and its baseline) loads or a wait runs.
+const verifyBtn = document.getElementById('verify');
+let loadingCommand = false, verifying = false;
+const syncVerify = () => { verifyBtn.disabled = loadingCommand || verifying; };
 async function listNodes() {
   const res = await fetch('/api/v1/nodes');
   if (res.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
@@ -12,8 +16,18 @@ async function listNodes() {
   return res.json();
 }
 async function updateCommand() {
-  const expiryEl = document.getElementById('token-expiry');
   const id = ++tokenRequest;
+  known = null; // the previous command's baseline never applies to this one
+  loadingCommand = true;
+  syncVerify();
+  try {
+    await loadCommand(id);
+  } finally {
+    if (id === tokenRequest) { loadingCommand = false; syncVerify(); }
+  }
+}
+async function loadCommand(id) {
+  const expiryEl = document.getElementById('token-expiry');
   // Never leave an old (possibly used) token on screen while a new one loads.
   commandEl.textContent = 'Creating an install token…';
   expiryEl.textContent = '';
@@ -58,10 +72,10 @@ document.getElementById('copy').addEventListener('click', async (e) => {
 });
 
 // Poll /api/v1/nodes until a host that was not there before comes online.
-document.getElementById('verify').addEventListener('click', async (e) => {
+verifyBtn.addEventListener('click', async () => {
   const text = document.getElementById('verify-text');
-  const btn = e.currentTarget;
-  btn.disabled = true;
+  verifying = true;
+  syncVerify();
   try {
     const before = known || new Set((await listNodes()).map((n) => n.id));
     for (let i = 0; i < 90; i++) {
@@ -78,6 +92,7 @@ document.getElementById('verify').addEventListener('click', async (e) => {
   } catch (err) {
     if (err.message !== 'unauthorized') text.textContent = 'Could not reach the server. Click Wait for the host to try again.';
   } finally {
-    btn.disabled = false;
+    verifying = false;
+    syncVerify();
   }
 });

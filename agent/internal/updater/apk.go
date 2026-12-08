@@ -3,7 +3,6 @@ package updater
 import (
 	"bytes"
 	"context"
-	"fmt"
 )
 
 // ApkManager implements the PackageManager interface for apk (Alpine).
@@ -51,12 +50,6 @@ func (m *ApkManager) RebootRequired() bool {
 
 func (m *ApkManager) PreFlightCheck(ctx context.Context) error {
 	// Check disk space (require 500MB for Alpine)
-	if err := checkDiskSpaceFunc("/", 500*1024*1024); err != nil {
-		return err
-	}
-
-	if _, err := statFunc("/lib/apk/db/lock"); err == nil {
-		return fmt.Errorf("package manager is currently locked")
-	}
-	return nil
+	// No lock-file check: apk flocks /lib/apk/db/lock and leaves the file in place, so apk enforces its own lock.
+	return checkDiskSpaceFunc("/", 500*1024*1024)
 }

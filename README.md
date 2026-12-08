@@ -633,7 +633,9 @@ the minute is over, a correct token included.
   enrolls exactly one agent. The agent then holds its own JWT pair:
   - refresh tokens are single-use: a retry with the same token within 2 minutes
     (an agent that lost the answer) gets a fresh pair that replaces the first
-    one; a later reuse revokes all tokens of that host;
+    one, but only while that first successor is still unused; any other reuse,
+    including one within 2 minutes after the successor was redeemed, revokes
+    all tokens of that host;
   - a host ID is never handed out twice while it is enrolled.
 - **Agent connections.** The WebSocket binds the node identity to the token. A
   revoked host is disconnected and cannot reconnect.
