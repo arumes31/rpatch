@@ -27,7 +27,7 @@ var enrolled sync.Map
 
 func init() {
 	auth.SetTestSecrets()
-	isEnrolled = func(mac string) (bool, error) {
+	isEnrolled = func(mac string, _ time.Time) (bool, error) {
 		_, ok := enrolled.Load(mac)
 		return ok, nil
 	}

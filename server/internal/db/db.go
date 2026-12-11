@@ -199,7 +199,11 @@ func RotateRefreshToken(mac, oldToken, newToken string, expiresAt time.Time) (bo
 				return err
 			}
 			if n == 0 {
-				_, err := tx.Exec("DELETE FROM refresh_tokens WHERE mac_address = $1", mac)
+				if _, err := tx.Exec("DELETE FROM refresh_tokens WHERE mac_address = $1", mac); err != nil {
+					return err
+				}
+				// The thief may also hold an access token: IsEnrolled refuses those issued until now.
+				_, err := tx.Exec("UPDATE node_enrollments SET tokens_valid_after = clock_timestamp() WHERE mac_address = $1", mac)
 				return err
 			}
 			if _, err := tx.Exec("UPDATE refresh_tokens SET replaced_by = $3 WHERE mac_address = $1 AND token_hash = $2", mac, oldHash, newHash); err != nil {
@@ -232,15 +236,17 @@ func RevokeEnrollment(mac string) error {
 	})
 }
 
-// IsEnrolled reports whether mac holds a current, unexpired enrollment claim.
-// Revocation deletes the claim, so this is the check that makes a revoked
-// node's still-unexpired access token useless.
-func IsEnrolled(mac string) (bool, error) {
+// IsEnrolled reports whether mac holds a current, unexpired enrollment claim
+// and a token issued at issuedAt is still valid for it. Revocation deletes the
+// claim and refresh token theft sets tokens_valid_after, so this is the check
+// that makes a revoked node's still-unexpired access token useless.
+func IsEnrolled(mac string, issuedAt time.Time) (bool, error) {
 	if DB == nil {
 		return false, errNoDB
 	}
 	var enrolled bool
-	err := DB.QueryRow("SELECT EXISTS(SELECT 1 FROM node_enrollments WHERE mac_address = $1 AND expires_at > CURRENT_TIMESTAMP)", mac).Scan(&enrolled)
+	err := DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM node_enrollments WHERE mac_address = $1 AND expires_at > CURRENT_TIMESTAMP
+		AND (tokens_valid_after IS NULL OR tokens_valid_after < $2))`, mac, issuedAt).Scan(&enrolled)
 	return enrolled, err
 }
 

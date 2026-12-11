@@ -18,6 +18,7 @@ import (
 // requests that change state must come from the same origin.
 func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store") // admin data must not land in shared or browser caches
 		if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
 			if os.Getenv("ADMIN_TOKEN") == "" {
 				http.Error(w, "Unauthorized - Server Configuration Error", http.StatusUnauthorized)
@@ -65,6 +66,9 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
+		if proxy.Scheme(r) == "https" {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -104,6 +108,11 @@ func (rl *RateLimiter) allow(ip string) bool {
 			if now.Sub(v.start) >= rl.window {
 				delete(rl.clients, k)
 			}
+		}
+		// A flood from more addresses than this within one window: start over
+		// rather than grow; such an attacker gains little from fresh counters.
+		if len(rl.clients) > 100000 {
+			clear(rl.clients)
 		}
 	}
 	w, ok := rl.clients[ip]

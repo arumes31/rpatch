@@ -37,3 +37,7 @@ docs/
 
 # Claude Code subagent worktrees
 .claude/worktrees/
+
+# Secrets
+.env
+*.pem

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -28,8 +29,9 @@ func TestVerifyCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := CommandPubKey
-	t.Cleanup(func() { CommandPubKey = old })
+	old, oldFile := CommandPubKey, seenCommandsFile
+	t.Cleanup(func() { CommandPubKey, seenCommandsFile = old, oldFile })
+	seenCommandsFile = filepath.Join(t.TempDir(), "seen-commands.json")
 
 	now := time.Now()
 	base := CommandPayload{ID: "job", Action: "apply_updates", Packages: []string{"curl"}, NodeID: "node-1", ExpiresAt: now.Add(time.Minute).Unix()}
@@ -46,6 +48,13 @@ func TestVerifyCommand(t *testing.T) {
 	}
 	if err := verifyCommand(valid, "node-1", now); err == nil {
 		t.Fatal("replayed command accepted")
+	}
+	// An agent restart forgets the in-memory cache but reloads the file.
+	seenCommandsMu.Lock()
+	seenCommands, seenCommandsLoaded = map[string]time.Time{}, false
+	seenCommandsMu.Unlock()
+	if err := verifyCommand(valid, "node-1", now); err == nil {
+		t.Fatal("command replayed after restart accepted")
 	}
 
 	// A 64-byte signature encodes to 86 Base64 characters plus "==": the last

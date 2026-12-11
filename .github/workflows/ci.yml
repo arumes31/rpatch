@@ -35,7 +35,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Modules live in server/ and agent/; without this the Go cache is skipped.
           cache-dependency-path: |
             server/go.sum
@@ -66,7 +66,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Modules live in server/ and agent/; without this the Go cache is skipped.
           cache-dependency-path: |
             server/go.sum
@@ -117,7 +117,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Modules live in server/ and agent/; without this the Go cache is skipped.
           cache-dependency-path: |
             server/go.sum
@@ -162,7 +162,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Modules live in server/ and agent/; without this the Go cache is skipped.
           cache-dependency-path: |
             server/go.sum
@@ -237,7 +237,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Modules live in server/ and agent/; without this the Go cache is skipped.
           cache-dependency-path: |
             server/go.sum
@@ -258,7 +258,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           # Modules live in server/ and agent/; without this the Go cache is skipped.
           cache-dependency-path: |
             server/go.sum

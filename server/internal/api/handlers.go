@@ -96,8 +96,15 @@ func HandleSetupRoute(w http.ResponseWriter, r *http.Request) {
 		AuthMiddleware(HandleSetup)(w, r)
 		return
 	}
+	// Wrong install tokens count against the same per-IP budget as wrong Bearer tokens.
+	ip := clientIP(r)
+	if badTokenLimiter.full(ip) {
+		tooManyRequests(w)
+		return
+	}
 	nonce, ok := auth.ValidateSetupToken(groupParam(r), token, time.Now())
 	if !ok {
+		badTokenLimiter.allow(ip)
 		http.Error(w, "Invalid or expired install token", http.StatusUnauthorized)
 		return
 	}

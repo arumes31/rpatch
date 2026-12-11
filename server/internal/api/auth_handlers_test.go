@@ -141,7 +141,7 @@ func TestHandleRevokeEnrollment(t *testing.T) {
 }
 
 func TestAuthHandlersRejectInvalidNodeIDs(t *testing.T) {
-	for _, mac := range []string{"", strings.Repeat("a", 51), "node id", "node\nforged", "node/../x"} {
+	for _, mac := range []string{"", strings.Repeat("a", 51), "node id", "node\nforged", "node/../x", ".", "..", "-node"} {
 		login, err := json.Marshal(signedLogin(mac, time.Now().Format(time.RFC3339)))
 		if err != nil {
 			t.Fatal(err)
@@ -299,6 +299,7 @@ func TestHandleAgentRefreshRotation(t *testing.T) {
 					consume.WillReturnResult(sqlmock.NewResult(0, 0))
 					mock.ExpectExec("DELETE FROM refresh_tokens s USING").WithArgs("node", digest).WillReturnResult(sqlmock.NewResult(0, 0))
 					mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1$`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 2))
+					mock.ExpectExec("UPDATE node_enrollments SET tokens_valid_after").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
 					mock.ExpectCommit()
 				default:
 					consume.WillReturnResult(sqlmock.NewResult(0, 1))

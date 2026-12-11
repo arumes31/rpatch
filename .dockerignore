@@ -2,3 +2,5 @@
 data
 **/coverage.out
 **/*.exe
+.env
+*.pem

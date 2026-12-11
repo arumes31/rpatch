@@ -131,6 +131,9 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if n := countTokens(); n != 0 {
 		t.Fatalf("%d refresh tokens survived reuse revocation", n)
 	}
+	if ok, err := IsEnrolled(mac, time.Now().Add(-time.Second)); err != nil || ok {
+		t.Fatalf("access token issued before the reuse still accepted: %v %v", ok, err)
+	}
 	if err := EnrollNode(mac, "nonce-4", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("enrollment after reuse revocation: %v", err)
 	}

@@ -35,7 +35,7 @@ func validateNotifications(n *db.Notifications) string {
 	}
 	for name, u := range map[string]string{"Slack": n.SlackURL, "Discord": n.DiscordURL, "Teams": n.TeamsURL} {
 		if u != "" && webhooks.ValidateURL(u) != nil {
-			return name + ": the webhook URL must be an http(s) URL of a public host"
+			return name + ": the webhook URL must be an https URL of a public host"
 		}
 	}
 	if n.SMTPPort != "" {

@@ -1,6 +1,6 @@
 module github.com/arumes31/rpatch/agent
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/coreos/go-systemd/v22 v22.7.0
@@ -9,4 +9,4 @@ require (
 	golang.org/x/sys v0.50.0
 )
 
-require golang.org/x/net v0.63.0 // indirect
+require golang.org/x/net v0.64.0 // indirect

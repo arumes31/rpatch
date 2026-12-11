@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -40,17 +41,18 @@ type TokenPair struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
-// MinJWTSecret is the shortest JWT_SECRET the server starts with.
+// MinJWTSecret is the shortest JWT_SECRET, REGISTRATION_SECRET and (when
+// set) ADMIN_TOKEN the server starts with.
 const MinJWTSecret = 32
 
 // InitSecrets loads the secrets from the environment. The server main calls
-// it and stops when one is missing or JWT_SECRET is too short; tests use
-// SetTestSecrets.
+// it and stops when one is missing or too short; tests use SetTestSecrets.
 func InitSecrets() {
 	registrationSecret = []byte(os.Getenv("REGISTRATION_SECRET"))
 	jwtSecret = []byte(os.Getenv("JWT_SECRET"))
-	if len(registrationSecret) == 0 || len(jwtSecret) < MinJWTSecret {
-		panic(fmt.Sprintf("REGISTRATION_SECRET must be set and JWT_SECRET must have at least %d characters", MinJWTSecret))
+	adminToken := os.Getenv("ADMIN_TOKEN") // unset locks the admin API, which is allowed
+	if len(registrationSecret) < MinJWTSecret || len(jwtSecret) < MinJWTSecret || (adminToken != "" && len(adminToken) < MinJWTSecret) {
+		panic(fmt.Sprintf("JWT_SECRET, REGISTRATION_SECRET and ADMIN_TOKEN (when set) must have at least %d characters", MinJWTSecret))
 	}
 }
 
@@ -228,11 +230,55 @@ const (
 	AdminSessionDuration = 12 * time.Hour
 )
 
-// NewAdminSession returns a signed admin session token.
-func NewAdminSession() (string, error) {
+// adminTokenTag binds a session to the ADMIN_TOKEN it was signed in with,
+// so changing ADMIN_TOKEN ends every existing session.
+func adminTokenTag(adminToken string) string {
+	h := hmac.New(sha256.New, jwtSecret)
+	_, _ = h.Write([]byte("admin-session|" + adminToken)) // hash.Hash.Write never returns an error.
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+var (
+	revokedMu       sync.Mutex
+	revokedSessions = map[string]time.Time{} // jti -> session expiry
+)
+
+// RevokeAdminSession makes a session token invalid before it expires (logout).
+// shortcut: revocations live in memory and are lost on a server restart; persist them if copied cookies must stay dead across restarts.
+func RevokeAdminSession(tokenStr string) {
+	claims, err := ValidateToken(tokenStr)
+	if err != nil {
+		return
+	}
+	jti, _ := (*claims)["jti"].(string)
+	exp, err := claims.GetExpirationTime()
+	if jti == "" || err != nil || exp == nil {
+		return
+	}
+	revokedMu.Lock()
+	defer revokedMu.Unlock()
+	now := time.Now()
+	for k, e := range revokedSessions {
+		if !now.Before(e) {
+			delete(revokedSessions, k)
+		}
+	}
+	revokedSessions[jti] = exp.Time
+}
+
+func sessionRevoked(jti string) bool {
+	revokedMu.Lock()
+	defer revokedMu.Unlock()
+	_, ok := revokedSessions[jti]
+	return ok
+}
+
+// NewAdminSession returns a signed admin session token bound to adminToken.
+func NewAdminSession(adminToken string) (string, error) {
 	now := time.Now()
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub": "admin",
+		"tok": adminTokenTag(adminToken),
 		"aud": AdminAudience,
 		"typ": TokenTypeAdmin,
 		"jti": randomHex(16),
@@ -242,10 +288,16 @@ func NewAdminSession() (string, error) {
 	return token.SignedString(jwtSecret)
 }
 
-// ValidAdminSession reports whether tokenStr is an unexpired admin session.
-func ValidAdminSession(tokenStr string) bool {
+// ValidAdminSession reports whether tokenStr is an unexpired, unrevoked admin
+// session signed in with adminToken.
+func ValidAdminSession(tokenStr, adminToken string) bool {
 	claims, err := ValidateToken(tokenStr)
 	if err != nil || (*claims)["typ"] != TokenTypeAdmin {
+		return false
+	}
+	tag, _ := (*claims)["tok"].(string)
+	jti, _ := (*claims)["jti"].(string)
+	if !hmac.Equal([]byte(tag), []byte(adminTokenTag(adminToken))) || jti == "" || sessionRevoked(jti) {
 		return false
 	}
 	aud, err := claims.GetAudience()
