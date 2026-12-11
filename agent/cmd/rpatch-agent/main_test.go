@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -83,9 +84,10 @@ func TestRunAgentWithoutTokensWaitsForEnrollment(t *testing.T) {
 func TestSessionRoundTrip(t *testing.T) {
 	useTempResults(t)
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	oldKey := CommandPubKey
-	t.Cleanup(func() { CommandPubKey = oldKey })
+	oldKey, oldSeen := CommandPubKey, seenCommandsFile
+	t.Cleanup(func() { CommandPubKey, seenCommandsFile = oldKey, oldSeen })
 	CommandPubKey = base64.StdEncoding.EncodeToString(pub)
+	seenCommandsFile = filepath.Join(t.TempDir(), "seen-commands.json")
 
 	got := make(chan WSMessage, 4)
 	acks := make(chan string, 1)
