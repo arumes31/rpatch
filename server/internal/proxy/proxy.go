@@ -9,23 +9,39 @@ import (
 	"strings"
 )
 
-// IsTrusted checks if the remote address matches the TRUSTED_PROXY environment variable.
+// IsTrusted checks if the remote address matches TRUSTED_PROXY: a
+// comma-separated list of IPs, CIDRs (e.g. a Docker network whose proxy IP
+// changes) or hostnames.
 func IsTrusted(remoteAddr string) bool {
-	trustedProxy := os.Getenv("TRUSTED_PROXY")
-	if trustedProxy == "" {
-		return false
-	}
 	// Strip the port if present ("[fd00::2]:5555" -> "fd00::2").
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
-	trustedProxy = strings.TrimSuffix(strings.TrimPrefix(trustedProxy, "["), "]")
-	hostIP, trustedIP := net.ParseIP(host), net.ParseIP(trustedProxy)
-	if hostIP == nil || trustedIP == nil {
-		return host == trustedProxy // not an IP (a hostname): exact match
+	hostIP := net.ParseIP(host)
+	for _, trusted := range strings.Split(os.Getenv("TRUSTED_PROXY"), ",") {
+		trusted = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(trusted), "["), "]")
+		if trusted == "" {
+			continue
+		}
+		if _, network, err := net.ParseCIDR(trusted); err == nil {
+			if hostIP != nil && network.Contains(hostIP) {
+				return true
+			}
+			continue
+		}
+		trustedIP := net.ParseIP(trusted)
+		if hostIP == nil || trustedIP == nil {
+			if host == trusted { // not an IP (a hostname): exact match
+				return true
+			}
+			continue
+		}
+		if hostIP.Equal(trustedIP) {
+			return true
+		}
 	}
-	return hostIP.Equal(trustedIP)
+	return false
 }
 
 // Scheme returns the scheme the client used to reach the server. The

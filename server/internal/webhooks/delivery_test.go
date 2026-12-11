@@ -100,7 +100,7 @@ func TestWebhookErrorsHideTheURL(t *testing.T) {
 }
 
 func TestURLValidationRejectsLocalAndUnsupportedDestinations(t *testing.T) {
-	for _, u := range []string{"%", "ftp://example.com", "http://localhost", "http://127.0.0.1:8080", "http://10.0.0.1", "http://169.254.169.254"} {
+	for _, u := range []string{"%", "ftp://example.com", "http://localhost", "http://127.0.0.1:8080", "http://10.0.0.1", "http://169.254.169.254", "http://example.com/hook"} {
 		if ValidateURL(u) == nil {
 			t.Errorf("accepted %q", u)
 		}

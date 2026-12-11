@@ -21,7 +21,7 @@ func validAdminToken(token string) bool {
 func hasAdminSession(r *http.Request) bool {
 	c, err := r.Cookie(SessionCookie)
 	// Unsetting ADMIN_TOKEN locks the UI, including existing sessions.
-	return err == nil && os.Getenv("ADMIN_TOKEN") != "" && auth.ValidAdminSession(c.Value)
+	return err == nil && os.Getenv("ADMIN_TOKEN") != "" && auth.ValidAdminSession(c.Value, os.Getenv("ADMIN_TOKEN"))
 }
 
 // sameOrigin rejects cross-site requests that ride on the session cookie.
@@ -69,7 +69,7 @@ func HandleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	session, err := auth.NewAdminSession()
+	session, err := auth.NewAdminSession(os.Getenv("ADMIN_TOKEN"))
 	if err != nil {
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
@@ -89,9 +89,11 @@ func HandleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
-	// shortcut: the session JWT stays valid until expiry (12h) if copied; add a server-side revocation list if sessions must die on logout.
 	if hasAdminSession(r) { // no audit entries for sessionless requests
 		recordAudit(r, "ui", "sign-out", "", "")
+	}
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		auth.RevokeAdminSession(c.Value) // a copied cookie must not outlive the logout
 	}
 	setSessionCookie(w, "", -1)
 	w.WriteHeader(http.StatusNoContent)

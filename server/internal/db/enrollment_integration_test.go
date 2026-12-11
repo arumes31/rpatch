@@ -125,11 +125,15 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if _, err := conn.Exec(`UPDATE refresh_tokens SET rotated_at = CURRENT_TIMESTAMP - interval '3 minutes' WHERE mac_address = $1 AND rotated_at IS NOT NULL`, mac); err != nil {
 		t.Fatal(err)
 	}
+	issued := time.Now().Truncate(time.Second) // an access token's iat before the reuse
 	if ok, err := RotateRefreshToken(mac, "token-1", "late", expires); err != nil || ok {
 		t.Fatalf("reuse after the grace period = %v, %v", ok, err)
 	}
 	if n := countTokens(); n != 0 {
 		t.Fatalf("%d refresh tokens survived reuse revocation", n)
+	}
+	if ok, err := IsEnrolled(mac, issued); err != nil || ok {
+		t.Fatalf("access token issued before the reuse still accepted: %v %v", ok, err)
 	}
 	if err := EnrollNode(mac, "nonce-4", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("enrollment after reuse revocation: %v", err)

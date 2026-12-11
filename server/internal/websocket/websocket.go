@@ -77,14 +77,16 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID, err := claims.GetSubject()
-	if err != nil || nodeID == "" {
+	iat, iatErr := claims.GetIssuedAt()
+	if err != nil || nodeID == "" || iatErr != nil || iat == nil {
 		http.Error(w, "Unauthorized - Invalid Token", http.StatusUnauthorized)
 		return
 	}
+	issuedAt := iat.Time
 
 	// The access token outlives an enrollment revocation by up to its lifetime,
 	// so the enrollment claim is the authority on whether the node may connect.
-	enrolled, err := isEnrolled(nodeID)
+	enrolled, err := isEnrolled(nodeID, issuedAt)
 	if err != nil {
 		log.Printf("Enrollment lookup for %q failed: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
 		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
@@ -158,7 +160,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				// ran between the upgrade and the registration found nothing
 				// to disconnect. Revocation deletes the claim before it
 				// disconnects, so one of the two always sees the other.
-				if ok, err := isEnrolled(nodeID); err != nil || !ok {
+				if ok, err := isEnrolled(nodeID, issuedAt); err != nil || !ok {
 					fleet.Registry.UnregisterConn(nodeID, conn)
 					_ = conn.WriteControl(websocket.CloseMessage,
 						websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "enrollment revoked"),

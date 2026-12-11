@@ -2,6 +2,7 @@ package api
 
 import (
 	"compress/gzip"
+	"crypto/tls"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,16 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 	if rr.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Error("missing nosniff")
+	}
+	if rr.Header().Get("Strict-Transport-Security") != "" {
+		t.Error("HSTS over plain http")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.TLS = &tls.ConnectionState{}
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if !strings.HasPrefix(rr.Header().Get("Strict-Transport-Security"), "max-age=") {
+		t.Error("missing HSTS over https")
 	}
 }
 

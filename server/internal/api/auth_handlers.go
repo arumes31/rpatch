@@ -18,8 +18,9 @@ import (
 const maxAuthBodyBytes = 64 << 10
 
 // validNodeID matches agent node IDs (UUIDs) and MAC addresses within the
-// 50 characters that nodes.mac_address stores.
-var validNodeID = regexp.MustCompile(`^[A-Za-z0-9:._-]{1,50}$`)
+// 50 characters that nodes.mac_address stores. The first character is
+// alphanumeric so "." and ".." cannot become URL path segments.
+var validNodeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._-]{0,49}$`)
 
 type LoginRequest struct {
 	MAC       string `json:"mac"`
@@ -138,6 +139,8 @@ func HandleAgentRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !rotated {
+		// Theft: drop a connection the thief may hold (the database already refuses its access tokens).
+		fleet.Registry.Disconnect(req.MAC)
 		http.Error(w, "Invalid or expired refresh token", http.StatusUnauthorized)
 		return
 	}

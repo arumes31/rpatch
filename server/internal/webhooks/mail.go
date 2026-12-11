@@ -118,11 +118,17 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 			return err
 		}
 	}
-	if auth != nil {
+	if _, isTLS := c.TLSConnectionState(); !isTLS {
 		// PlainAuth allows plaintext to localhost; never send credentials without TLS.
-		if _, isTLS := c.TLSConnectionState(); !isTLS {
+		if auth != nil {
 			return errors.New("SMTP server offers no STARTTLS; not sending credentials")
 		}
+		// Alerts name hosts and failed packages: plaintext only to a relay on this machine.
+		if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			return errors.New("SMTP server offers no STARTTLS; not sending mail in plaintext")
+		}
+	}
+	if auth != nil {
 		if err := c.Auth(auth); err != nil {
 			return err
 		}

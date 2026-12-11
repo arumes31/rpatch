@@ -95,9 +95,37 @@ func TestAuthMiddlewareSession(t *testing.T) {
 	}
 }
 
+func TestAdminSessionEnds(t *testing.T) {
+	auth.SetTestSecrets()
+	t.Setenv("ADMIN_TOKEN", "secret-admin")
+	get := func(c *http.Cookie) int {
+		req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/api/v1/nodes", nil)
+		req.AddCookie(c)
+		rr := httptest.NewRecorder()
+		AuthMiddleware(okHandler)(rr, req)
+		return rr.Code
+	}
+	cookie := loginCookie(t)
+	t.Setenv("ADMIN_TOKEN", "rotated-admin")
+	if got := get(cookie); got != http.StatusUnauthorized {
+		t.Errorf("session after ADMIN_TOKEN change: got %d", got)
+	}
+	t.Setenv("ADMIN_TOKEN", "secret-admin")
+	if got := get(cookie); got != http.StatusOK {
+		t.Fatalf("session before logout: got %d", got)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://rpatch.test/api/v1/admin/logout", nil)
+	req.Header.Set("Origin", "http://rpatch.test")
+	req.AddCookie(cookie)
+	HandleAdminLogout(httptest.NewRecorder(), req)
+	if got := get(cookie); got != http.StatusUnauthorized {
+		t.Errorf("copied cookie after logout: got %d", got)
+	}
+}
+
 func TestAdminSessionIsNotAnAgentToken(t *testing.T) {
 	auth.SetTestSecrets()
-	s, err := auth.NewAdminSession()
+	s, err := auth.NewAdminSession("secret-admin")
 	if err != nil {
 		t.Fatal(err)
 	}

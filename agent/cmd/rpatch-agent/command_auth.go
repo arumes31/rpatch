@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -52,9 +53,54 @@ func commandMessage(cmd CommandPayload) ([]byte, error) {
 }
 
 var (
-	seenCommandsMu sync.Mutex
-	seenCommands   = map[string]time.Time{}
+	seenCommandsMu     sync.Mutex
+	seenCommands       = map[string]time.Time{}
+	seenCommandsLoaded bool
+	// seenCommandsFile keeps the replay cache across agent restarts: a signed
+	// reboot or update_agent restarts the agent well within the command lifetime.
+	seenCommandsFile = filepath.Join(filepath.Dir(getTokenFile()), "seen-commands.json")
 )
+
+// loadSeenCommands reads the persisted replay cache once. Caller holds seenCommandsMu.
+func loadSeenCommands() {
+	if seenCommandsLoaded {
+		return
+	}
+	seenCommandsLoaded = true
+	data, err := os.ReadFile(seenCommandsFile) // #nosec G304 -- fixed agent state path.
+	if err != nil {
+		return
+	}
+	var saved map[string]int64 // base64 signature -> unix expiry
+	if json.Unmarshal(data, &saved) != nil {
+		return
+	}
+	for k, exp := range saved {
+		if sig, err := base64.StdEncoding.DecodeString(k); err == nil {
+			seenCommands[string(sig)] = time.Unix(exp, 0)
+		}
+	}
+}
+
+// saveSeenCommands persists the replay cache atomically. Caller holds seenCommandsMu.
+func saveSeenCommands() error {
+	saved := make(map[string]int64, len(seenCommands))
+	for k, exp := range seenCommands {
+		saved[base64.StdEncoding.EncodeToString([]byte(k))] = exp.Unix()
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(seenCommandsFile), 0700); err != nil {
+		return err
+	}
+	tmp := seenCommandsFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, seenCommandsFile)
+}
 
 // verifyCommand enforces command signatures when COMMAND_PUB_KEY is set.
 // Without a key, commands are accepted for backwards compatibility (a warning
@@ -96,6 +142,7 @@ func verifyCommand(cmd CommandPayload, nodeID string, now time.Time) error {
 	replayKey := string(sig)
 	seenCommandsMu.Lock()
 	defer seenCommandsMu.Unlock()
+	loadSeenCommands()
 	for k, exp := range seenCommands {
 		if !now.Before(exp) {
 			delete(seenCommands, k)
@@ -105,5 +152,10 @@ func verifyCommand(cmd CommandPayload, nodeID string, now time.Time) error {
 		return errors.New("command replayed")
 	}
 	seenCommands[replayKey] = expires
+	if err := saveSeenCommands(); err != nil {
+		// Fail closed: a command that is not recorded could be replayed after a restart.
+		delete(seenCommands, replayKey)
+		return fmt.Errorf("persist replay cache: %w", err)
+	}
 	return nil
 }

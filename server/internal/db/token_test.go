@@ -126,7 +126,7 @@ func TestFailsClosedWithoutDatabase(t *testing.T) {
 	if ok, err := RotateRefreshToken("node", "old", "new", expires); ok || !errors.Is(err, errNoDB) {
 		t.Fatalf("RotateRefreshToken: %v %v", ok, err)
 	}
-	if ok, err := IsEnrolled("node"); ok || !errors.Is(err, errNoDB) {
+	if ok, err := IsEnrolled("node", time.Now()); ok || !errors.Is(err, errNoDB) {
 		t.Fatalf("IsEnrolled: %v %v", ok, err)
 	}
 }
@@ -169,6 +169,7 @@ func TestRotateRefreshToken(t *testing.T) {
 		mock.ExpectExec(redeem).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec(retry).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1$`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 2))
+		mock.ExpectExec("UPDATE node_enrollments SET tokens_valid_after").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 		if ok, err := RotateRefreshToken("node", "old", "new", expires); err != nil || ok {
 			t.Fatalf("RotateRefreshToken = %v, %v", ok, err)
@@ -213,17 +214,18 @@ func TestConsumeNonce(t *testing.T) {
 func TestIsEnrolled(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		mock := tokenDatabase(t)
+		iat := time.Now()
 		for _, want := range []bool{true, false} {
-			mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM node_enrollments`).WithArgs("node").
+			mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM node_enrollments`).WithArgs("node", iat).
 				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(want))
-			got, err := IsEnrolled("node")
+			got, err := IsEnrolled("node", iat)
 			if err != nil || got != want {
 				t.Fatalf("IsEnrolled = %v, %v; want %v", got, err, want)
 			}
 		}
-		mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM node_enrollments`).WithArgs("node").
+		mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM node_enrollments`).WithArgs("node", iat).
 			WillReturnError(errors.New("unavailable"))
-		if _, err := IsEnrolled("node"); err == nil {
+		if _, err := IsEnrolled("node", iat); err == nil {
 			t.Fatal("lookup error was swallowed")
 		}
 	})

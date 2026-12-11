@@ -46,7 +46,7 @@ func TestMigrationsDeleteNodeKeepsJobs(t *testing.T) {
 	if err := DeleteNode("n1"); !errors.Is(err, ErrNodeBusy) {
 		t.Fatalf("open job: %v", err)
 	}
-	if ok, err := IsEnrolled("n1"); err != nil || !ok {
+	if ok, err := IsEnrolled("n1", time.Now()); err != nil || !ok {
 		t.Fatalf("a busy host must stay enrolled: %v %v", ok, err)
 	}
 	if err := RecordResult("n1", job, "check_updates", true, "", "ok", false, 0, -1, 0, nil); err != nil {
@@ -65,7 +65,7 @@ func TestMigrationsDeleteNodeKeepsJobs(t *testing.T) {
 	if j, err := GetJob(job); err != nil || j.Hostname != "web-1" {
 		t.Fatalf("GetJob: %+v %v", j, err)
 	}
-	if ok, err := IsEnrolled("n1"); err != nil || ok {
+	if ok, err := IsEnrolled("n1", time.Now()); err != nil || ok {
 		t.Fatalf("deleted host still enrolled: %v %v", ok, err)
 	}
 	// A heartbeat that arrives after the delete must not bring the host back.

@@ -9,8 +9,9 @@ import (
 func TestSecretsInitialization(t *testing.T) {
 	oldRegistration, oldJWT := registrationSecret, jwtSecret
 	t.Cleanup(func() { registrationSecret, jwtSecret = oldRegistration, oldJWT })
-	t.Setenv("REGISTRATION_SECRET", "registration-test-value")
+	t.Setenv("REGISTRATION_SECRET", "registration-test-value-32-chars!")
 	t.Setenv("JWT_SECRET", "jwt-test-value-with-32-characters")
+	t.Setenv("ADMIN_TOKEN", "")
 	InitSecrets()
 	token, err := GenerateAgentJWT("node")
 	if err != nil {
@@ -19,13 +20,21 @@ func TestSecretsInitialization(t *testing.T) {
 	if _, err := ValidateToken(token); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("JWT_SECRET", "shorter-than-32-characters")
-	defer func() {
-		if recover() == nil {
-			t.Error("a short secret must fail startup")
-		}
-	}()
-	InitSecrets()
+	for name, env := range map[string][2]string{
+		"short JWT_SECRET":          {"JWT_SECRET", "shorter-than-32-characters"},
+		"short REGISTRATION_SECRET": {"REGISTRATION_SECRET", "short-registration"},
+		"short ADMIN_TOKEN":         {"ADMIN_TOKEN", "short-admin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(env[0], env[1])
+			defer func() {
+				if recover() == nil {
+					t.Error("a short secret must fail startup")
+				}
+			}()
+			InitSecrets()
+		})
+	}
 }
 
 func TestRejectsUntrustedTokens(t *testing.T) {

@@ -466,6 +466,14 @@ func awaitReconnect(ctx context.Context, n db.Node) {
 	}
 }
 
+// clip returns s cut to at most n characters (VARCHAR(n) counts characters).
+func clip(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
 // HandleHeartbeat stores an agent's heartbeat and completes pending reboots
 // of a node that came back with a new boot ID.
 func HandleHeartbeat(nodeID string, p models.HeartbeatPayload) {
@@ -481,7 +489,9 @@ func HandleHeartbeat(nodeID string, p models.HeartbeatPayload) {
 		d := int(max(min(p.Time-now().Unix(), 1<<30), -1<<30))
 		skew = &d
 	}
-	confirmed, err := db.UpdateHeartbeat(nodeID, p.Hostname, p.OS, p.OSVersion, p.Kernel, p.BootID, p.AgentVersion, p.RebootNeeded, metrics, skew)
+	// Clipped to the column sizes: an overlong value would make the whole upsert fail.
+	confirmed, err := db.UpdateHeartbeat(nodeID, clip(p.Hostname, 255), clip(p.OS, 100), clip(p.OSVersion, 100),
+		clip(p.Kernel, 100), clip(p.BootID, 64), clip(p.AgentVersion, 50), p.RebootNeeded, metrics, skew)
 	if err != nil {
 		log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
 	}

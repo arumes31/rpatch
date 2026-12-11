@@ -34,6 +34,18 @@ func TestScheme(t *testing.T) {
 	}
 }
 
+func TestIsTrustedListAndCIDR(t *testing.T) {
+	t.Setenv("TRUSTED_PROXY", "192.0.2.1, 172.18.0.0/16,fd00::/64")
+	for remote, want := range map[string]bool{
+		"192.0.2.1:1": true, "172.18.4.2:1": true, "[fd00::9]:1": true,
+		"172.19.0.1:1": false, "192.0.2.2:1": false, "[fd01::1]:1": false,
+	} {
+		if got := IsTrusted(remote); got != want {
+			t.Errorf("IsTrusted(%q)=%v want %v", remote, got, want)
+		}
+	}
+}
+
 func TestIsTrustedIPv6(t *testing.T) {
 	for _, trusted := range []string{"fd00::2", "[fd00::2]", "fd00:0::2"} {
 		t.Setenv("TRUSTED_PROXY", trusted)

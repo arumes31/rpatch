@@ -227,8 +227,10 @@ admin network the agent paths reach rpatch, and every other path returns
 Then set **`TRUSTED_PROXY`** in `.env` to the proxy's IP address *as the rpatch
 container sees it*. With the default port mapping that is usually the Docker
 bridge gateway, for example `172.17.0.1`; check `docker compose logs server` for
-the remote address. With it, rpatch takes the scheme (for HTTPS install
-commands) and the client IP (for login rate limits) from the proxy headers.
+the remote address. If that address can change, give the Docker network as a
+CIDR (`172.18.0.0/16`) or a comma-separated list. With it, rpatch takes the
+scheme (for HTTPS install commands and HSTS) and the client IP (for login rate
+limits) from the proxy headers.
 
 ### Single sign-on instead of IP rules
 
@@ -430,7 +432,8 @@ Notifications are off until you turn them on. Open **Notifications** in the
 menu, enter the Slack, Discord or Teams webhook URLs and, for mail, the SMTP
 server with sender and recipients, tick **Send notifications** and save. The
 SMTP password is stored in the database and never shown again. Webhook URLs
-must point to a public address.
+must be `https://` URLs of a public address. Mail is only sent over STARTTLS,
+except to a relay on `localhost`.
 
 Upgrading from a version that used `SLACK_WEBHOOK_URL`, `SMTP_HOST` and the
 related variables: at its first start the new version copies them to the
@@ -497,11 +500,11 @@ an invalid file changes nothing.
 | :--- | :---: | :--- |
 | `DB_URL` | ✓ | PostgreSQL URL. The compose file builds it from `POSTGRES_PASSWORD`. |
 | `JWT_SECRET` | ✓ | Signs agent tokens and admin sessions. Random, at least 32 characters; the server does not start with a shorter one. |
-| `REGISTRATION_SECRET` | ✓ | Signs install tokens and enrollment grants. |
-| `ADMIN_TOKEN` | ✓ | Dashboard login and API bearer token. The UI and admin API are locked while it is unset. |
+| `REGISTRATION_SECRET` | ✓ | Signs install tokens and enrollment grants. At least 32 characters. |
+| `ADMIN_TOKEN` | ✓ | Dashboard login and API bearer token, at least 32 characters. The UI and admin API are locked while it is unset. |
 | `BASE_URL` | ✓ | External URL, e.g. `https://patch.example.com`. Must be HTTPS except for loopback. Used in install commands. |
 | `COMMAND_SIGNING_KEY` | | Base64 Ed25519 seed (see setup step 3). Agents then only run jobs signed for them. |
-| `TRUSTED_PROXY` | | IP of the reverse proxy as the container sees it. Its `X-Forwarded-Proto`/`-For` are trusted. |
+| `TRUSTED_PROXY` | | IP of the reverse proxy as the container sees it, or a comma-separated list of IPs/CIDRs. Its `X-Forwarded-Proto`/`-For` are trusted. |
 | `RPATCH_CONTROL_HOST` | | Hostname of the host running rpatch; it is patched last. |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | | Serve HTTPS directly (TLS 1.2+) instead of behind a TLS proxy. Paths inside the container. |
 | `PORT` | | Listen port inside the container. Default `8080`. |
@@ -563,7 +566,8 @@ find backups -name 'rpatch-*.sql.gz' -mtime +14 -delete
 ```
 
 Also keep `.env` and `command-key.pem`. Without `JWT_SECRET` every agent has to
-be reinstalled.
+be reinstalled. The dumps hold the SMTP password and webhook URLs in clear
+text: keep them on encrypted storage or encrypt them (e.g. `age`, `gpg`).
 
 **Restore** into an empty database:
 
@@ -584,7 +588,7 @@ fails.
 
 | Secret | Effect of rotating it |
 | :--- | :--- |
-| `ADMIN_TOKEN` | Use the new token from now on. Existing browser sessions stay valid until they expire (12 h). |
+| `ADMIN_TOKEN` | Use the new token from now on. Existing browser sessions end; sign in again. |
 | `REGISTRATION_SECRET` | Unused install commands stop working. Nothing else changes. |
 | `JWT_SECRET` | Signs out all browsers, and **every agent must be reinstalled** (their tokens become invalid). |
 | `COMMAND_SIGNING_KEY` | Every agent keeps the old public key and refuses new jobs until you re-run the installer on it. The enrollment is kept. |
@@ -646,8 +650,10 @@ the minute is over, a correct token included.
 - **Agent updates.** CD signs the release manifest with a key only it holds.
   Agents verify it against a key compiled into them and accept only newer builds.
 - **Dashboard.** Login with `ADMIN_TOKEN` gives an HttpOnly, Secure,
-  SameSite=Strict cookie. State-changing requests must be same-origin, and the
-  login is rate limited. The Content-Security-Policy allows scripts only from
+  SameSite=Strict cookie. Signing out revokes the session on the server
+  (until the next server restart), and changing `ADMIN_TOKEN` ends every
+  session. State-changing requests must be same-origin, and the
+  login is rate limited. Over HTTPS the server sends HSTS. The Content-Security-Policy allows scripts only from
   rpatch itself (no inline scripts), and pages load only bundled assets.
 - **Transport.** Agents require HTTPS with a trusted certificate, refuse
   redirects, and the installer pins HTTPS (`--proto '=https'`).
@@ -656,7 +662,7 @@ the minute is over, a correct token included.
 
 ```bash
 # Server tests, lint (in Docker, as CI does)
-docker run --rm -v "$PWD:/src" -w /src/server golang:1.27.4 go test ./...
+docker run --rm -v "$PWD:/src" -w /src/server golang:1.27.5 go test ./...
 docker run --rm -v "$PWD:/src" -w /src/server golangci/golangci-lint:latest golangci-lint run
 
 # Database integration tests need a disposable PostgreSQL (run in server/)
@@ -664,7 +670,7 @@ cd server && RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:54
   go test -tags integration -p 1 ./... && cd ..
 
 # Agent
-docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.4 go test ./...
+docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.5 go test ./...
 ```
 
 The web UI is plain ES modules in `server/static/assets/js` (no build step). The

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arumes31/rpatch/server/internal/fleet"
 )
@@ -317,6 +318,14 @@ func TestSetupInstallToken(t *testing.T) {
 	}
 	if rr := fetch("web", ""); rr.Code != http.StatusUnauthorized {
 		t.Fatalf("no token, no admin auth: %d", rr.Code)
+	}
+	oldBad := badTokenLimiter
+	badTokenLimiter = NewRateLimiter(2, time.Minute)
+	t.Cleanup(func() { badTokenLimiter = oldBad })
+	fetch("web", "1.2.3")
+	fetch("web", "1.2.3")
+	if rr := fetch("web", got.Token); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("install token after too many wrong ones: %d", rr.Code)
 	}
 	if rr := httptest.NewRecorder(); true {
 		HandleSetupToken(rr, httptest.NewRequest(http.MethodPost, "/api/v1/setup/token?group=bad%20group", nil))

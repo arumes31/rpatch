@@ -157,12 +157,13 @@ func postJSON(name, targetURL string, body any) error {
 	return nil
 }
 
-// ValidateURL accepts http(s) webhook URLs that do not name a local or
-// private address (the dialer checks the resolved addresses again).
+// ValidateURL accepts https webhook URLs that do not name a local or
+// private address (the dialer checks the resolved addresses again). The URL
+// path is the webhook's secret, so plain http is refused.
 func ValidateURL(u string) error {
 	p, err := url.Parse(u)
-	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
-		return fmt.Errorf("webhook URL must be http(s)")
+	if err != nil || p.Scheme != "https" || p.Host == "" {
+		return fmt.Errorf("webhook URL must be https")
 	}
 	host := p.Hostname()
 	ip := net.ParseIP(host)
