@@ -360,6 +360,11 @@ func TestJobsExpireWhileWindowRuns(t *testing.T) {
 	enroll(t, "x1", "other-host", "boot", 2)
 	f := &fakeFleet{online: map[string]bool{"w1": true, "x1": true}} // agents never answer
 	installFake(t, f)
+	// Past the check time the scheduler's daily update check would give x1 a
+	// job before the test does ("node already has a running job").
+	if err := db.SaveDailyCheck(db.DailyCheck{Time: "12:00"}); err != nil {
+		t.Fatal(err)
+	}
 	oldInterval := expireInterval
 	expireInterval = 20 * time.Millisecond
 	t.Cleanup(func() { expireInterval = oldInterval })
