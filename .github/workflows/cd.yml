@@ -1,27 +1,59 @@
 name: CD - Build & Push to GHCR
 
+# Publishes only what CI has tested: this runs when the CI workflow has finished,
+# not next to it on the push. CI has the path filters; no CI run, no publish.
 on:
-  push:
+  workflow_run:
+    workflows: ["CI - Security & Quality"]
+    types: [completed]
     branches: [ main, v2_test ]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - '.github/ISSUE_TEMPLATE/**'
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # github.sha and github.ref_name are the default branch here, not the tested commit.
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+  HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
 
 permissions:
   contents: read
 
+# One publish at a time per branch. Event and repository are part of the group so
+# that the skipped runs of pull requests never replace a waiting publish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
 
 jobs:
+  gate:
+    name: Publish gate
+    # workflow_run also fires for the CI runs of pull requests (forks included) and
+    # for failed runs: only a green CI run of a push to this repository publishes.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["main", "v2_test"]'), github.event.workflow_run.head_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.head.outputs.publish }}
+    steps:
+      # A rerun of an old CI or CD run must not move the branch tag back to an old commit.
+      - name: Check that the tested commit is still the branch head
+        id: head
+        shell: bash
+        run: |
+          current=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/heads/$HEAD_BRANCH" | cut -f1)
+          if [ -n "$current" ] && [ "$current" = "$HEAD_SHA" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Not published: $HEAD_SHA is not the head of $HEAD_BRANCH (${current:-unknown})."
+          fi
+
   build-and-push:
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -32,6 +64,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
 
       - name: Log in to the Container registry
@@ -49,6 +82,8 @@ jobs:
           tags: |
             type=ref,event=branch
             type=sha,format=long
+          labels: |
+            org.opencontainers.image.revision=${{ env.HEAD_SHA }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -62,13 +97,13 @@ jobs:
           context: .
           file: server/Dockerfile
           build-args: |
-            VERSION=${{ github.sha }}
+            VERSION=${{ env.HEAD_SHA }}
             AGENT_PUBKEY=${{ vars.AGENT_PUBKEY }}
           secrets: |
             agent_signing_key=${{ secrets.AGENT_SIGNING_KEY }}
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/server:${{ github.ref_name }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/server:${{ env.HEAD_BRANCH }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
@@ -81,7 +116,7 @@ jobs:
           context: ./agent
           push: true
           platforms: linux/amd64,linux/arm64,linux/386
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/agent:${{ github.ref_name }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/agent:${{ env.HEAD_BRANCH }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
