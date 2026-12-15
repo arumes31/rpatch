@@ -63,17 +63,22 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
 
   postgres:
-    image: postgres:15-alpine
+    # pgautoupgrade upgrades an older data dir (e.g. 15) to 18 in place on start.
+    image: pgautoupgrade/pgautoupgrade:18-alpine
     restart: unless-stopped
     environment:
+      # Keep the pre-18 data path; PG18 images default to /var/lib/postgresql/18/docker.
+      - PGDATA=/var/lib/postgresql/data
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?database password required}
       - POSTGRES_DB=rpatch
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d rpatch"]
+      test: ["CMD-SHELL", "test ! -f \"$$PGDATA/upgrade_in_progress.lock\" && pg_isready -h 127.0.0.1 -U postgres -d rpatch"]
       interval: 5s
       timeout: 3s
       retries: 20
+      # Room for a one-off in-place major upgrade on first start.
+      start_period: 10m
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     labels:

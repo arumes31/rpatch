@@ -45,4 +45,7 @@ COPY --from=builder /out/agents/ ./agents/
 # Run as an unprivileged user.
 USER 65532:65532
 EXPOSE 8080
+# busybox wget; HTTPS when the server terminates TLS itself (cert not checked on loopback).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD s=http; [ -n "$TLS_CERT_FILE" ] && s=https; wget -q -O /dev/null --no-check-certificate "$s://127.0.0.1:${PORT:-8080}/health" || exit 1
 CMD ["./rpatch-server"]

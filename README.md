@@ -551,6 +551,12 @@ cd /opt/rpatch && docker compose pull server && docker compose up -d server
 Then click **Update agents** on the Fleet page. Agents only install builds that
 verify against their compiled-in key and are newer than themselves.
 
+**PostgreSQL 18**: the compose file runs `pgautoupgrade/pgautoupgrade:18-alpine`,
+which upgrades an existing PostgreSQL 15 data directory in place on its first
+start (back it up first). Do not stop the container until the log says
+`Upgrade to PostgreSQL 18… complete`; an interrupted upgrade leaves
+`data/postgres/upgrade_in_progress.lock` and the database will not start.
+
 **Back up** the database daily, for example from cron:
 
 ```bash
