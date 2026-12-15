@@ -73,7 +73,7 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?database password required}
       - POSTGRES_DB=rpatch
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d rpatch"]
+      test: ["CMD-SHELL", "test ! -f \"$$PGDATA/upgrade_in_progress.lock\" && pg_isready -h 127.0.0.1 -U postgres -d rpatch"]
       interval: 5s
       timeout: 3s
       retries: 20
