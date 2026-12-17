@@ -694,6 +694,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 				checkConditions()
 			}
 			s.dailyCheck(ctx)
+			s.autoAgentUpdate(ctx)
 			// Queued manual windows run when no window runs any more.
 			if q, ok := s.nextQueued(); ok && ctx.Err() == nil {
 				started := now()

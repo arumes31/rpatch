@@ -506,6 +506,7 @@ an invalid file changes nothing.
 | `COMMAND_SIGNING_KEY` | | Base64 Ed25519 seed (see setup step 3). Agents then only run jobs signed for them. |
 | `TRUSTED_PROXY` | | IP of the reverse proxy as the container sees it, or a comma-separated list of IPs/CIDRs. Its `X-Forwarded-Proto`/`-For` are trusted. |
 | `RPATCH_CONTROL_HOST` | | Hostname of the host running rpatch; it is patched last. |
+| `RPATCH_AGENT_AUTO_UPDATE` | | `true`: the server starts the agent update on its own when an online agent runs another build than the server hands out (the same update as **Update agents**: one host at a time, control host last, stops at the first failure). Not during a patch window; after a failure it tries again 6 hours later. Default off. |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | | Serve HTTPS directly (TLS 1.2+) instead of behind a TLS proxy. Paths inside the container. |
 | `PORT` | | Listen port inside the container. Default `8080`. |
 
@@ -548,7 +549,8 @@ waiting for delivery, `status.json` for `--status`, `replaced-images.json`), `/e
 cd /opt/rpatch && docker compose pull server && docker compose up -d server
 ```
 
-Then click **Update agents** on the Fleet page. Agents only install builds that
+Then click **Update agents** on the Fleet page (or set
+`RPATCH_AGENT_AUTO_UPDATE=true`, and the server does it by itself). Agents only install builds that
 verify against their compiled-in key and are newer than themselves.
 
 **PostgreSQL 18**: the compose file runs `pgautoupgrade/pgautoupgrade:18-alpine`,

@@ -47,9 +47,10 @@ func checkDue(sch db.Schedule, hhmm string, t time.Time) (string, bool) {
 
 // dailyCheck starts the daily update check of every schedule that is due,
 // once per schedule and day, in the background. Hosts that are offline or
-// busy are skipped; nothing starts while a window runs.
+// busy are skipped; nothing starts while a window or an agent update runs
+// (a check job would stop the update at its host).
 func (s *Scheduler) dailyCheck(ctx context.Context) {
-	if s.isRunning() || !s.checking.CompareAndSwap(false, true) {
+	if s.isRunning() || Rollout().Running || !s.checking.CompareAndSwap(false, true) {
 		return
 	}
 	started := false
