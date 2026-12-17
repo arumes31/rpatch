@@ -27,6 +27,8 @@ type RolloutStatus struct {
 	Current string   `json:"current"`
 	Updated []string `json:"updated"`
 	Failed  string   `json:"failed,omitempty"`
+	// failedAt is when the update failed; the automatic update pauses from it.
+	failedAt time.Time
 }
 
 var (
@@ -54,34 +56,35 @@ var AutoAgentUpdate, _ = strconv.ParseBool(os.Getenv("RPATCH_AGENT_AUTO_UPDATE")
 // scheduler tries again; each try at a stuck host sends a job_failed notice.
 const autoUpdateRetry = 6 * time.Hour
 
-// autoUpdateDue reports whether the scheduler may start an agent update:
-// none runs, and the last one succeeded or failed long enough ago.
-func autoUpdateDue(st RolloutStatus, sinceLast time.Duration) bool {
-	return !st.Running && (st.Failed == "" || sinceLast >= autoUpdateRetry)
+// autoUpdateDue reports whether the scheduler may start an agent update at
+// t: none runs, and the last one (manual or automatic) succeeded or failed
+// long enough ago.
+// shortcut: the pause is kept in memory, so a server restart retries a failed update at once; store it if restarts are frequent.
+func autoUpdateDue(st RolloutStatus, t time.Time) bool {
+	return !st.Running && (st.Failed == "" || t.Sub(st.failedAt) >= autoUpdateRetry)
 }
 
 // autoAgentUpdate starts the agent update when it is switched on and an
-// online agent runs another version. It returns the time of the last start.
+// online agent runs another version. It waits for a running daily check,
+// whose jobs would make the update fail at a busy host.
 // shortcut: the update stops at the first failing host, so hosts behind it stay outdated until it is fixed (agent_outdated reports them); skip failing hosts if that blocks too long.
-func autoAgentUpdate(ctx context.Context, last time.Time) time.Time {
-	if !AutoAgentUpdate || AgentVersion == "" || AgentVersion == "dev" || !autoUpdateDue(Rollout(), now().Sub(last)) {
-		return last
+func (s *Scheduler) autoAgentUpdate(ctx context.Context) {
+	if !AutoAgentUpdate || AgentVersion == "" || AgentVersion == "dev" || s.checking.Load() || !autoUpdateDue(Rollout(), now()) {
+		return
 	}
 	nodes, err := db.ListNodes()
 	if err != nil {
-		return last
+		return
 	}
 	for _, n := range nodes {
 		if n.AgentVersion != AgentVersion && isOnline(n.ID) {
 			// A window that runs refuses the start; the next tick tries again.
-			if startAgentUpdate(ctx, "schedule") != nil {
-				return last
+			if startAgentUpdate(ctx, "schedule") == nil {
+				log.Printf("Automatic agent update to %s started", AgentVersion)
 			}
-			log.Printf("Automatic agent update to %s started", AgentVersion)
-			return now()
+			return
 		}
 	}
-	return last
 }
 
 // StartAgentUpdate updates every online agent that runs another version, one
@@ -104,7 +107,7 @@ func startAgentUpdate(ctx context.Context, trigger string) error {
 	go func() {
 		failed := runRollout(ctx, trigger)
 		rolloutMu.Lock()
-		rollout.Running, rollout.Current, rollout.Failed = false, "", failed
+		rollout.Running, rollout.Current, rollout.Failed, rollout.failedAt = false, "", failed, now()
 		rolloutMu.Unlock()
 	}()
 	return nil

@@ -676,7 +676,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer wg.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var lastPurge, lastConditions, lastAgentUpdate time.Time
+		var lastPurge, lastConditions time.Time
 		for {
 			if now().Sub(lastPurge) > time.Hour {
 				lastPurge = now()
@@ -694,7 +694,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 				checkConditions()
 			}
 			s.dailyCheck(ctx)
-			lastAgentUpdate = autoAgentUpdate(ctx, lastAgentUpdate)
+			s.autoAgentUpdate(ctx)
 			// Queued manual windows run when no window runs any more.
 			if q, ok := s.nextQueued(); ok && ctx.Err() == nil {
 				started := now()
