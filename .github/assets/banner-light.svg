@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title description">
+<title id="title">rpatch</title><desc id="description">Patch your Linux fleet, one host at a time</desc>
+<style>
+@keyframes ambient{0%,100%{transform:translateX(-22px);opacity:.30}50%{transform:translateX(22px);opacity:.58}}
+@keyframes reveal{from{transform:translateY(8px);opacity:.75}to{transform:translateY(0);opacity:1}}
+.ambient{animation:ambient 8s ease-in-out infinite} .heading{animation:reveal .65s ease-out both}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<defs><linearGradient id="wash"><stop stop-color="#264387"/><stop offset="1" stop-color="#5e91df"/></linearGradient><filter id="blur"><feGaussianBlur stdDeviation="30"/></filter><pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.25" fill="#102133" opacity=".06"/></pattern></defs>
+<rect width="1280" height="320" rx="28" fill="#eff6fc"/>
+<g class="ambient" filter="url(#blur)"><ellipse cx="955" cy="39" rx="260" ry="76" fill="#264387"/><ellipse cx="1110" cy="286" rx="252" ry="75" fill="#5e91df"/></g>
+<rect width="1280" height="320" rx="28" fill="url(#dots)"/>
+<g class="heading" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<text x="76" y="118" fill="#102133" font-size="54" font-weight="750">rpatch</text>
+<text x="76" y="198" fill="#102133" font-size="35" font-weight="650">Patch your Linux fleet, one host at a time</text>
+<text x="76" y="248" fill="#304459" font-size="23">Linux packages · containers · maintenance windows</text>
+</g></svg>
