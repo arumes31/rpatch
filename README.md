@@ -1,4 +1,11 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/logo-dark.svg">
+    <img src="./assets/readme/logo-light.svg" width="220" alt="rpatch logo">
+  </picture>
+</p>
+
+<p align="center">
   <img src="./assets/readme/hero.svg" width="100%" alt="rpatch: patch control for your Linux fleet. Packages and Docker containers, every night, one host at a time, rebooted only when needed.">
 </p>
 
