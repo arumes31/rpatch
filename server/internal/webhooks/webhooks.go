@@ -5,11 +5,14 @@ package webhooks
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
-	"net"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -21,11 +24,12 @@ import (
 
 // WebhookPayload is one notification.
 type WebhookPayload struct {
-	Event   string `json:"event"`
-	Message string `json:"message"`
-	JobID   string `json:"job_id,omitempty"`
-	NodeMac string `json:"node_mac,omitempty"`
+	Event   string
+	Message string
 }
+
+// deliverySem caps concurrent background deliveries during fleet-wide outages.
+var deliverySem = make(chan struct{}, 8)
 
 // loadSettings is a seam for tests.
 var loadSettings = db.GetNotifications
@@ -43,7 +47,9 @@ var NotifyWebhooks = func(payload WebhookPayload) {
 	}
 	for _, d := range senders(set, payload) {
 		go func() {
-			if err := d.send(); err != nil {
+			deliverySem <- struct{}{}
+			defer func() { <-deliverySem }()
+			if err := d.send(context.Background()); err != nil {
 				log.Printf("Notification delivery failed: %v", err)
 			}
 		}()
@@ -53,7 +59,7 @@ var NotifyWebhooks = func(payload WebhookPayload) {
 // delivery sends one notification to one target.
 type delivery struct {
 	target string
-	send   func() error
+	send   func(context.Context) error
 }
 
 // senders returns one delivery per configured target that takes this event.
@@ -61,24 +67,24 @@ func senders(set db.Notifications, p WebhookPayload) []delivery {
 	text := "[rpatch] " + p.Message
 	var out []delivery
 	if set.SlackURL != "" {
-		out = append(out, delivery{"Slack", func() error { return postJSON("Slack", set.SlackURL, map[string]string{"text": text}) }})
+		out = append(out, delivery{"Slack", func(ctx context.Context) error { return postJSON(ctx, "Slack", set.SlackURL, map[string]string{"text": text}) }})
 	}
 	if set.DiscordURL != "" {
 		// Discord rejects content over 2000 characters.
-		out = append(out, delivery{"Discord", func() error {
-			return postJSON("Discord", set.DiscordURL, map[string]string{"content": truncate(text, 1900)})
+		out = append(out, delivery{"Discord", func(ctx context.Context) error {
+			return postJSON(ctx, "Discord", set.DiscordURL, map[string]string{"content": truncate(text, 1900)})
 		}})
 	}
 	if set.TeamsURL != "" {
-		out = append(out, delivery{"Teams", func() error {
-			return postJSON("Teams", set.TeamsURL, map[string]string{
+		out = append(out, delivery{"Teams", func(ctx context.Context) error {
+			return postJSON(ctx, "Teams", set.TeamsURL, map[string]string{
 				"@type": "MessageCard", "@context": "http://schema.org/extensions",
 				"themeColor": "0F766E", "summary": "rpatch: " + p.Event, "text": text,
 			})
 		}})
 	}
 	if subject, ok := mailSubjects[p.Event]; ok && set.SMTPHost != "" && set.MailFrom != "" && set.MailTo != "" {
-		out = append(out, delivery{"Mail", func() error { return sendNotificationMail(set, subject, p.Message) }})
+		out = append(out, delivery{"Mail", func(ctx context.Context) error { return sendNotificationMail(ctx, set, subject, p.Message) }})
 	}
 	return out
 }
@@ -96,7 +102,9 @@ var testTimeout = 30 * time.Second
 // SendTest sends a test notification to every target configured in set,
 // also while notifications are off, and returns the result per target.
 // A target that does not answer within testTimeout is reported as such.
-func SendTest(set db.Notifications) []TestResult {
+func SendTest(ctx context.Context, set db.Notifications) []TestResult {
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
 	list := senders(set, WebhookPayload{Event: "test", Message: "Test notification: this target receives rpatch notifications."})
 	out := make([]TestResult, len(list))
 	var mu sync.Mutex
@@ -104,7 +112,7 @@ func SendTest(set db.Notifications) []TestResult {
 	for i, d := range list {
 		out[i] = TestResult{Target: d.target, Error: "no answer within " + testTimeout.String()}
 		wg.Go(func() {
-			err := d.send()
+			err := d.send(ctx)
 			mu.Lock()
 			defer mu.Unlock()
 			out[i] = TestResult{Target: d.target, OK: err == nil}
@@ -117,7 +125,7 @@ func SendTest(set db.Notifications) []TestResult {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(testTimeout):
+	case <-ctx.Done():
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -134,7 +142,7 @@ func truncate(s string, n int) string {
 
 // postJSON posts body to a webhook; name labels errors without the URL,
 // which holds the webhook's secret.
-func postJSON(name, targetURL string, body any) error {
+func postJSON(ctx context.Context, name, targetURL string, body any) error {
 	if err := ValidateURL(targetURL); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
@@ -142,7 +150,12 @@ func postJSON(name, targetURL string, body any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := webhookClient.Post(targetURL, "application/json", bytes.NewReader(data)) // #nosec G704 -- the transport checks every resolved IP, dials it directly and follows no redirects.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("%s webhook: invalid request", name)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := webhookClient.Do(req) // #nosec G704 -- the transport checks every resolved IP, dials it directly and follows no redirects.
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
@@ -150,8 +163,11 @@ func postJSON(name, targetURL string, body any) error {
 		}
 		return fmt.Errorf("%s webhook: %w", name, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 400 {
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("%s webhook answered HTTP %d", name, resp.StatusCode)
 	}
 	return nil
@@ -166,8 +182,14 @@ func ValidateURL(u string) error {
 		return fmt.Errorf("webhook URL must be https")
 	}
 	host := p.Hostname()
-	ip := net.ParseIP(host)
-	if strings.EqualFold(host, "localhost") || (ip != nil && !publicWebhookIP(ip)) {
+	if host == "" {
+		return fmt.Errorf("webhook URL must be https")
+	}
+	norm := strings.TrimSuffix(strings.ToLower(host), ".")
+	if norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
+		return errNonPublicWebhook
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && !publicWebhookIP(addr.WithZone("").AsSlice()) {
 		return errNonPublicWebhook
 	}
 	return nil

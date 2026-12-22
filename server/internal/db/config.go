@@ -1,11 +1,17 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
 )
+
+type querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
 
 // ConfigVersion is the version of the export format.
 const ConfigVersion = 1
@@ -45,10 +51,19 @@ type ConfigHost struct {
 	ContainerSchedule string `json:"container_schedule,omitempty"`
 }
 
-// ExportConfig reads the configuration without secrets.
+// ExportConfig reads the configuration in one repeatable-read snapshot
+// without secrets.
 func ExportConfig() (Config, error) {
 	c := Config{Version: ConfigVersion, Schedules: []ConfigSchedule{}, Hosts: []ConfigHost{}}
-	schedules, err := ListSchedules()
+	if DB == nil {
+		return c, errNoDB
+	}
+	tx, err := DB.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return c, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	schedules, err := listSchedulesQ(tx)
 	if err != nil {
 		return c, err
 	}
@@ -64,7 +79,7 @@ func ExportConfig() (Config, error) {
 		}
 		c.Schedules = append(c.Schedules, cs)
 	}
-	nodes, err := ListNodes()
+	nodes, err := listNodesQ(tx)
 	if err != nil {
 		return c, err
 	}
@@ -76,19 +91,23 @@ func ExportConfig() (Config, error) {
 		}
 		c.Hosts = append(c.Hosts, h)
 	}
-	if c.Containers, err = GetContainerSettings(); err != nil {
+	var rawNotif sql.NullString
+	if err := tx.QueryRow(`SELECT container_keep_images, container_include_stopped, container_revive_stopped, container_label_enable,
+		container_stop_timeout, daily_check, to_char(daily_check_time,'HH24:MI'), notifications::text FROM settings WHERE id = 1`).
+		Scan(&c.Containers.KeepImages, &c.Containers.IncludeStopped, &c.Containers.ReviveStopped, &c.Containers.LabelEnable,
+			&c.Containers.StopTimeout, &c.DailyCheck.Enabled, &c.DailyCheck.Time, &rawNotif); err != nil {
 		return c, err
 	}
-	if c.DailyCheck, err = GetDailyCheck(); err != nil {
-		return c, err
+	var n Notifications
+	if rawNotif.Valid {
+		if err := json.Unmarshal([]byte(rawNotif.String), &n); err != nil {
+			return c, err
+		}
 	}
-	n, _, err := GetNotifications()
-	if err != nil {
-		return c, err
-	}
+	n = n.WithDefaults()
 	n.SlackURL, n.DiscordURL, n.TeamsURL, n.SMTPPass = "", "", "", ""
 	c.Notifications = n
-	return c, nil
+	return c, tx.Commit()
 }
 
 // ImportConfig merges a validated configuration in one transaction:

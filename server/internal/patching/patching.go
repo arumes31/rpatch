@@ -5,13 +5,11 @@ package patching
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +17,6 @@ import (
 
 	"github.com/arumes31/rpatch/server/internal/db"
 	"github.com/arumes31/rpatch/server/internal/fleet"
-	"github.com/arumes31/rpatch/server/internal/models"
 	"github.com/arumes31/rpatch/server/internal/webhooks"
 )
 
@@ -74,430 +71,6 @@ const (
 	minPatchWait   = 30 * time.Minute
 )
 
-// slowPatchAfter is when a patch counts as unusually slow for this node:
-// three times its longest recent run plus 10 minutes, between 30 and 95
-// minutes. It only triggers a notice; the window keeps waiting up to
-// patchTimeout, so it never moves on while the agent may still be patching.
-func slowPatchAfter(nodeID string) time.Duration {
-	longest, err := db.LongestPatch(nodeID)
-	if err != nil || longest <= 0 {
-		return patchTimeout
-	}
-	return min(max(3*longest+10*time.Minute, minPatchWait), patchTimeout)
-}
-
-// Dispatch records a job and sends it to the node.
-func Dispatch(nodeID, action, trigger string) (string, error) {
-	return dispatch(nodeID, action, trigger, "")
-}
-
-// DispatchContainer starts update_containers on a node for one container
-// ("Update now"); name must match db.ValidContainerName.
-func DispatchContainer(nodeID, name, trigger string) (string, error) {
-	if !db.ValidContainerName.MatchString(name) {
-		return "", fmt.Errorf("invalid container name %q", name)
-	}
-	if n, err := db.GetNode(nodeID); err != nil {
-		return "", err
-	} else if !n.HasContainer(name) {
-		return "", ErrUnknownContainer
-	}
-	return dispatch(nodeID, "update_containers", trigger, name)
-}
-
-func dispatch(nodeID, action, trigger, only string) (string, error) {
-	if !Actions[action] {
-		return "", fmt.Errorf("unknown action %q", action)
-	}
-	if !isOnline(nodeID) {
-		return "", ErrOffline
-	}
-	if open, err := db.OpenJob(nodeID); err != nil {
-		return "", err
-	} else if open != "" {
-		return open, ErrBusy
-	}
-	node, err := db.GetNode(nodeID)
-	if err != nil {
-		return "", err
-	}
-	cmd := models.CommandPayload{Action: action}
-	if db.IsContainerAction(action) {
-		if !node.HasDocker() {
-			return "", ErrNoDocker
-		}
-		if cmd.Packages, err = containerOptions(nodeID, only); err != nil {
-			return "", err
-		}
-	}
-	id, err := db.CreateJob(nodeID, action, trigger, node.BootID)
-	if errors.Is(err, db.ErrNodeBusy) { // lost a race against another dispatch
-		open, oerr := db.OpenJob(nodeID)
-		if oerr != nil {
-			return "", oerr
-		}
-		if open != "" {
-			return open, ErrBusy
-		}
-		// That job finished meanwhile: the node is free again.
-		id, err = db.CreateJob(nodeID, action, trigger, node.BootID)
-	}
-	if err != nil {
-		return "", err
-	}
-	cmd.ID = id
-	if err := sendCommand(nodeID, cmd); err != nil {
-		failJob(id, "could not send to agent: "+err.Error())
-		return id, err
-	}
-	log.Printf("Job %s: %s sent to %s (%s)", id, action, node.Hostname, trigger)
-	return id, nil
-}
-
-// waitPoll is how often Wait re-reads a job without being woken: results
-// recorded by another code path (another server process, a manual database
-// change) are noticed this late.
-var waitPoll = 30 * time.Second
-
-// jobWatch wakes the waiters of one job: ch is closed when the job finished.
-type jobWatch struct {
-	ch      chan struct{}
-	waiters int
-}
-
-var (
-	jobWatchMu sync.Mutex
-	jobWatches = map[string]*jobWatch{}
-)
-
-// watchJob returns a channel that is closed when jobDone(id) runs, and a
-// function that must be called once the caller stops waiting.
-func watchJob(id string) (<-chan struct{}, func()) {
-	jobWatchMu.Lock()
-	defer jobWatchMu.Unlock()
-	w := jobWatches[id]
-	if w == nil {
-		w = &jobWatch{ch: make(chan struct{})}
-		jobWatches[id] = w
-	}
-	w.waiters++
-	return w.ch, func() {
-		jobWatchMu.Lock()
-		defer jobWatchMu.Unlock()
-		if w.waiters--; w.waiters == 0 && jobWatches[id] == w {
-			delete(jobWatches, id)
-		}
-	}
-}
-
-// jobDone wakes everyone waiting for the given jobs.
-func jobDone(ids ...string) {
-	jobWatchMu.Lock()
-	defer jobWatchMu.Unlock()
-	for _, id := range ids {
-		if w := jobWatches[id]; w != nil {
-			close(w.ch)
-			delete(jobWatches, id)
-		}
-	}
-}
-
-// failJob marks an open job as failed and wakes its waiters.
-func failJob(id, reason string) {
-	_ = db.FailJob(id, reason)
-	jobDone(id)
-}
-
-// Wait returns when the job finished or timeout passed; a timed-out job is
-// marked failed. It is woken when a result is recorded and re-reads the job
-// every waitPoll as a safety net.
-func Wait(ctx context.Context, id string, timeout time.Duration) (db.Job, error) {
-	return waitJob(ctx, id, timeout, true)
-}
-
-// waitJob is Wait; failOnTimeout false leaves a job still open at the
-// timeout as it is (another window's job, which ExpireJobs ends).
-func waitJob(ctx context.Context, id string, timeout time.Duration, failOnTimeout bool) (db.Job, error) {
-	deadline := now().Add(timeout)
-	logged := false
-	for {
-		// Watch before reading, so a result recorded in between still wakes us.
-		woken, stop := watchJob(id)
-		j, err := db.GetJob(id)
-		if err == nil && (j.State == "ok" || j.State == "failed") {
-			stop()
-			return j, nil
-		}
-		if err != nil && !logged {
-			log.Printf("Waiting for job %s: cannot read it: %v", id, err)
-			logged = true
-		}
-		left := deadline.Sub(now())
-		if left < 0 {
-			stop()
-			if !failOnTimeout {
-				return j, nil
-			}
-			failJob(id, "timeout: no result within "+timeout.String())
-			j, _ = db.GetJob(id)
-			return j, nil
-		}
-		timer := time.NewTimer(min(waitPoll, left))
-		select {
-		case <-ctx.Done():
-		case <-woken:
-		case <-timer.C:
-		}
-		timer.Stop()
-		stop()
-		if ctx.Err() != nil {
-			return j, ctx.Err()
-		}
-	}
-}
-
-// Result is an agent's job report (see the agent's ResultPayload).
-type Result struct {
-	JobID        string `json:"job_id"`
-	Action       string `json:"action"`
-	Success      bool   `json:"success"`
-	Output       string `json:"output"`
-	Error        string `json:"error"`
-	RebootNeeded bool   `json:"reboot_needed"`
-	Pending      int    `json:"pending"`
-	// Container jobs (absent from older agents).
-	ContainersPending int `json:"containers_pending"`
-	ContainersUpdated int `json:"containers_updated"`
-	// Packages lists pending upgrades after a check (absent from older agents).
-	Packages json.RawMessage `json:"packages"`
-}
-
-// HandleResult stores a result reported by nodeID and reports whether the
-// agent may drop its queued copy: true once stored, or when the result can
-// never be stored (unknown job, another node's job); false on a database
-// error, so the agent sends it again.
-func HandleResult(nodeID string, r Result) bool {
-	job, err := db.GetJob(r.JobID)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && job.NodeID != nodeID) {
-		log.Printf("Ignoring result for unknown job %q from %q", r.JobID, nodeID) // #nosec G706 -- %q escapes control characters.
-		return true
-	}
-	if err != nil {
-		log.Printf("Loading job %q failed: %v", r.JobID, err) // #nosec G706 -- %q escapes control characters.
-		return false
-	}
-	updated := 0
-	if db.IsContainerAction(job.Action) {
-		updated = max(r.ContainersUpdated, 0)
-	}
-	if err := db.RecordResult(nodeID, r.JobID, job.Action, r.Success, r.Error, finalOutput(job, r), r.RebootNeeded, r.Pending, containersPending(r), updated, packageList(r)); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			jobDone(r.JobID)
-			return true // already completed
-		}
-		if db.IsUniqueViolation(err) {
-			// A late reboot result for a job that timed out, while a newer job is open.
-			log.Printf("Dropping late result of job %s: the node has a newer open job", r.JobID)
-			return true
-		}
-		log.Printf("Recording result of job %s failed: %v", r.JobID, err)
-		return false
-	}
-	jobDone(r.JobID)
-	if !r.Success {
-		notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: %s", job.Action, job.Hostname, r.Error), JobID: r.JobID, NodeMac: nodeID})
-	}
-	return true
-}
-
-// finalOutput is the output stored for a finished job. The agent's result
-// carries only the end of a long output; when the output streamed while the
-// patch ran is complete (it ends the same way), that full log is kept.
-func finalOutput(job db.Job, r Result) string {
-	end := strings.TrimPrefix(r.Output, "…")
-	if len(end) > 512 {
-		end = end[len(end)-512:]
-	}
-	if job.Action == "apply_updates" && len(job.Output) > len(r.Output) && strings.HasSuffix(job.Output, end) {
-		return job.Output
-	}
-	// The stream stopped at the size limit: keep its start, add the reported end.
-	if job.Action == "apply_updates" && len(job.Output) >= db.MaxJobOutput-(16<<10) && len(job.Output) > len(r.Output) {
-		const marker = "\n… (output shortened) …\n"
-		tail := strings.TrimPrefix(r.Output, "…")
-		if len(tail) > 64<<10 {
-			tail = strings.ToValidUTF8(tail[len(tail)-64<<10:], "")
-		}
-		head := job.Output
-		if room := db.MaxJobOutput - len(marker) - len(tail); len(head) > room {
-			head = strings.ToValidUTF8(head[:room], "")
-		}
-		return head + marker + tail
-	}
-	return r.Output
-}
-
-// packageList keeps a check's package list if it is a well-formed JSON
-// array of at most 500 entries. A report that is present but rejected marks
-// the list unknown ("null"); an absent one (older agents) keeps it.
-func packageList(r Result) []byte {
-	var list []struct {
-		Name     string `json:"name"`
-		From     string `json:"from,omitempty"`
-		To       string `json:"to,omitempty"`
-		Security bool   `json:"security,omitempty"`
-	}
-	if r.Action != "check_updates" || len(r.Packages) == 0 || string(r.Packages) == "null" {
-		return nil
-	}
-	if json.Unmarshal(r.Packages, &list) != nil || list == nil || len(list) > 500 {
-		return []byte("null")
-	}
-	out, err := json.Marshal(list) // re-encoded: only the known fields are stored
-	if err != nil {
-		return nil
-	}
-	return out
-}
-
-func containersPending(r Result) int {
-	if r.Success && db.IsContainerAction(r.Action) {
-		return r.ContainersPending
-	}
-	return -1
-}
-
-// containerOptions encodes the container settings, the node's excluded
-// containers and the container to update alone (only, may be "") as
-// "key=value" entries for the signed Packages field of a container command
-// (see the agent's containers.ParseOptions). Older agents ignore keep=,
-// exclude= and only= and use cleanup=. Names are validated when stored, and
-// again by the agent.
-func containerOptions(nodeID, only string) ([]string, error) {
-	c, err := db.GetContainerSettings()
-	if err != nil {
-		return nil, err
-	}
-	excl, err := db.ContainerExclusions(nodeID)
-	if err != nil {
-		return nil, err
-	}
-	opts := []string{
-		"cleanup=" + strconv.FormatBool(c.KeepImages <= 1),
-		"keep=" + strconv.Itoa(c.KeepImages),
-		"include_stopped=" + strconv.FormatBool(c.IncludeStopped),
-		"revive_stopped=" + strconv.FormatBool(c.ReviveStopped),
-		"label_enable=" + strconv.FormatBool(c.LabelEnable),
-		"stop_timeout=" + strconv.Itoa(c.StopTimeout),
-	}
-	for _, name := range excl[nodeID] {
-		opts = append(opts, "exclude="+name)
-	}
-	if only != "" {
-		opts = append(opts, "only="+only)
-	}
-	return opts, nil
-}
-
-const (
-	containerTimeout = 185 * time.Minute // the agent's 180 plus margin
-	containerCheck   = 35 * time.Minute
-	// After a container step changed something (it may have restarted the
-	// reverse proxy agents connect through), an offline host gets this long
-	// to come back before the window skips it.
-	containerReconnect = 3 * time.Minute
-)
-
-// dockerStartWait is how long to wait before retrying a container job that
-// found no Docker daemon yet (right after a reboot).
-var dockerStartWait = time.Minute
-
-// containerStep runs a container job on n and waits for it. It returns the
-// number of updated containers and an error text for the summary; err is
-// set only when ctx ended. Container failures never count toward the
-// window's failure stop or retry.
-func containerStep(ctx context.Context, n db.Node, action string) (int, string, error) {
-	timeout := containerTimeout
-	if action == "check_containers" {
-		timeout = containerCheck
-	}
-	job, err := waitForJob(ctx, n, action, timeout)
-	if err != nil {
-		return 0, "", err
-	}
-	// Right after a reboot the Docker daemon (or the agent's first Docker
-	// probe) may not be ready yet: retry once.
-	if job.State != "ok" && (strings.Contains(job.Error+job.Output, "listing containers") || strings.Contains(job.Error, ErrNoDocker.Error())) {
-		log.Printf("Window: Docker on %s not ready; retrying %s once", n.Hostname, action)
-		select {
-		case <-ctx.Done():
-			return 0, "", ctx.Err()
-		case <-time.After(dockerStartWait):
-		}
-		if job, err = waitForJob(ctx, n, action, timeout); err != nil {
-			return 0, "", err
-		}
-	}
-	updated := job.ContainersUpdated
-	if job.State != "ok" {
-		return updated, job.Error, nil
-	}
-	return updated, "", nil
-}
-
-// effectiveContainerMode is the node's container mode; "schedule" without a
-// schedule (its schedule was deleted concurrently) counts as "after_host".
-func effectiveContainerMode(n db.Node) string {
-	if n.ContainerMode == "schedule" && n.ContainerScheduleID == nil {
-		return "after_host"
-	}
-	return n.ContainerMode
-}
-
-// awaitReconnect waits up to containerReconnect for n to come back online.
-func awaitReconnect(ctx context.Context, n db.Node) {
-	deadline := now().Add(containerReconnect)
-	for !isOnline(n.ID) && now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(pollInterval):
-		}
-	}
-}
-
-// clip returns s cut to at most n characters (VARCHAR(n) counts characters).
-func clip(s string, n int) string {
-	if r := []rune(s); len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}
-
-// HandleHeartbeat stores an agent's heartbeat and completes pending reboots
-// of a node that came back with a new boot ID.
-func HandleHeartbeat(nodeID string, p models.HeartbeatPayload) {
-	metrics := []byte(p.Metrics)
-	if len(metrics) == 0 {
-		metrics = nil // older agents send none: keep the stored metrics
-	} else if !json.Valid(metrics) {
-		log.Printf("Ignoring invalid metrics of %q", nodeID) // #nosec G706 -- %q escapes control characters.
-		metrics = nil
-	}
-	var skew *int
-	if p.Time > 0 {
-		d := int(max(min(p.Time-now().Unix(), 1<<30), -1<<30))
-		skew = &d
-	}
-	// Clipped to the column sizes: an overlong value would make the whole upsert fail.
-	confirmed, err := db.UpdateHeartbeat(nodeID, clip(p.Hostname, 255), clip(p.OS, 100), clip(p.OSVersion, 100),
-		clip(p.Kernel, 100), clip(p.BootID, 64), clip(p.AgentVersion, 50), p.RebootNeeded, metrics, skew)
-	if err != nil {
-		log.Printf("Failed to update node status for %q: %v", nodeID, err) // #nosec G706 -- %q escapes control characters.
-	}
-	jobDone(confirmed...)
-}
-
 // Status describes the patch window for the UI.
 type Status struct {
 	Running bool   `json:"running"`
@@ -533,10 +106,12 @@ type Scheduler struct {
 	running  bool
 	current  string
 	schedule string
+	ctx      context.Context
 	// shortcut: the queue is lost on a server restart; store it in the database if that matters.
 	queue []QueuedWindow
-	wake  chan struct{} // a window was queued
+	wake  chan struct{} // a window was queued or resumed
 	done  chan struct{}
+	bgwg  sync.WaitGroup // tracks background daily checks and agent rollouts
 	// lastFailed is the number of failed hosts of the last run (read by
 	// runDue, on the scheduler's goroutine).
 	lastFailed int
@@ -546,30 +121,42 @@ type Scheduler struct {
 // Default is the process-wide scheduler.
 var Default = &Scheduler{wake: make(chan struct{}, 1)}
 
-// NextRun returns the next start of an enabled schedule, or "".
-func NextRun(sch db.Schedule) string {
-	if !sch.Enabled {
-		return ""
+// Context returns the scheduler's lifecycle context, or context.Background()
+// if Start has not been called.
+func (s *Scheduler) Context() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx != nil {
+		return s.ctx
 	}
-	next, err := nextStart(sch, now())
-	if err != nil {
-		return ""
+	return context.Background()
+}
+
+// Wake nudges the scheduler loop to check queued windows immediately.
+func (s *Scheduler) Wake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
 	}
-	return next.Format(time.RFC3339)
 }
 
 // Status reports whether a window is running and the next scheduled start
 // of any schedule that has hosts.
 func (s *Scheduler) Status() Status {
+	schedules, err := db.ListSchedules()
+	if err != nil {
+		return s.StatusFor(nil, nil)
+	}
+	nodes, _ := db.ListNodes()
+	return s.StatusFor(schedules, nodes)
+}
+
+// StatusFor builds Status reusing already-loaded schedules and nodes.
+func (s *Scheduler) StatusFor(schedules []db.Schedule, nodes []db.Node) Status {
 	s.mu.Lock()
 	st := Status{Running: s.running, Current: s.current, Schedule: s.schedule, Queue: append([]QueuedWindow{}, s.queue...)}
 	s.mu.Unlock()
 	st.Paused, _ = db.IsPaused()
-	schedules, err := db.ListSchedules()
-	if err != nil {
-		return st
-	}
-	nodes, _ := db.ListNodes()
 	used := schedulesInUse(nodes)
 	var first time.Time
 	for _, sch := range schedules {
@@ -644,12 +231,20 @@ func (s *Scheduler) nextQueued() (QueuedWindow, bool) {
 // expireInterval is how often timed-out jobs are failed (a var for tests).
 var expireInterval = time.Minute
 
-// Start runs the scheduler until ctx ends; Done closes when it stopped.
+// Start runs the scheduler until ctx ends; Done closes when it and its
+// background checks and rollouts have stopped.
 func (s *Scheduler) Start(ctx context.Context) {
+	s.mu.Lock()
+	s.ctx = ctx
 	s.done = make(chan struct{})
+	s.mu.Unlock()
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { wg.Wait(); close(s.done) }()
+	go func() {
+		wg.Wait()
+		s.bgwg.Wait()
+		close(s.done)
+	}()
 	// Expiry runs on its own: a window waiting for a foreign job must not stop
 	// that job from expiring.
 	go func() {
@@ -663,7 +258,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			}
 			for _, j := range expired {
 				jobDone(j.ID)
-				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname), JobID: j.ID, NodeMac: j.NodeID})
+				notify(webhooks.WebhookPayload{Event: "job_failed", Message: fmt.Sprintf("%s on %s failed: no result from the agent (timeout)", j.Action, j.Hostname)})
 			}
 			select {
 			case <-ctx.Done():
@@ -699,7 +294,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			if q, ok := s.nextQueued(); ok && ctx.Err() == nil {
 				started := now()
 				s.run(ctx, true, q.ScheduleID, "")
-				s.reportOpenedAndClosed(started, now())
+				s.reportOpenedAndClosed(started, now(), nil)
 				continue
 			}
 			select {
@@ -736,6 +331,10 @@ func (s *Scheduler) runDue(ctx context.Context) {
 	// Rings: a predecessor due at the same time runs before its followers.
 	depth := ringDepths(schedules)
 	slices.SortStableFunc(list, func(a, b dueWindow) int { return depth[a.sch.ID] - depth[b.sch.ID] })
+	inList := make(map[int]bool, len(list))
+	for _, w := range list {
+		inList[w.sch.ID] = true
+	}
 	for _, w := range list {
 		sch, date := w.sch, w.date
 		started := now()
@@ -749,193 +348,12 @@ func (s *Scheduler) runDue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.reportOpenedAndClosed(started, now())
-	}
-}
-
-// ringDepths returns the number of predecessors (rings) of each schedule.
-func ringDepths(schedules []db.Schedule) map[int]int {
-	byID := map[int]db.Schedule{}
-	for _, sch := range schedules {
-		byID[sch.ID] = sch
-	}
-	out := map[int]int{}
-	for _, sch := range schedules {
-		d := 0
-		// Bounded: a cycle must not loop forever.
-		for p := sch.AfterScheduleID; p != nil && d < len(schedules); p = byID[*p].AfterScheduleID {
-			d++
-		}
-		out[sch.ID] = d
-	}
-	return out
-}
-
-// ringBlocked says why a window of sch on date must not start because of
-// its predecessor (rings), or "".
-// shortcut: compares the predecessor's local date with sch's; schedules in timezones a date apart may block a day; store the window end time if that matters.
-func ringBlocked(sch db.Schedule, date string) string {
-	if sch.AfterScheduleID == nil {
-		return ""
-	}
-	pred, err := db.GetSchedule(*sch.AfterScheduleID)
-	if err != nil {
-		return "its predecessor schedule cannot be read"
-	}
-	return ringReason(pred, date)
-}
-
-func ringReason(pred db.Schedule, date string) string {
-	switch {
-	case pred.LastRunDate == nil || *pred.LastRunDate != date:
-		return fmt.Sprintf("%q has not completed a window on %s", pred.Name, date)
-	case pred.LastRunFailed > 0:
-		return fmt.Sprintf("%d host(s) failed in the window of %q", pred.LastRunFailed, pred.Name)
-	}
-	return ""
-}
-
-// schedulesInUse returns the IDs of the schedules that have hosts.
-func schedulesInUse(nodes []db.Node) map[int]bool {
-	used := map[int]bool{}
-	for _, n := range nodes {
-		used[n.ScheduleID] = true
-		if n.ContainerMode == "schedule" && n.ContainerScheduleID != nil {
-			used[*n.ContainerScheduleID] = true
-		}
-	}
-	return used
-}
-
-// reportOpenedAndClosed sends window_missed for windows that opened and
-// closed while another window ran from 'from' to 'to'. Windows still open
-// are picked up by the next tick.
-func (s *Scheduler) reportOpenedAndClosed(from, to time.Time) {
-	schedules, err := db.ListSchedules()
-	if err != nil {
-		return
-	}
-	nodes, err := db.ListNodes()
-	if err != nil {
-		return
-	}
-	used := schedulesInUse(nodes)
-	for _, sch := range schedules {
-		if !sch.Enabled || !used[sch.ID] {
-			continue
-		}
-		// The window of the day it would have opened on.
-		start, end, err := window(sch, from)
-		if err == nil && start.Before(from) {
-			start, end, err = window(sch, from.AddDate(0, 0, 1))
-		}
-		date := start.Format("2006-01-02")
-		if err != nil || start.Before(from) || !start.Before(to) || end.After(to) ||
-			(sch.LastRunDate != nil && *sch.LastRunDate == date) || slices.Contains(sch.BlackoutDates, date) {
-			continue
-		}
-		log.Printf("Window %q (%s): opened and closed while another window ran", sch.Name, date)
-		notify(webhooks.WebhookPayload{Event: "window_missed", Message: fmt.Sprintf("Patch window %q of %s was not started: it opened and closed while another window ran.", sch.Name, date)})
+		s.reportOpenedAndClosed(started, now(), inList)
 	}
 }
 
 // Done is closed when the goroutine started by Start has exited.
 func (s *Scheduler) Done() <-chan struct{} { return s.done }
-
-// window returns the window that starts on t's date in the schedule's
-// timezone. An end before the start is on the next day (23:00 to 02:00).
-func window(set db.Schedule, t time.Time) (start, end time.Time, err error) {
-	loc, err := time.LoadLocation(set.Timezone)
-	if err != nil {
-		return start, end, err
-	}
-	t = t.In(loc)
-	at := func(hhmm string, day int) (time.Time, error) {
-		p, err := time.ParseInLocation("15:04", hhmm, loc)
-		if err != nil {
-			return time.Time{}, err
-		}
-		return time.Date(t.Year(), t.Month(), t.Day()+day, p.Hour(), p.Minute(), 0, 0, loc), nil
-	}
-	if start, err = at(set.WindowStart, 0); err != nil {
-		return start, end, err
-	}
-	if end, err = at(set.WindowEnd, 0); err != nil {
-		return start, end, err
-	}
-	// Past midnight is decided by the configured times (HH:MM compares as
-	// text), not by the instants: a DST change can move a start past its end.
-	if set.WindowEnd < set.WindowStart {
-		end, _ = at(set.WindowEnd, 1)
-	}
-	if !end.After(start) {
-		return start, end, errors.New("window is empty (equal times, or lost in a clock change)")
-	}
-	return start, end, nil
-}
-
-// openWindow returns the window that is open at t: the one that started
-// today, or yesterday's when it runs past midnight.
-func openWindow(set db.Schedule, t time.Time) (start, end time.Time, ok bool) {
-	loc, err := time.LoadLocation(set.Timezone)
-	if err != nil {
-		return start, end, false
-	}
-	for _, day := range []int{0, -1} {
-		// Calendar days in the window's timezone, not 24h steps (DST).
-		start, end, err = window(set, t.In(loc).AddDate(0, 0, day))
-		if err == nil && !t.Before(start) && t.Before(end) {
-			return start, end, true
-		}
-	}
-	return start, end, false
-}
-
-// due reports whether a window of the schedule should run now, and the date
-// it started on.
-func due(set db.Schedule, t time.Time) (string, bool) {
-	start, _, ok := openWindow(set, t)
-	if !ok || !set.Enabled {
-		return "", false
-	}
-	date := start.Format("2006-01-02")
-	if (set.LastRunDate != nil && *set.LastRunDate == date) || slices.Contains(set.BlackoutDates, date) {
-		return date, false
-	}
-	return date, true
-}
-
-// nextStart returns the start of the window that is due now, or else of
-// the next one, skipping blackout dates.
-func nextStart(set db.Schedule, t time.Time) (time.Time, error) {
-	loc, err := time.LoadLocation(set.Timezone)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if _, ok := due(set, t); ok {
-		start, _, _ := openWindow(set, t)
-		return start, nil
-	}
-	local := t.In(loc)
-	for day := 0; day < 400; day++ {
-		// Calendar days in the window's timezone: 24h steps skip or repeat
-		// a date around DST changes.
-		start, _, err := window(set, local.AddDate(0, 0, day))
-		if err != nil {
-			if set.WindowStart == set.WindowEnd {
-				return start, err
-			}
-			continue // this date's window is lost in a clock change
-		}
-		if slices.Contains(set.BlackoutDates, start.Format("2006-01-02")) {
-			continue
-		}
-		if day > 0 || t.Before(start) {
-			return start, nil
-		}
-	}
-	return time.Time{}, errors.New("no window in the next 400 days")
-}
 
 // skipReason says why a node is not patched in this window, or "".
 func skipReason(n db.Node, online bool, windowStart time.Time) string {
@@ -950,34 +368,18 @@ func skipReason(n db.Node, online bool, windowStart time.Time) string {
 	return ""
 }
 
-// waitForJob dispatches action, or adopts a job that is already open (for
-// example after a control-plane restart), and waits for it.
-func waitForJob(ctx context.Context, n db.Node, action string, timeout time.Duration) (db.Job, error) {
-	id, err := Dispatch(n.ID, action, "schedule")
-	if errors.Is(err, ErrBusy) {
-		if open, gerr := db.GetJob(id); gerr == nil && open.Action == action {
-			log.Printf("Window: %s already runs %s as job %s; waiting for it", n.Hostname, action, id)
-			return Wait(ctx, id, timeout)
-		}
-		log.Printf("Window: %s is busy with job %s; waiting before %s", n.Hostname, id, action)
-		// The foreign job may be a container update: wait as long as
-		// ExpireJobs gives one, and never fail it here.
-		if _, err := waitJob(ctx, id, containerTimeout+5*time.Minute, false); err != nil {
-			return db.Job{}, err
-		}
-		id, err = Dispatch(n.ID, action, "schedule")
-	}
-	if err != nil {
-		return db.Job{ID: id, State: "failed", Error: err.Error()}, nil
-	}
-	return Wait(ctx, id, timeout)
-}
-
 // patchNode patches one node and reboots it when required. kind is ok,
 // rebooted, skipped or failed; err is set only when ctx ended.
-func patchNode(ctx context.Context, n db.Node, start time.Time) (kind, msg string, err error) {
-	if fresh, gerr := db.GetNode(n.ID); gerr == nil {
+func patchNode(ctx context.Context, n db.Node, scheduleID int, start time.Time) (kind, msg string, err error) {
+	fresh, gerr := db.GetNode(n.ID)
+	if errors.Is(gerr, sql.ErrNoRows) {
+		return "skipped", "deleted", nil
+	}
+	if gerr == nil {
 		n = fresh
+	}
+	if scheduleID != 0 && n.ScheduleID != scheduleID {
+		return "skipped", "moved off this schedule", nil
 	}
 	switch reason := skipReason(n, isOnline(n.ID), start); reason {
 	case "":
@@ -991,7 +393,7 @@ func patchNode(ctx context.Context, n db.Node, start time.Time) (kind, msg strin
 	job := db.Job{}
 	if n.LastPatchAt == nil || n.LastPatchAt.Before(start) {
 		slow := time.AfterFunc(slowPatchAfter(n.ID), func() {
-			notify(webhooks.WebhookPayload{Event: "job_slow", Message: "Patching " + n.Name() + " takes longer than usual", NodeMac: n.ID})
+			notify(webhooks.WebhookPayload{Event: "job_slow", Message: "Patching " + n.Name() + " takes longer than usual"})
 		})
 		job, err = waitForJob(ctx, n, "apply_updates", patchTimeout)
 		slow.Stop()
@@ -1140,19 +542,20 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	// A scheduled window may have waited for an agent rollout or another
 	// schedule's window: it only runs if the schedule still allows it
 	// (inside the window, enabled, no blackout date).
-	// The window must still be the one collected (not the next day's).
-	if date, ok := due(set, now()); !manual && (!ok || date != wantDate) {
+	// Sample once so due() and openWindow() see the same instant.
+	t := now()
+	if date, ok := due(set, t); !manual && (!ok || date != wantDate) {
 		log.Printf("Window %q: no longer due after waiting; not started", set.Name)
 		notify(webhooks.WebhookPayload{Event: "window_missed", Message: fmt.Sprintf("Patch window %q was not started: it ended or was disabled while another window or agent update ran.", set.Name)})
 		return false
 	}
-	start, end, open := openWindow(set, now())
+	start, end, open := openWindow(set, t)
 	if !manual && !open { // it closed in this very moment
 		log.Printf("Window %q: closed before it could start", set.Name)
 		return false
 	}
 	if manual {
-		start, end = now(), now().Add(3*time.Hour)
+		start, end = t, t.Add(3*time.Hour)
 	}
 	if wait := reconnectGrace - now().Sub(startedAt); wait > 0 {
 		log.Printf("Window: waiting %v for agents to reconnect", wait.Round(time.Second))
@@ -1185,7 +588,11 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	consecutiveFailures, stopReason := 0, ""
 	// No new host starts in the last 10 minutes; started work always
 	// finishes, including the container step after a host patch.
+	// Clamp for legacy schedules shorter than 10 minutes so host 0 can start.
 	cutoff := end.Add(-10 * time.Minute)
+	if cutoff.Before(start) {
+		cutoff = start
+	}
 	pastCutoff := func() bool { return now().After(cutoff) }
 	// Container steps run in the background, so one host with many
 	// containers cannot hold up the patching of the others.
@@ -1195,6 +602,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	inFlight := 0 // a running step may be restarting the proxy right now
 	var cmu sync.Mutex
 	var cwg sync.WaitGroup
+	defer cwg.Wait()
 	recentContainerChange := func() bool {
 		cmu.Lock()
 		defer cmu.Unlock()
@@ -1260,7 +668,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 				awaitReconnect(ctx, n)
 			}
 			s.setCurrent(true, n.Hostname)
-			kind, msg, err := patchNode(ctx, n, start)
+			kind, msg, err := patchNode(ctx, n, scheduleID, start)
 			if err != nil {
 				return false
 			}
@@ -1363,90 +771,10 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	s.lastFailed = len(failed)
 	log.Print(msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
-	return true
-}
-
-// containerSummary is the container part of a window summary.
-func containerSummary(updates map[string]int, failed []string) string {
-	out := ""
-	if len(updates) > 0 {
-		total := 0
-		var hosts []string
-		for h, n := range updates {
-			total += n
-			hosts = append(hosts, fmt.Sprintf("%s (%d)", h, n))
-		}
-		slices.Sort(hosts)
-		out += fmt.Sprintf(" Containers: %d updated on %s.", total, strings.Join(hosts, ", "))
+	// Do not certify a paused/cutoff-expired window that patched zero hosts as
+	// a clean ring predecessor pass.
+	if stopReason == "window ended" && len(ok)+len(rebooted) == 0 && len(failed) == 0 {
+		return false
 	}
-	if len(failed) > 0 {
-		out += " Container failures: " + strings.Join(failed, "; ") + "."
-	}
-	return out
-}
-
-// runContainerWindow updates the containers of the hosts on a container
-// schedule, one host at a time. Container failures never stop the window.
-func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nodes []db.Node, end time.Time) bool {
-	updates := map[string]int{}
-	var failed, skipped []string
-	stop := ""
-	var lastChange time.Time
-	for _, n := range nodes {
-		if stop == "" && (!s.waitWhilePaused(ctx, end) || now().After(end.Add(-10*time.Minute))) {
-			if ctx.Err() != nil {
-				return false
-			}
-			stop = "window ended"
-		}
-		if stop != "" {
-			skipped = append(skipped, n.Name()+" ("+stop+")")
-			continue
-		}
-		if !isOnline(n.ID) && now().Sub(lastChange) < containerReconnect {
-			awaitReconnect(ctx, n)
-		}
-		// The policy may have changed since the window started.
-		if fresh, err := db.GetNode(n.ID); err == nil {
-			n = fresh
-		}
-		switch {
-		case effectiveContainerMode(n) != "schedule" || *n.ContainerScheduleID != set.ID:
-			skipped = append(skipped, n.Name()+" (moved off this schedule)")
-			continue
-		case n.Excluded:
-			skipped = append(skipped, n.Name()+" (excluded)")
-			continue
-		case !isOnline(n.ID):
-			skipped = append(skipped, n.Name()+" (offline)")
-			continue
-		case !n.HasDocker():
-			skipped = append(skipped, n.Name()+" (no Docker)")
-			continue
-		}
-		s.setCurrent(true, n.Hostname+" (containers)")
-		updated, msg, err := containerStep(ctx, n, "update_containers")
-		if err != nil {
-			return false
-		}
-		if updated > 0 {
-			updates[n.Name()] += updated
-			lastChange = now()
-		}
-		if msg != "" {
-			failed = append(failed, n.Name()+": "+msg)
-		}
-	}
-	msg := fmt.Sprintf("Container window %q done: %d host(s).", set.Name, len(nodes)-len(skipped))
-	if len(updates) == 0 && len(failed) == 0 {
-		msg += " No container updates."
-	}
-	msg += containerSummary(updates, failed)
-	if len(skipped) > 0 {
-		msg += " Skipped: " + strings.Join(skipped, ", ") + "."
-	}
-	s.lastFailed = len(failed)
-	log.Print(msg)
-	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
 	return true
 }

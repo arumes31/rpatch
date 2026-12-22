@@ -167,7 +167,9 @@ var (
 	// apt-config every 30 seconds. Refreshed at start and after each job.
 	autoUpdates      atomic.Bool
 	disableTimerFunc = func() error {
-		return exec.Command("systemctl", "disable", "--now", "apt-daily-upgrade.timer").Run()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "systemctl", "disable", "--now", "apt-daily-upgrade.timer").Run()
 	}
 )
 
@@ -266,7 +268,11 @@ func (p *jobProgress) Write(b []byte) (int, error) {
 	}
 	p.buf = append(p.buf, b...)
 	if len(p.buf) > maxProgressBuffer {
-		p.buf = p.buf[len(p.buf)-maxProgressBuffer:]
+		i := len(p.buf) - maxProgressBuffer
+		for i < len(p.buf) && !utf8.RuneStart(p.buf[i]) {
+			i++
+		}
+		p.buf = p.buf[i:]
 	}
 	return len(b), nil
 }
@@ -285,7 +291,7 @@ func (p *jobProgress) take() ([]byte, bool) {
 	defer p.mu.Unlock()
 	if p.jobID == "" || len(p.buf) == 0 {
 		if p.done {
-			p.jobID, p.last = "", nil
+			p.jobID, p.buf, p.last = "", nil, nil
 		}
 		return nil, false
 	}
@@ -296,6 +302,9 @@ func (p *jobProgress) take() ([]byte, bool) {
 	}
 	p.last = append([]byte(nil), p.buf[:n]...)
 	p.buf = p.buf[n:]
+	if len(p.buf) == 0 {
+		p.buf = nil
+	}
 	data, err := json.Marshal(map[string]any{"job_id": p.jobID, "output": string(p.last), "append": true})
 	return data, err == nil
 }
@@ -321,7 +330,7 @@ func runWatchdog(ctx context.Context) {
 		return
 	}
 	markAlive()
-	t := time.NewTicker(interval / 3)
+	t := time.NewTicker(max(interval/3, time.Millisecond))
 	defer t.Stop()
 	for {
 		select {

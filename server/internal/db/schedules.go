@@ -63,12 +63,12 @@ func SaveContainerSettings(c ContainerSettings) error {
 var ErrDuplicateName = errors.New("schedule name already exists")
 
 const scheduleColumns = `id, name, kind, to_char(window_start,'HH24:MI'), to_char(window_end,'HH24:MI'), timezone, enabled,
-	to_char(last_run_date,'YYYY-MM-DD'), blackout_dates, after_schedule_id, last_run_failed`
+	to_char(last_run_date,'YYYY-MM-DD'), blackout_dates, after_schedule_id, last_run_failed, to_char(check_date,'YYYY-MM-DD')`
 
 func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	var s Schedule
 	var blackout string
-	err := row.Scan(&s.ID, &s.Name, &s.Kind, &s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate, &blackout, &s.AfterScheduleID, &s.LastRunFailed)
+	err := row.Scan(&s.ID, &s.Name, &s.Kind, &s.WindowStart, &s.WindowEnd, &s.Timezone, &s.Enabled, &s.LastRunDate, &blackout, &s.AfterScheduleID, &s.LastRunFailed, &s.CheckDate)
 	s.BlackoutDates = []string{}
 	if blackout != "" {
 		s.BlackoutDates = strings.Split(blackout, ",")
@@ -81,7 +81,11 @@ func ListSchedules() ([]Schedule, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
-	rows, err := DB.Query(`SELECT ` + scheduleColumns + ` FROM patch_schedules ORDER BY id`)
+	return listSchedulesQ(DB)
+}
+
+func listSchedulesQ(q querier) ([]Schedule, error) {
+	rows, err := q.Query(`SELECT ` + scheduleColumns + ` FROM patch_schedules ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -241,20 +245,23 @@ func SetScheduleOrder(scheduleID int, nodeIDs []string) error {
 	if DB == nil {
 		return errNoDB
 	}
+	if len(nodeIDs) == 0 {
+		return sql.ErrNoRows
+	}
 	tx, err := DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for i, id := range nodeIDs {
-		res, err := tx.Exec(`UPDATE nodes SET schedule_id = $2, slot = $3 WHERE mac_address = $1
-			AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $2 AND kind = 'hosts')`, id, scheduleID, (i+1)*10)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return sql.ErrNoRows
-		}
+	res, err := tx.Exec(`UPDATE nodes SET schedule_id = $1, slot = ord.pos * 10
+		FROM unnest($2::varchar[]) WITH ORDINALITY AS ord(mac, pos)
+		WHERE nodes.mac_address = ord.mac
+			AND EXISTS (SELECT 1 FROM patch_schedules WHERE id = $1 AND kind = 'hosts')`, scheduleID, nodeIDs)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != int64(len(nodeIDs)) {
+		return sql.ErrNoRows
 	}
 	return tx.Commit()
 }

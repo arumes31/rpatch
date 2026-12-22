@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/arumes31/rpatch/server/internal/auth"
+	"github.com/arumes31/rpatch/server/internal/db"
 )
 
 func okHandler(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
@@ -203,4 +204,125 @@ func TestLogoutRequiresSameOrigin(t *testing.T) {
 	if rr.Code != http.StatusForbidden {
 		t.Errorf("cross-origin logout: %d", rr.Code)
 	}
+}
+
+func TestSameOriginAndSecurityHardening(t *testing.T) {
+	auth.SetTestSecrets()
+	t.Setenv("ADMIN_TOKEN", "secret-admin")
+	t.Setenv("TRUSTED_PROXY", "10.0.0.1")
+	cookie := loginCookie(t)
+
+	for _, tc := range []struct {
+		name, origin, fetchSite, proto, remote string
+		want                                   int
+	}{
+		{"scheme mismatch", "https://rpatch.test", "", "http", "10.0.0.1:1234", http.StatusForbidden},
+		{"fetch-site same-site", "http://rpatch.test", "same-site", "", "192.0.2.2:1234", http.StatusForbidden},
+		{"fetch-site cross-site", "", "cross-site", "", "192.0.2.2:1234", http.StatusForbidden},
+		{"fetch-site same-origin", "http://rpatch.test", "same-origin", "", "192.0.2.2:1234", http.StatusOK},
+		{"uppercase scheme and host", "HTTP://RPATCH.TEST", "same-origin", "", "192.0.2.2:1234", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://rpatch.test/api/v1/nodes", nil)
+			req.AddCookie(cookie)
+			req.RemoteAddr = tc.remote
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			rr := httptest.NewRecorder()
+			AuthMiddleware(okHandler)(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("got %d want %d", rr.Code, tc.want)
+			}
+		})
+	}
+
+	t.Run("RequireAdminPage sets no-store", func(t *testing.T) {
+		rr := httptest.NewRecorder()
+		RequireAdminPage(okHandler)(rr, httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil))
+		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("unauth Cache-Control=%q want no-store", got)
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil)
+		req.AddCookie(cookie)
+		rr = httptest.NewRecorder()
+		RequireAdminPage(okHandler)(rr, req)
+		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("auth Cache-Control=%q want no-store", got)
+		}
+	})
+
+	t.Run("multi-header X-Forwarded-For uses rightmost", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil)
+		req.RemoteAddr = "10.0.0.1:5555"
+		req.Header.Add("X-Forwarded-For", "9.9.9.9")
+		req.Header.Add("X-Forwarded-For", "1.2.3.4, 5.6.7.8")
+		if got := clientIP(req); got != "5.6.7.8" {
+			t.Fatalf("clientIP()=%q want 5.6.7.8", got)
+		}
+	})
+
+	t.Run("sessionless logout does not revoke non-admin JWT", func(t *testing.T) {
+		agentTok, err := auth.GenerateAgentJWT("node-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://rpatch.test/api/v1/admin/logout", nil)
+		req.Header.Set("Origin", "http://rpatch.test")
+		req.AddCookie(&http.Cookie{Name: SessionCookie, Value: agentTok})
+		rr := httptest.NewRecorder()
+		HandleAdminLogout(rr, req)
+		if rr.Code != http.StatusNoContent {
+			t.Fatalf("logout code=%d", rr.Code)
+		}
+		if _, err := auth.ValidateAccessToken(agentTok); err != nil {
+			t.Fatalf("agent token invalidated: %v", err)
+		}
+	})
+
+	t.Run("badTokenLimiter reserves, refunds, and audits failures", func(t *testing.T) {
+		oldAudit := addAudit
+		t.Cleanup(func() { addAudit = oldAudit })
+		var actions []string
+		addAudit = func(e db.AuditEntry) error {
+			actions = append(actions, e.Action)
+			return nil
+		}
+		oldLimiter := badTokenLimiter
+		badTokenLimiter = NewRateLimiter(2, time.Minute)
+		t.Cleanup(func() { badTokenLimiter = oldLimiter })
+
+		call := func(tok string) int {
+			req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/api/v1/nodes", nil)
+			req.RemoteAddr = "203.0.113.9:1234"
+			req.Header.Set("Authorization", "Bearer "+tok)
+			rr := httptest.NewRecorder()
+			AuthMiddleware(okHandler)(rr, req)
+			return rr.Code
+		}
+		if c := call("secret-admin"); c != http.StatusOK {
+			t.Fatalf("valid token: %d", c)
+		}
+		if c := call("secret-admin"); c != http.StatusOK {
+			t.Fatalf("second valid token refunded? got %d", c)
+		}
+		if c := call("bad1"); c != http.StatusUnauthorized {
+			t.Fatalf("bad1: %d", c)
+		}
+		if c := call("bad2"); c != http.StatusUnauthorized {
+			t.Fatalf("bad2: %d", c)
+		}
+		if c := call("secret-admin"); c != http.StatusTooManyRequests {
+			t.Fatalf("after limit exhausted: %d want 429", c)
+		}
+		if len(actions) != 2 || actions[0] != "sign-in failed" || actions[1] != "sign-in failed" {
+			t.Fatalf("audit actions=%v", actions)
+		}
+	})
 }

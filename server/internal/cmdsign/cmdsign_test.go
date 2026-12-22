@@ -57,6 +57,12 @@ func TestSignProducesVerifiableSignature(t *testing.T) {
 func TestInit(t *testing.T) {
 	t.Cleanup(func() { SetKey(nil) })
 	seed := make([]byte, ed25519.SeedSize)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptPriv := append([]byte(nil), priv...)
+	corruptPriv[ed25519.PrivateKeySize-1] ^= 0xff
 	for _, tc := range []struct {
 		name, value string
 		wantErr     bool
@@ -64,6 +70,8 @@ func TestInit(t *testing.T) {
 	}{
 		{"unset", "", false, false},
 		{"seed", base64.StdEncoding.EncodeToString(seed), false, true},
+		{"valid private key", base64.StdEncoding.EncodeToString(priv), false, true},
+		{"corrupt private key", base64.StdEncoding.EncodeToString(corruptPriv), true, false},
 		{"bad base64", "%%%", true, false},
 		{"bad size", base64.StdEncoding.EncodeToString([]byte("short")), true, false},
 	} {
@@ -73,6 +81,9 @@ func TestInit(t *testing.T) {
 			err := Init()
 			if (err != nil) != tc.wantErr || Enabled() != tc.enabled {
 				t.Fatalf("err=%v enabled=%v", err, Enabled())
+			}
+			if tc.name == "valid private key" && PublicKey() != base64.StdEncoding.EncodeToString(pub) {
+				t.Fatalf("PublicKey()=%q want %q", PublicKey(), base64.StdEncoding.EncodeToString(pub))
 			}
 		})
 	}

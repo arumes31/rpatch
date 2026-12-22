@@ -50,9 +50,12 @@ func checkDue(sch db.Schedule, hhmm string, t time.Time) (string, bool) {
 // busy are skipped; nothing starts while a window or an agent update runs
 // (a check job would stop the update at its host).
 func (s *Scheduler) dailyCheck(ctx context.Context) {
-	if s.isRunning() || Rollout().Running || !s.checking.CompareAndSwap(false, true) {
+	rolloutMu.Lock()
+	if s.isRunning() || rollout.Running || !s.checking.CompareAndSwap(false, true) {
+		rolloutMu.Unlock()
 		return
 	}
+	rolloutMu.Unlock()
 	started := false
 	defer func() {
 		if !started {
@@ -67,6 +70,23 @@ func (s *Scheduler) dailyCheck(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	var dueSchedules []struct {
+		sch  db.Schedule
+		date string
+	}
+	for _, sch := range schedules {
+		date, ok := checkDue(sch, set.Time, now())
+		if !ok || (sch.CheckDate != nil && *sch.CheckDate == date) {
+			continue
+		}
+		dueSchedules = append(dueSchedules, struct {
+			sch  db.Schedule
+			date string
+		}{sch, date})
+	}
+	if len(dueSchedules) == 0 {
+		return
+	}
 	// Read before claiming: a failed read must not use up today's claims.
 	nodes, err := db.ListNodes()
 	if err != nil {
@@ -74,15 +94,11 @@ func (s *Scheduler) dailyCheck(ctx context.Context) {
 		return
 	}
 	claimed := map[int]bool{}
-	for _, sch := range schedules {
-		date, ok := checkDue(sch, set.Time, now())
-		if !ok {
-			continue
-		}
-		if first, err := db.ClaimDailyCheck(sch.ID, date); err != nil {
-			log.Printf("Daily check of %q: %v", sch.Name, err)
+	for _, ds := range dueSchedules {
+		if first, err := db.ClaimDailyCheck(ds.sch.ID, ds.date); err != nil {
+			log.Printf("Daily check of %q: %v", ds.sch.Name, err)
 		} else if first {
-			claimed[sch.ID] = true
+			claimed[ds.sch.ID] = true
 		}
 	}
 	if len(claimed) == 0 {
@@ -95,7 +111,9 @@ func (s *Scheduler) dailyCheck(ctx context.Context) {
 		}
 	}
 	started = true
+	s.bgwg.Add(1)
 	go func() {
+		defer s.bgwg.Done()
 		defer s.checking.Store(false)
 		s.runChecks(ctx, hosts)
 	}()

@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arumes31/rpatch/agent/internal/containers"
 	"github.com/arumes31/rpatch/agent/internal/state"
@@ -54,8 +54,9 @@ var (
 	// resultsDirFunc is where results wait until the controller received
 	// them, so a result survives a dropped connection or an agent restart.
 	resultsDirFunc = func() string { return filepath.Join(getDataDir(), "results") }
-	rebootFunc     = func() error { return exec.Command("reboot").Run() }
+	rebootFunc     = rebootHost
 	validJobID     = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+	maxSpoolFiles  = 100
 )
 
 func actionTimeout(action string) time.Duration {
@@ -77,12 +78,16 @@ func tail(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return "…" + s[len(s)-n:]
+	i := len(s) - n
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return "…" + s[i:]
 }
 
 // queueResult stores r until the controller confirmed it (see ackResult).
-// The file is written to a temporary name and renamed, so the spool never
-// holds a partial result.
+// The file is written to a temporary name, synced, and renamed, so the spool
+// never holds a partial result.
 func queueResult(r ResultPayload) error {
 	r.Output = tail(r.Output, maxResultOutput)
 	r.Error = tail(r.Error, maxResultOutput)
@@ -97,19 +102,7 @@ func queueResult(r ResultPayload) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".result-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, r.JobID+".json")); err != nil {
+	if err := state.WriteFileAtomic(filepath.Join(dir, r.JobID+".json"), data, 0o600); err != nil {
 		return err
 	}
 	select {
@@ -126,29 +119,43 @@ func ackResult(jobID string) {
 	}
 }
 
-// pendingResults returns stored results, oldest first.
+// pendingResults returns stored results, oldest first, capping spool count.
 func pendingResults() []json.RawMessage {
 	dir := resultsDirFunc()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		a, _ := entries[i].Info()
-		b, _ := entries[j].Info()
-		return a != nil && b != nil && a.ModTime().Before(b.ModTime())
-	})
-	var out []json.RawMessage
+	type spoolEntry struct {
+		name string
+		mod  time.Time
+	}
+	var files []spoolEntry
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name())) // #nosec G304 -- file names come from our own results directory.
+		info, err := e.Info()
+		if err != nil {
+			continue // removed concurrently by ackResult
+		}
+		files = append(files, spoolEntry{name: e.Name(), mod: info.ModTime()})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	if len(files) > maxSpoolFiles {
+		for _, old := range files[:len(files)-maxSpoolFiles] {
+			_ = os.Remove(filepath.Join(dir, old.name))
+		}
+		files = files[len(files)-maxSpoolFiles:]
+	}
+	var out []json.RawMessage
+	for _, f := range files {
+		data, err := os.ReadFile(filepath.Join(dir, f.name)) // #nosec G304 -- file names come from our own results directory.
 		if err != nil {
 			continue
 		}
 		if !json.Valid(data) {
-			_ = os.Remove(filepath.Join(dir, e.Name())) // cannot be delivered
+			_ = os.Remove(filepath.Join(dir, f.name)) // cannot be delivered
 			continue
 		}
 		out = append(out, data)
@@ -156,7 +163,13 @@ func pendingResults() []json.RawMessage {
 	return out
 }
 
-func resultsEmpty() bool { return len(pendingResults()) == 0 }
+func resultQueued(jobID string) bool {
+	if !validJobID.MatchString(jobID) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(resultsDirFunc(), jobID+".json"))
+	return err == nil
+}
 
 // reportInterruptedJob turns a job that was running when the agent stopped
 // into a failed result. The marker is kept until that result is stored.
@@ -183,7 +196,10 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 
 	jobRunning.Store(true)
 	defer jobRunning.Store(false)
-	defer refreshAutoUpdates() // a package upgrade may change the apt config
+	defer func() {
+		refreshAutoUpdates() // a package upgrade may change the apt config
+		refreshRebootRequired(pm)
+	}()
 	ctx, cancel := context.WithTimeout(ctx, actionTimeout(cmd.Action))
 	defer cancel()
 	if cmd.Action == "apply_updates" || cmd.Action == "check_updates" {
@@ -193,10 +209,19 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	}
 
 	if cmd.Action == "check_containers" || cmd.Action == "update_containers" {
+		if cmd.Action == "update_containers" {
+			if err := saveStateFunc(state.State{JobID: cmd.ID, Action: cmd.Action, Status: "running"}); err != nil {
+				log.Printf("Failed to save state: %v", err)
+			}
+		}
 		r := containerJob(ctx, cmd)
 		log.Printf("Job %q (%s) finished. Success: %v. Error: %q", cmd.ID, cmd.Action, r.Success, r.Error)
 		if err := queueResult(r); err != nil {
 			log.Printf("Cannot store result for job %q: %v", cmd.ID, err)
+			return
+		}
+		if cmd.Action == "update_containers" {
+			_ = clearStateFunc()
 		}
 		return
 	}
@@ -225,7 +250,7 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 		// Keep the running marker: the next start reports the job as interrupted.
 		log.Printf("Cannot store result for job %q: %v", cmd.ID, err)
 		if cmd.Action == "update_agent" && r.Success {
-			afterDelivery("Restarting the updated agent", restartFunc) // the new binary is installed
+			afterDelivery(cmd.ID, "Restarting the updated agent", restartFunc) // the new binary is installed
 		}
 		return
 	}
@@ -237,13 +262,13 @@ func executeCommand(ctx context.Context, pm updater.PackageManager, cmd CommandP
 	// no new job can begin in between. executeCommand runs in its own
 	// goroutine, so the session writer keeps delivering the result.
 	if cmd.Action == "reboot" && r.Success {
-		afterDelivery("Rebooting the host as requested by the controller", rebootFunc)
+		afterDelivery(cmd.ID, "Rebooting the host as requested by the controller", rebootFunc)
 	}
 	if cmd.Action == "update_agent" && r.Success {
-		afterDelivery("Restarting the updated agent", restartFunc)
+		afterDelivery(cmd.ID, "Restarting the updated agent", restartFunc)
 	}
 	if cmd.Action == "self_destruct" && r.Success {
-		afterDelivery("Uninstalling the agent as requested by the controller", selfDestructFunc)
+		afterDelivery(cmd.ID, "Uninstalling the agent as requested by the controller", selfDestructFunc)
 	}
 }
 
@@ -267,7 +292,7 @@ func containerJob(ctx context.Context, cmd CommandPayload) ResultPayload {
 	switch {
 	case err != nil:
 		r.Error = err.Error()
-	case rep.Failed > 0:
+	case rep != nil && rep.Failed > 0:
 		r.Error = fmt.Sprintf("%d container step(s) failed", rep.Failed)
 	default:
 		r.Success = true
@@ -283,10 +308,10 @@ var restartFunc = func() error {
 	return nil
 }
 
-// afterDelivery gives the writer a moment to deliver the result, then runs fn.
-func afterDelivery(msg string, fn func() error) {
+// afterDelivery gives the writer a moment to deliver jobID's result, then runs fn.
+func afterDelivery(jobID, msg string, fn func() error) {
 	deadline := time.Now().Add(rebootDelay)
-	for time.Now().Before(deadline) && !resultsEmpty() {
+	for time.Now().Before(deadline) && resultQueued(jobID) {
 		time.Sleep(500 * time.Millisecond)
 	}
 	log.Println(msg)
@@ -342,17 +367,5 @@ func applyUpdates(ctx context.Context, pm updater.PackageManager, cmd CommandPay
 // hostInfo reads OS release, kernel and boot ID. The boot ID changes on
 // every boot, which is how the controller confirms that a reboot happened.
 func hostInfo() (osVersion, kernel, bootID string) {
-	read := func(p string) string {
-		b, err := os.ReadFile(p) // #nosec G304 -- fixed system paths.
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(b))
-	}
-	for _, line := range strings.Split(read("/etc/os-release"), "\n") {
-		if v, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
-			osVersion = strings.Trim(v, `"`)
-		}
-	}
-	return osVersion, read("/proc/sys/kernel/osrelease"), read("/proc/sys/kernel/random/boot_id")
+	return platformHostInfo()
 }

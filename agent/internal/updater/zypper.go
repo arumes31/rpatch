@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"time"
 )
 
 // ZypperManager implements the PackageManager interface for zypper (SUSE).
@@ -37,25 +38,27 @@ func (m *ZypperManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) 
 	cmd := execCommandContext(ctx, "zypper", "--non-interactive", "update")
 
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	w := outputTo(ctx, &out)
+	cmd.Stdout = w
+	cmd.Stderr = w
 
 	err := cmd.Run()
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
 }
 
 func (m *ZypperManager) RebootRequired() bool {
-	cmd := execCommandContext(context.Background(), "zypper", "needs-rebooting")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := execCommandContext(ctx, "zypper", "needs-rebooting")
 	err := cmd.Run()
 	return err != nil && cmd.ProcessState.ExitCode() == 102
 }
 
 func (m *ZypperManager) PreFlightCheck(ctx context.Context) error {
-	if err := checkDiskSpaceFunc("/var/lib/rpatch", 1024*1024*1024); err != nil {
+	if err := checkCacheAndBoot("/var/cache/zypp", 1024*1024*1024); err != nil {
 		return err
 	}
-
-	if _, err := statFunc("/var/run/zypp.pid"); err == nil {
+	if pidFileActive("/var/run/zypp.pid") {
 		return fmt.Errorf("zypper is currently locked")
 	}
 	return nil

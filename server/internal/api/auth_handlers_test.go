@@ -116,6 +116,13 @@ func TestHandleRevokeEnrollment(t *testing.T) {
 	}{
 		{"method", http.MethodGet, "", nil, http.StatusMethodNotAllowed},
 		{"missing mac", http.MethodPost, `{}`, nil, http.StatusBadRequest},
+		{"malformed after mac", http.MethodPost, `{"mac":"node","id":123}`, nil, http.StatusBadRequest},
+		{"revoked by id", http.MethodPost, `{"id":"node"}`, func(m sqlmock.Sqlmock) {
+			expectNodeLock(m, "node")
+			m.ExpectExec("DELETE FROM refresh_tokens").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectExec("DELETE FROM node_enrollments").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectCommit()
+		}, http.StatusNoContent},
 		{"revoked", http.MethodPost, `{"mac":"node"}`, func(m sqlmock.Sqlmock) {
 			expectNodeLock(m, "node")
 			m.ExpectExec("DELETE FROM refresh_tokens").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))

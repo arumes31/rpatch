@@ -47,8 +47,15 @@ func validateSchedule(s *db.Schedule, needName bool) string {
 	end, err2 := time.Parse("15:04", s.WindowEnd)
 	_, err3 := time.LoadLocation(s.Timezone)
 	// An end before the start means the window runs past midnight.
-	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || end.Equal(start) {
+	if err1 != nil || err2 != nil || err3 != nil || s.Timezone == "" || strings.EqualFold(s.Timezone, "Local") || end.Equal(start) {
 		return "window_start and window_end must be different HH:MM times, timezone an IANA name"
+	}
+	dur := (end.Hour()*60 + end.Minute()) - (start.Hour()*60 + start.Minute())
+	if dur <= 0 {
+		dur += 24 * 60
+	}
+	if dur < 15 {
+		return "window must be at least 15 minutes"
 	}
 	s.Name = strings.TrimSpace(s.Name)
 	if (needName && s.Name == "") || utf8.RuneCountInString(s.Name) > 64 || !validDisplayName(s.Name) {
@@ -70,33 +77,33 @@ func validateSchedule(s *db.Schedule, needName bool) string {
 
 // checkRing validates the predecessor of schedule id (0: a new one): only
 // host schedules, an existing host schedule, and no cycle. It returns a
-// message for the client, or "".
-func checkRing(id int, s db.Schedule) string {
+// client message or an unexpected DB error.
+func checkRing(id int, s db.Schedule) (string, error) {
 	if s.AfterScheduleID == nil {
-		return ""
+		return "", nil
 	}
 	if s.Kind != db.KindHosts {
-		return "only host schedules can run after another schedule"
+		return "only host schedules can run after another schedule", nil
 	}
 	all, err := listSchedules()
 	if err != nil {
-		return "cannot read the schedules"
+		return "", err
 	}
 	byID := map[int]db.Schedule{}
 	for _, x := range all {
 		byID[x.ID] = x
 	}
 	if p, ok := byID[*s.AfterScheduleID]; !ok || p.Kind != db.KindHosts {
-		return "after_schedule_id must be a host schedule"
+		return "after_schedule_id must be a host schedule", nil
 	}
 	// Follow the chain of predecessors; it must not lead back to id.
 	for next, steps := s.AfterScheduleID, 0; next != nil && steps <= len(all); steps++ {
 		if *next == id {
-			return "the schedules would wait for each other (cycle)"
+			return "the schedules would wait for each other (cycle)", nil
 		}
 		next = byID[*next].AfterScheduleID
 	}
-	return ""
+	return "", nil
 }
 
 func scheduleID(w http.ResponseWriter, r *http.Request) (int, bool) {
@@ -108,12 +115,12 @@ func scheduleID(w http.ResponseWriter, r *http.Request) (int, bool) {
 	return id, true
 }
 
-func scheduleSaveError(w http.ResponseWriter, r *http.Request, err error) {
+func scheduleSaveError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, db.ErrDuplicateName):
 		http.Error(w, "A schedule with this name exists", http.StatusConflict)
 	case errors.Is(err, sql.ErrNoRows):
-		http.NotFound(w, r)
+		http.Error(w, "404 page not found", http.StatusNotFound)
 	default:
 		log.Printf("Saving schedule failed: %v", err)
 		http.Error(w, "Failed to save schedule", http.StatusInternalServerError)
@@ -139,13 +146,21 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "kind must be hosts or containers", http.StatusBadRequest)
 			return
 		}
-		if msg := checkRing(0, s); msg != "" {
+		ringMu.Lock()
+		defer ringMu.Unlock()
+		msg, err := checkRing(0, s)
+		if err != nil {
+			log.Printf("Reading schedules failed: %v", err)
+			http.Error(w, "Failed to save schedule", http.StatusInternalServerError)
+			return
+		}
+		if msg != "" {
 			http.Error(w, msg, http.StatusBadRequest)
 			return
 		}
 		id, err := createSchedule(s)
 		if err != nil {
-			scheduleSaveError(w, r, err)
+			scheduleSaveError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]int{"id": id})
@@ -153,23 +168,21 @@ func HandleSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes, err := listNodes()
 	if err != nil {
+		log.Printf("Listing nodes for schedules failed: %v", err)
 		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
 		return
 	}
-	out, err := scheduleViews(nodes)
-	if err != nil {
-		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, http.StatusOK, out)
-}
-
-// scheduleViews lists the schedules with their next start and host count.
-func scheduleViews(nodes []db.Node) ([]ScheduleView, error) {
 	schedules, err := listSchedules()
 	if err != nil {
-		return nil, err
+		log.Printf("Listing schedules failed: %v", err)
+		http.Error(w, "Failed to list schedules", http.StatusInternalServerError)
+		return
 	}
+	writeJSON(w, http.StatusOK, scheduleViewsOf(schedules, nodes))
+}
+
+// scheduleViewsOf attaches next start and host counts to schedules.
+func scheduleViewsOf(schedules []db.Schedule, nodes []db.Node) []ScheduleView {
 	hosts := map[int]int{}
 	for _, n := range nodes {
 		hosts[n.ScheduleID]++
@@ -181,7 +194,7 @@ func scheduleViews(nodes []db.Node) ([]ScheduleView, error) {
 	for _, s := range schedules {
 		out = append(out, ScheduleView{Schedule: s, NextRun: patching.NextRun(s), Hosts: hosts[s.ID]})
 	}
-	return out, nil
+	return out
 }
 
 // HandleSchedule updates (PUT) or deletes (DELETE) one schedule. Hosts of a
@@ -196,8 +209,10 @@ func HandleSchedule(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "The default schedule cannot be deleted", http.StatusBadRequest)
 			return
 		}
+		ringMu.Lock()
+		defer ringMu.Unlock()
 		if err := deleteSchedule(id); err != nil {
-			scheduleSaveError(w, r, err)
+			scheduleSaveError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -219,17 +234,23 @@ func HandleSchedule(w http.ResponseWriter, r *http.Request) {
 	if s.AfterScheduleID != nil {
 		cur, err := getSchedule(id)
 		if err != nil {
-			scheduleSaveError(w, r, err)
+			scheduleSaveError(w, err)
 			return
 		}
 		s.Kind = cur.Kind
-		if msg := checkRing(id, s); msg != "" {
+		msg, err := checkRing(id, s)
+		if err != nil {
+			log.Printf("Reading schedules failed: %v", err)
+			http.Error(w, "Failed to save schedule", http.StatusInternalServerError)
+			return
+		}
+		if msg != "" {
 			http.Error(w, msg, http.StatusBadRequest)
 			return
 		}
 	}
 	if err := saveSchedule(s); err != nil {
-		scheduleSaveError(w, r, err)
+		scheduleSaveError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -279,6 +300,7 @@ func HandleContainerSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		c, err := getContainerSettings()
 		if err != nil {
+			log.Printf("Reading container settings failed: %v", err)
 			http.Error(w, "Failed to read settings", http.StatusInternalServerError)
 			return
 		}
@@ -306,6 +328,7 @@ func HandleDailyCheck(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		d, err := getDailyCheck()
 		if err != nil {
+			log.Printf("Reading daily check settings failed: %v", err)
 			http.Error(w, "Failed to read settings", http.StatusInternalServerError)
 			return
 		}

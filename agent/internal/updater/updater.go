@@ -23,7 +23,6 @@ var (
 	readFileFunc       = os.ReadFile
 	readDirFunc        = os.ReadDir
 	geteuidFunc        = os.Geteuid
-	removeAllFunc      = os.RemoveAll
 	lookPathFunc       = exec.LookPath
 	osExecutableFunc   = os.Executable
 	goosFunc           = func() string { return runtime.GOOS }
@@ -80,21 +79,18 @@ func SelfDestruct() error {
 	var errs []error
 	var cmd *exec.Cmd
 	if goosFunc() == "windows" {
-		// Windows service cleanup
-		_ = execCommand("sc.exe", "stop", "rpatch-agent").Run()
-		_ = execCommand("sc.exe", "delete", "rpatch-agent").Run()
-
-		// Remove configuration and state
+		// One detached PowerShell worker stops/deletes the service, removes
+		// data and deletes the executable using env vars (no shell interpolation).
 		pd := os.Getenv("PROGRAMDATA")
 		if pd == "" {
 			pd = `C:\ProgramData`
 		}
-		if err := removeAllFunc(pd + `\rpatch`); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err)
-		}
-		// Remove the binary from a detached process after a delay.
-		script := fmt.Sprintf(`ping 127.0.0.1 -n 3 > nul & del /F /Q "%s" "%s.bak"`, exePath, exePath)
-		cmd = execCommand("cmd.exe", "/C", script)
+		script := `$ErrorActionPreference='SilentlyContinue'; Start-Sleep -Seconds 2; ` +
+			`Stop-Service -Name rpatch-agent -Force; & sc.exe delete rpatch-agent | Out-Null; ` +
+			`Remove-Item -Recurse -Force (Join-Path $env:RPATCH_PROGRAMDATA 'rpatch'); ` +
+			`Remove-Item -Force $env:RPATCH_EXE, ($env:RPATCH_EXE + '.bak')`
+		cmd = execCommand("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+		cmd.Env = append(os.Environ(), "RPATCH_EXE="+exePath, "RPATCH_PROGRAMDATA="+pd)
 	} else {
 		// Unix: stopping the service ends this process, so a detached worker
 		// does everything (stop, remove the service, files and binary); if it
@@ -176,27 +172,71 @@ func DetectPackageManager() (PackageManager, error) {
 // DetectWindowsManager returns the WindowsManager if compiled for Windows, else an error.
 // This will be implemented conditionally.
 
+// checkCacheAndBoot verifies disk space on the package cache (or /var if it
+// does not exist yet) and on /boot when present.
+func checkCacheAndBoot(cacheDir string, minBytes uint64) error {
+	target := cacheDir
+	if _, err := statFunc(target); err != nil {
+		target = "/var"
+	}
+	if err := checkDiskSpaceFunc(target, minBytes); err != nil {
+		return fmt.Errorf("%s: %w", target, err)
+	}
+	if _, err := statFunc("/boot"); err == nil {
+		if err := checkDiskSpaceFunc("/boot", 150*1024*1024); err != nil {
+			return fmt.Errorf("/boot: %w", err)
+		}
+	}
+	return nil
+}
+
+// pidFileActive reports whether path holds a numeric PID whose /proc entry exists.
+func pidFileActive(path string) bool {
+	data, err := readFileFunc(path)
+	if err != nil {
+		return false
+	}
+	pid := strings.TrimSpace(string(data))
+	if pid == "" {
+		return false
+	}
+	for _, c := range pid {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	_, err = statFunc("/proc/" + pid)
+	return err == nil
+}
+
 // runningKernelReplaced reports whether the running kernel's module directory
-// is gone, which happens when a kernel upgrade replaced it (Alpine has no
-// reboot-required marker).
+// is gone, which happens when a kernel upgrade replaced it (Alpine/Arch have
+// no reboot-required marker).
 func runningKernelReplaced() bool {
 	release, err := readFileFunc("/proc/sys/kernel/osrelease")
 	if err != nil {
 		return false
 	}
-	// Containers and VPS guests without their own kernel have no modules
-	// directory at all; only a replaced kernel leaves other versions behind.
-	entries, err := readDirFunc("/lib/modules")
-	if err != nil || len(entries) == 0 {
-		return false
+	rel := strings.TrimSpace(string(release))
+	for _, base := range []string{"/usr/lib/modules", "/lib/modules"} {
+		// Containers and VPS guests without their own kernel have no modules
+		// directory at all; only a replaced kernel leaves other versions behind.
+		entries, err := readDirFunc(base)
+		if err != nil || len(entries) == 0 {
+			continue
+		}
+		_, err = statFunc(base + "/" + rel)
+		return os.IsNotExist(err)
 	}
-	_, err = statFunc("/lib/modules/" + strings.TrimSpace(string(release)))
-	return os.IsNotExist(err)
+	return false
 }
 
 // CountPending counts upgradable packages in CheckUpdates output, -1 if the
 // package manager's output format is not known.
 func CountPending(pm PackageManager, output string) int {
+	if c, ok := pm.(interface{ countPending(string) int }); ok {
+		return c.countPending(output)
+	}
 	var match func(string) bool
 	switch pm.(type) {
 	case *AptManager:

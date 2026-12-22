@@ -304,7 +304,7 @@ more than 30 days must be installed again.
 ### Schedules and patch order
 
 - **Settings → Patch schedules**: edit the Default schedule or add others, each
-  with its own window, timezone, blackout dates and on/off switch.
+  with its own window (at least 15 minutes), timezone, blackout dates and on/off switch.
 - A window may run past midnight: an end before the start (23:00 to 02:00) is
   on the next day.
 - **Fleet page**: pick each host's schedule in its row.
@@ -432,8 +432,8 @@ Notifications are off until you turn them on. Open **Notifications** in the
 menu, enter the Slack, Discord or Teams webhook URLs and, for mail, the SMTP
 server with sender and recipients, tick **Send notifications** and save. The
 SMTP password is stored in the database and never shown again. Webhook URLs
-must be `https://` URLs of a public address. Mail is only sent over STARTTLS,
-except to a relay on `localhost`.
+must be `https://` URLs of a public address. Mail uses STARTTLS (or implicit TLS
+on port `465`), except to a relay on `localhost`.
 
 Upgrading from a version that used `SLACK_WEBHOOK_URL`, `SMTP_HOST` and the
 related variables: at its first start the new version copies them to the
@@ -614,7 +614,7 @@ the minute is over, a correct token included.
 | :--- | :--- |
 | `GET /api/v1/nodes` | Hosts with status, updates, policy, metrics (`metrics.docker.list`: the containers), `container_exclusions` |
 | `GET /api/v1/stats` | Fleet totals |
-| `GET /api/v1/overview` | `{"nodes","stats","window","schedules"}`: the bodies of `/nodes`, `/stats`, `/window` and `/schedules` in one response |
+| `GET /api/v1/overview` | `{"nodes","stats","window","schedules","rollout"}`: the bodies of `/nodes`, `/stats`, `/window`, `/schedules` and `/agents/update` in one response |
 | `POST /api/v1/nodes/{id}/action` | `{"action":"check_updates"\|"apply_updates"\|"reboot"\|"update_agent"\|"check_containers"\|"update_containers"\|"self_destruct"}`. `self_destruct` uninstalls the agent (it reports success first, then removes itself; a failure after the report is not reported and leaves the agent installed). |
 | `DELETE /api/v1/nodes/{id}` | Remove a host: revoke its enrollment, delete it with its container exclusions, disconnect it; jobs stay, its conditions are resolved at the next check. 409 while a job is open. |
 | `PUT /api/v1/nodes/{id}/containers/{name}` | `{"excluded":true\|false}` excludes one container of the host from updates (or includes it again); excluding needs a container the agent lists (409 otherwise: older agents ignore exclusions) |

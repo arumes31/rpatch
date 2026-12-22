@@ -44,15 +44,32 @@ func IsTrusted(remoteAddr string) bool {
 	return false
 }
 
+// LastForwarded returns the last non-empty comma-separated entry across all
+// header lines, or "". Multi-header proxies append a new line rather than
+// joining with commas, so r.Header.Get alone can read client-supplied values.
+func LastForwarded(values []string) string {
+	for i := len(values) - 1; i >= 0; i-- {
+		parts := strings.Split(values[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if v := strings.TrimSpace(parts[j]); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 // Scheme returns the scheme the client used to reach the server. The
 // X-Forwarded-Proto header is only honored when the request comes from
 // TRUSTED_PROXY.
 func Scheme(r *http.Request) string {
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" && IsTrusted(r.RemoteAddr) {
-		if strings.ToLower(proto) == "https" {
-			return "https"
+	if IsTrusted(r.RemoteAddr) {
+		if proto := LastForwarded(r.Header.Values("X-Forwarded-Proto")); proto != "" {
+			if strings.EqualFold(proto, "https") {
+				return "https"
+			}
+			return "http"
 		}
-		return "http"
 	}
 	if r.TLS != nil {
 		return "https"

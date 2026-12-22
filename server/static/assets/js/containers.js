@@ -5,7 +5,7 @@ import { runAction, savePolicy } from './fleet.js';
 import { showHostJobs } from './jobs.js';
 import { loadSchedules, fillSchedule, readSchedule, saveSchedule } from './schedules.js';
 
-let editCSched = null; // container schedule shown; 0 = a new one
+let editCSched = null, cSession = 0; // container schedule shown; 0 = a new one
 // openHosts keeps container lists open across the periodic re-render.
 const openHosts = new Set();
 const CMODES = [['after_host', 'After host patch'], ['schedule', 'Own schedule'], ['check', 'Check only'], ['off', 'Off']];
@@ -14,6 +14,8 @@ export function renderContainers() {
   const tbody = document.getElementById('c-hosts');
   const refocus = keepFocus(tbody);
   if (!refocus) return;
+  const liveIDs = new Set(S.nodes.map((n) => n.id));
+  for (const id of [...openHosts]) if (!liveIDs.has(id)) openHosts.delete(id);
   const docker = S.nodes.filter(hasDocker);
   const csched = containerSchedules();
   const pending = docker.reduce((a, n) => a + Math.max(0, n.containers_pending), 0);
@@ -23,9 +25,9 @@ export function renderContainers() {
   for (const n of docker) {
     const d = n.metrics.docker;
     const busy = !!n.job_id;
-    const mode = el('select', { 'aria-label': `Container updates of ${nameOf(n)}` }, ...CMODES.map(([v, t]) => el('option', { value: v }, t)));
+    const mode = el('select', { 'aria-label': `Container updates of ${nameOf(n)}`, 'data-focus': `cmode-${n.id}` }, ...CMODES.map(([v, t]) => el('option', { value: v }, t)));
     mode.value = n.container_mode;
-    const sched = el('select', { 'aria-label': `Container schedule of ${nameOf(n)}` }, ...csched.map((s) => el('option', { value: String(s.id) }, s.name)));
+    const sched = el('select', { 'aria-label': `Container schedule of ${nameOf(n)}`, 'data-focus': `csched-${n.id}` }, ...csched.map((s) => el('option', { value: String(s.id) }, s.name)));
     if (n.container_schedule_id) sched.value = String(n.container_schedule_id);
     sched.classList.toggle('hidden', n.container_mode !== 'schedule');
     const save = () => {
@@ -41,11 +43,16 @@ export function renderContainers() {
       // One request per row at a time, so the last choice is what is stored.
       mode.disabled = sched.disabled = true;
       savePolicy(n, body).then((ok) => {
-        mode.disabled = sched.disabled = false;
         if (ok) return;
         mode.value = n.container_mode; // show what the server still has
         if (n.container_schedule_id) sched.value = String(n.container_schedule_id);
         sched.classList.toggle('hidden', n.container_mode !== 'schedule');
+      }).catch(() => {
+        mode.value = n.container_mode;
+        if (n.container_schedule_id) sched.value = String(n.container_schedule_id);
+        sched.classList.toggle('hidden', n.container_mode !== 'schedule');
+      }).finally(() => {
+        mode.disabled = sched.disabled = false;
       });
     };
     mode.addEventListener('change', () => { mode.dataset.changed = '1'; sched.classList.toggle('hidden', mode.value !== 'schedule'); save(); });
@@ -55,8 +62,14 @@ export function renderContainers() {
     const list = (Array.isArray(d.list) ? d.list : []).slice(0, 200).filter((c) => c && typeof c.name === 'string');
     const open = openHosts.has(n.id) && list.length > 0;
     const count = `${num(d.running)} / ${num(d.containers)}`;
-    const toggle = list.length ? el('button', { class: 'linkish mono', 'aria-expanded': String(open), 'aria-label': `Containers of ${nameOf(n)}: ${count} running`,
+    const toggle = list.length ? el('button', { class: 'linkish mono', 'data-focus': `clist-${n.id}`, 'aria-expanded': String(open), 'aria-label': `Containers of ${nameOf(n)}: ${count} running`,
       onclick: () => { if (openHosts.has(n.id)) openHosts.delete(n.id); else openHosts.add(n.id); renderContainers(); } }, (open ? '▾ ' : '▸ ') + count) : count;
+    const cCheck = iconButton('check', `Check containers on ${nameOf(n)}`, (e) => runAction(n, 'check_containers', e.currentTarget), busy || !n.online);
+    cCheck.dataset.focus = `ccheck-${n.id}`;
+    const cPatch = iconButton('patch', `Update containers on ${nameOf(n)} now`, (e) => runAction(n, 'update_containers', e.currentTarget), busy || !n.online);
+    cPatch.dataset.focus = `cpatch-${n.id}`;
+    const cLogs = iconButton('logs', `Job history of ${nameOf(n)}`, () => showHostJobs(n));
+    cLogs.dataset.focus = `clogs-${n.id}`;
     tbody.append(el('tr', {},
       el('td', { class: 'host' }, el('b', { title: n.hostname }, nameOf(n)), el('span', { class: 'muted' }, n.online ? '' : ' offline')),
       el('td', { class: 'mono' }, toggle),
@@ -64,10 +77,7 @@ export function renderContainers() {
       el('td', { class: 'muted', title: fmtTime(n.containers_checked_at) }, ago(n.containers_checked_at)),
       el('td', { class: 'muted', title: fmtTime(n.containers_updated_at) }, ago(n.containers_updated_at)),
       el('td', {}, el('div', { class: 'policy' }, mode, sched)),
-      el('td', {}, el('div', { class: 'actions' },
-        iconButton('check', `Check containers on ${nameOf(n)}`, (e) => runAction(n, 'check_containers', e.currentTarget), busy || !n.online),
-        iconButton('patch', `Update containers on ${nameOf(n)} now`, (e) => runAction(n, 'update_containers', e.currentTarget), busy || !n.online),
-        iconButton('logs', `Job history of ${nameOf(n)}`, () => showHostJobs(n))))));
+      el('td', {}, el('div', { class: 'actions' }, cCheck, cPatch, cLogs))));
     if (open) tbody.append(el('tr', { class: 'c-list' }, el('td', { colspan: '7' }, containerTable(n, list, busy))));
   }
   if (!docker.length) tbody.append(el('tr', {}, el('td', { colspan: '7', class: 'empty' }, 'No host reports Docker. Agents report it once they run this rpatch version.')));
@@ -102,7 +112,12 @@ async function updateOne(n, name, btn) {
   try {
     const res = await api(`/api/v1/nodes/${encodeURIComponent(n.id)}/containers/${encodeURIComponent(name)}/update`, { method: 'POST' });
     toast(res.ok ? `Updating ${name} on ${nameOf(n)}` : `${name}: ${await errorText(res)}`);
-  } finally { refresh(); }
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast(`${name}: connection lost`);
+  } finally {
+    btn.disabled = false;
+    refresh();
+  }
 }
 
 async function setExcluded(n, name, excluded, btn) {
@@ -110,7 +125,12 @@ async function setExcluded(n, name, excluded, btn) {
   try {
     const res = await api(`/api/v1/nodes/${encodeURIComponent(n.id)}/containers/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ excluded }) });
     toast(res.ok ? `${name} ${excluded ? 'excluded from' : 'included in'} updates on ${nameOf(n)}` : `${name}: ${(await res.text()).trim()}`);
-  } finally { refresh(); }
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast(`${name}: connection lost`);
+  } finally {
+    btn.disabled = false;
+    refresh();
+  }
 }
 
 let cDirty = false; // unsaved edits in the container schedule form
@@ -151,32 +171,48 @@ export async function loadContainerOptions() {
 
 document.getElementById('c-options').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const body = {
-    keep_images: parseInt(document.getElementById('c-keep').value, 10),
-    include_stopped: document.getElementById('c-include-stopped').checked,
-    revive_stopped: document.getElementById('c-revive').checked,
-    label_enable: document.getElementById('c-label-enable').checked,
-    stop_timeout: parseInt(document.getElementById('c-timeout').value, 10) || 0,
-  };
-  const res = await api('/api/v1/containers/settings', { method: 'PUT', body: JSON.stringify(body) });
-  toast(res.ok ? 'Container options saved' : (await res.text()).trim());
+  try {
+    const body = {
+      keep_images: parseInt(document.getElementById('c-keep').value, 10),
+      include_stopped: document.getElementById('c-include-stopped').checked,
+      revive_stopped: document.getElementById('c-revive').checked,
+      label_enable: document.getElementById('c-label-enable').checked,
+      stop_timeout: parseInt(document.getElementById('c-timeout').value, 10) || 0,
+    };
+    const res = await api('/api/v1/containers/settings', { method: 'PUT', body: JSON.stringify(body) });
+    toast(res.ok ? 'Container options saved' : (await res.text()).trim());
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Saving failed: connection lost');
+  }
 });
-document.getElementById('c-schedule').addEventListener('change', (e) => { editCSched = parseInt(e.target.value, 10); renderCScheduleForm(true); });
-document.getElementById('c-new').addEventListener('click', () => { editCSched = 0; renderCScheduleForm(true); document.getElementById('c-name').focus(); });
+document.getElementById('c-schedule').addEventListener('change', (e) => { cSession++; editCSched = parseInt(e.target.value, 10); renderCScheduleForm(true); });
+document.getElementById('c-new').addEventListener('click', () => { cSession++; editCSched = 0; renderCScheduleForm(true); document.getElementById('c-name').focus(); });
 document.getElementById('c-schedule-form').addEventListener('input', () => { cDirty = true; });
 document.getElementById('c-delete').addEventListener('click', async () => {
   const s = containerSchedules().find((x) => x.id === editCSched);
   if (!s || !await confirmDialog({ title: `Delete container schedule "${s.name}"?`, text: `Its ${s.hosts} host(s) go back to updating after their host patch.`, confirm: "Delete", danger: true })) return;
-  const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
-  toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
-  if (res.ok) { editCSched = null; await loadSchedules(); renderCScheduleForm(true); refresh(); }
+  try {
+    const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
+    toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
+    if (res.ok) { cSession++; editCSched = null; await loadSchedules(); renderCScheduleForm(true); refresh(); }
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Delete failed: connection lost');
+  }
 });
 document.getElementById('c-schedule-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const id = await saveSchedule(editCSched, editCSched ? readSchedule('c') : { ...readSchedule('c'), kind: 'containers' });
+  const mine = cSession;
+  let id = 0;
+  try {
+    id = await saveSchedule(editCSched, editCSched ? readSchedule('c') : { ...readSchedule('c'), kind: 'containers' });
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Saving failed: connection lost');
+    return;
+  }
   if (!id) return;
+  if (mine !== cSession) { loadSchedules(); refresh(); return; }
   editCSched = id;
-  document.activeElement.blur();
+  document.activeElement?.blur();
   await loadSchedules();
   renderCScheduleForm(true);
   renderContainers();

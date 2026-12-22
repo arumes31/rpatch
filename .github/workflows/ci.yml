@@ -100,7 +100,7 @@ jobs:
     # Database code is covered by integration tests against a real PostgreSQL.
     services:
       postgres:
-        image: postgres:15-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
@@ -128,15 +128,14 @@ jobs:
           RPATCH_MIGRATION_TEST_URL: postgres://postgres:password@localhost:5432/rpatch?sslmode=disable
         run: |
           go test -v -tags integration -p 1 -coverprofile=coverage.out ./...
-          go tool cover -func=coverage.out -o=coverage.out
           # Feature 85: Enforce 80% coverage
-          total_coverage=$(grep total coverage.out | awk '{print $3}' | sed 's/%//')
+          total_coverage=$(go tool cover -func=coverage.out | awk '/^total:/ { sub(/%/, "", $3); print $3 }')
           echo "Total Coverage: $total_coverage%"
           awk -v cov="$total_coverage" 'BEGIN { if (cov < 80.0) { print "Coverage is " cov "%. Must be >= 80.0%"; exit 1 } }'
         working-directory: server
 
       - name: Test Agent
-        run: go test -v ./...
+        run: go test -v -race ./...
         working-directory: agent
 
   chaos_test:
@@ -145,7 +144,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:15-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
@@ -175,7 +174,7 @@ jobs:
           RPATCH_MIGRATION_TEST_URL: postgres://postgres:password@localhost:5432/rpatch?sslmode=disable
 
       - name: Build Server
-        run: go build -o server_bin ./cmd/rpatch-server/main.go
+        run: go build -o server_bin ./cmd/rpatch-server
         working-directory: server
 
       - name: Run Server in Background

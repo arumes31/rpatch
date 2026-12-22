@@ -13,6 +13,7 @@ jobs:
     # Skip Dependabot and draft PRs; on `edited`, only re-review when the base
     # branch changed (title/body edits do not change the diff).
     if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]' &&
       !github.event.pull_request.draft &&
       (github.event.action != 'edited' || github.event.changes.base != null)

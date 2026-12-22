@@ -98,13 +98,15 @@ func startAgentUpdate(ctx context.Context, trigger string) error {
 		return errors.New("this server has no release version to roll out")
 	}
 	rolloutMu.Lock()
-	if rollout.Running || Default.isRunning() {
+	if rollout.Running || Default.isRunning() || Default.checking.Load() {
 		rolloutMu.Unlock()
 		return ErrRolloutBusy
 	}
 	rollout = RolloutStatus{Running: true, Target: AgentVersion, Updated: []string{}}
+	Default.bgwg.Add(1)
 	rolloutMu.Unlock()
 	go func() {
+		defer Default.bgwg.Done()
 		failed := runRollout(ctx, trigger)
 		rolloutMu.Lock()
 		rollout.Running, rollout.Current, rollout.Failed, rollout.failedAt = false, "", failed, now()

@@ -64,6 +64,8 @@ func TestScheduleHandlers(t *testing.T) {
 		{"POST", "/api/v1/schedules", `{"name":"  ",` + win + `}`, http.StatusBadRequest},
 		{"POST", "/api/v1/schedules", `{"name":"Taken",` + win + `}`, http.StatusConflict},
 		{"POST", "/api/v1/schedules", `{"name":"Bad","window_start":"21:00","window_end":"21:00","timezone":"UTC"}`, http.StatusBadRequest},
+		{"POST", "/api/v1/schedules", `{"name":"TooShort","window_start":"03:00","window_end":"03:10","timezone":"UTC"}`, http.StatusBadRequest},
+		{"POST", "/api/v1/schedules", `{"name":"LocalTZ","window_start":"03:00","window_end":"04:00","timezone":"Local"}`, http.StatusBadRequest},
 		{"PUT", "/api/v1/schedules/2", `{"name":"Renamed",` + win + `}`, http.StatusNoContent},
 		{"PUT", "/api/v1/schedules/9", `{` + win + `}`, http.StatusNotFound},
 		{"PUT", "/api/v1/schedules/x", `{` + win + `}`, http.StatusNotFound},
@@ -274,8 +276,8 @@ func TestCheckRing(t *testing.T) {
 		{0, db.Schedule{Kind: db.KindHosts, AfterScheduleID: &three}, false},    // container predecessor
 		{0, db.Schedule{Kind: db.KindContainers, AfterScheduleID: &one}, false}, // container schedule
 	} {
-		if got := checkRing(tc.id, tc.s) == ""; got != tc.valid {
-			t.Errorf("checkRing(%d, %+v) valid=%v", tc.id, tc.s, got)
+		if got, err := checkRing(tc.id, tc.s); err != nil || (got == "") != tc.valid {
+			t.Errorf("checkRing(%d, %+v) = %q %v", tc.id, tc.s, got, err)
 		}
 	}
 }

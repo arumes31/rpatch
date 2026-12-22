@@ -61,7 +61,7 @@ func (m *AptManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
 		cmd.Stderr = w
 		return cmd.Run()
 	}
-	env := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"}
+	env := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "LC_ALL=C"}
 	if err := run(env, "apt-get", append(lockWait, "update")...); err != nil {
 		return UpdateResult{Success: false, Output: out.String(), Error: err}, err
 	}
@@ -71,7 +71,7 @@ func (m *AptManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
 	err := run(env, "apt-get", upgrade...)
 	if err != nil && strings.Contains(out.String()[before:], "dpkg was interrupted") {
 		_, _ = fmt.Fprintln(w, "rpatch: dpkg was interrupted; running dpkg --configure -a and retrying")
-		if err = run(env, "dpkg", "--configure", "-a"); err == nil {
+		if err = run(env, "dpkg", "--configure", "-a", "--force-confdef", "--force-confold"); err == nil {
 			err = run(env, "apt-get", upgrade...)
 		}
 	}

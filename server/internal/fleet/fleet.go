@@ -9,23 +9,32 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+type agentConn struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+}
+
 // AgentManager holds the live agent connections.
 type AgentManager struct {
-	agents map[string]*websocket.Conn
+	agents map[string]*agentConn
 	mu     sync.RWMutex
 }
 
-var Registry = AgentManager{agents: make(map[string]*websocket.Conn)}
+var Registry = AgentManager{agents: make(map[string]*agentConn)}
 
 // Register makes conn the connection of node mac.
 func (am *AgentManager) Register(mac string, conn *websocket.Conn) {
 	am.mu.Lock()
-	defer am.mu.Unlock()
-	// Close existing connection to prevent resource leak on re-registration
-	if oldConn, ok := am.agents[mac]; ok && oldConn != conn {
-		_ = oldConn.Close() // The old connection is being replaced.
+	if am.agents == nil {
+		am.agents = make(map[string]*agentConn)
 	}
-	am.agents[mac] = conn
+	old := am.agents[mac]
+	am.agents[mac] = &agentConn{conn: conn}
+	am.mu.Unlock()
+	// Close the replaced connection outside the fleet-wide lock.
+	if old != nil && old.conn != conn {
+		_ = old.conn.Close()
+	}
 }
 
 // UnregisterConn unregisters mac only if conn is still the registered
@@ -34,7 +43,7 @@ func (am *AgentManager) Register(mac string, conn *websocket.Conn) {
 func (am *AgentManager) UnregisterConn(mac string, conn *websocket.Conn) bool {
 	am.mu.Lock()
 	defer am.mu.Unlock()
-	if current, ok := am.agents[mac]; !ok || current != conn {
+	if current, ok := am.agents[mac]; !ok || current.conn != conn {
 		return false
 	}
 	delete(am.agents, mac)
@@ -47,18 +56,36 @@ func (am *AgentManager) UnregisterConn(mac string, conn *websocket.Conn) bool {
 // closed.
 func (am *AgentManager) Disconnect(mac string) bool {
 	am.mu.Lock()
-	defer am.mu.Unlock()
-	conn, ok := am.agents[mac]
+	ac, ok := am.agents[mac]
 	delete(am.agents, mac)
+	am.mu.Unlock()
 	if !ok {
 		return false
 	}
-	_ = conn.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "enrollment revoked"),
-		time.Now().Add(time.Second))
-	_ = conn.Close()
+	closeAgentConn(ac, websocket.ClosePolicyViolation, "enrollment revoked")
 	return true
 }
+
+// CloseAll disconnects every live agent cleanly during server shutdown.
+func (am *AgentManager) CloseAll() {
+	am.mu.Lock()
+	conns := am.agents
+	am.agents = make(map[string]*agentConn)
+	am.mu.Unlock()
+	for _, ac := range conns {
+		closeAgentConn(ac, websocket.CloseGoingAway, "server shutting down")
+	}
+}
+
+func closeAgentConn(ac *agentConn, code int, reason string) {
+	ac.writeMu.Lock()
+	defer ac.writeMu.Unlock()
+	_ = ac.conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, reason),
+		time.Now().Add(time.Second))
+	_ = ac.conn.Close()
+}
+
 func (am *AgentManager) SendCommand(mac string, cmd models.CommandPayload) error {
 	cmd, err := cmdsign.Sign(cmd, mac)
 	if err != nil {
@@ -72,29 +99,38 @@ func (am *AgentManager) Ack(mac, jobID string) error {
 	return am.send(mac, "ack", map[string]string{"job_id": jobID})
 }
 
-// send writes one message; the lock keeps a single writer per connection.
+// send writes one message using only the target connection's write lock so a
+// stalled host never blocks the rest of the fleet.
 func (am *AgentManager) send(mac, msgType string, payload interface{}) error {
-	am.mu.Lock()
-	defer am.mu.Unlock()
-	conn, ok := am.agents[mac]
+	am.mu.RLock()
+	ac, ok := am.agents[mac]
+	am.mu.RUnlock()
 	if !ok {
 		return models.ErrAgentOffline
 	}
-	// The fleet-wide lock is held: a stalled agent must not block the others.
-	if err := conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
+	ac.writeMu.Lock()
+	err := ac.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err == nil {
+		err = ac.conn.WriteJSON(struct {
+			Type    string      `json:"type"`
+			Payload interface{} `json:"payload"`
+		}{Type: msgType, Payload: payload})
 	}
-	return conn.WriteJSON(struct {
-		Type    string      `json:"type"`
-		Payload interface{} `json:"payload"`
-	}{Type: msgType, Payload: payload})
+	ac.writeMu.Unlock()
+	if err != nil {
+		// gorilla/websocket latches write errors permanently; drop the dead
+		// socket so the host does not stay "online" until readTimeout.
+		am.UnregisterConn(mac, ac.conn)
+		_ = ac.conn.Close()
+	}
+	return err
 }
 
 // Reset drops all connections (tests).
 func (am *AgentManager) Reset() {
 	am.mu.Lock()
 	defer am.mu.Unlock()
-	am.agents = make(map[string]*websocket.Conn)
+	am.agents = make(map[string]*agentConn)
 }
 
 // IsOnline reports whether the node has a live connection.

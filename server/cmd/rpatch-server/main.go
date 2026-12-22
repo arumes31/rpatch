@@ -19,6 +19,7 @@ import (
 	"github.com/arumes31/rpatch/server/internal/auth"
 	"github.com/arumes31/rpatch/server/internal/cmdsign"
 	"github.com/arumes31/rpatch/server/internal/db"
+	"github.com/arumes31/rpatch/server/internal/fleet"
 	"github.com/arumes31/rpatch/server/internal/patching"
 	"github.com/arumes31/rpatch/server/internal/webhooks"
 	"github.com/arumes31/rpatch/server/internal/websocket"
@@ -106,19 +107,23 @@ func main() {
 	<-sigChan
 
 	log.Println("Shutting down server gracefully...")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// The scheduler stops at its next poll; the database closes last, after
-	// the requests that still use it.
-	stopScheduler()
-	select {
-	case <-patching.Default.Done():
-	case <-ctx.Done():
-	}
-	if err := srv.Shutdown(ctx); err != nil {
+	// Stop accepting new HTTP requests and upgrades first so draining sees a fixed set.
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := srv.Shutdown(httpCtx); err != nil {
 		log.Printf("Server forced to shutdown: %v", err)
 	}
+	httpCancel()
+
+	stopScheduler()
+	fleet.Registry.CloseAll()
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	select {
+	case <-patching.Default.Done():
+	case <-drainCtx.Done():
+	}
+	websocket.WaitHandlers(drainCtx)
+	drainCancel()
 	_ = db.DB.Close()
 	log.Println("Server stopped")
 }
@@ -152,6 +157,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("OK"))
 }
@@ -175,7 +181,7 @@ func assetHandler() http.Handler {
 	// Not in Go's built-in table; minimal images have no /etc/mime.types.
 	_ = mime.AddExtensionType(".woff2", "font/woff2")
 	etags := map[string]string{}
-	_ = fs.WalkDir(static.FS, ".", func(name string, d fs.DirEntry, err error) error {
+	_ = fs.WalkDir(static.FS, "assets", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -189,9 +195,20 @@ func assetHandler() http.Handler {
 	})
 	files := http.FileServer(http.FS(static.FS))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if tag, ok := etags[r.URL.Path]; ok {
-			w.Header().Set("ETag", tag) // http.ServeContent answers If-None-Match with 304
-			w.Header().Set("Cache-Control", "no-cache")
+		path := r.URL.Path
+		if path == "/favicon.png" {
+			path = "/assets/img/logo.png"
+		}
+		tag, ok := etags[path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", tag) // http.ServeContent answers If-None-Match with 304
+		w.Header().Set("Cache-Control", "no-cache")
+		if path != r.URL.Path {
+			r = r.Clone(r.Context())
+			r.URL.Path = path
 		}
 		files.ServeHTTP(w, r)
 	})
@@ -202,31 +219,25 @@ func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Health check
-	mux.HandleFunc("/health", handleHealth)
+	mux.HandleFunc("GET /health", handleHealth)
 
 	// Pages reference /assets/... and /favicon.png at the root.
 	assets := assetHandler()
-	mux.Handle("/assets/", assets)
-	mux.Handle("/favicon.png", assets)
+	mux.Handle("GET /assets/", assets)
+	mux.Handle("GET /favicon.png", assets)
 
 	// Dashboard UI
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		api.RequireAdminPage(servePage("index.html"))(w, r)
-	})
-	mux.HandleFunc("/login", servePage("login.html"))
+	mux.HandleFunc("GET /{$}", api.RequireAdminPage(servePage("index.html")))
+	mux.HandleFunc("GET /login", servePage("login.html"))
 	mux.HandleFunc("GET /download/{file}", api.HandleAgentDownload)
-	mux.HandleFunc("/setup", api.RequireAdminPage(api.ServeSetupUI))
+	mux.HandleFunc("GET /setup", api.RequireAdminPage(api.ServeSetupUI))
 
 	// API v1
-	mux.HandleFunc("/api/v1/nodes", api.AuthMiddleware(api.HandleNodes))
-	mux.HandleFunc("/api/v1/stats", api.AuthMiddleware(api.HandleStats))
+	mux.HandleFunc("GET /api/v1/nodes", api.AuthMiddleware(api.HandleNodes))
+	mux.HandleFunc("GET /api/v1/stats", api.AuthMiddleware(api.HandleStats))
 	mux.HandleFunc("GET /api/v1/overview", api.AuthMiddleware(api.HandleOverview))
-	mux.HandleFunc("/api/v1/setup", api.HandleSetupRoute)
-	mux.HandleFunc("/api/v1/setup/token", api.AuthMiddleware(api.HandleSetupToken))
+	mux.HandleFunc("GET /api/v1/setup", api.HandleSetupRoute)
+	mux.HandleFunc("POST /api/v1/setup/token", api.AuthMiddleware(api.HandleSetupToken))
 	mux.HandleFunc("POST /api/v1/nodes/revoke", api.AuthMiddleware(api.HandleRevokeEnrollment))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/action", api.AuthMiddleware(api.HandleNodeAction))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", api.AuthMiddleware(api.HandleNodePolicy))
@@ -257,15 +268,17 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 	mux.HandleFunc("POST /api/v1/agents/update", api.AuthMiddleware(api.HandleAgentUpdate))
 
-	// Agent Auth (rate limited per client IP)
-	authLimiter := api.NewRateLimiter(30, time.Minute)
-	mux.HandleFunc("/api/v1/auth/login", authLimiter.Middleware(api.HandleAgentLogin))
-	mux.HandleFunc("/api/v1/auth/refresh", authLimiter.Middleware(api.HandleAgentRefresh))
+	// Agent Auth (rate limited per client IP; separate budgets so fleet
+	// reconnect refreshes behind NAT never starve new enrollments).
+	authLoginLimiter := api.NewRateLimiter(30, time.Minute)
+	authRefreshLimiter := api.NewRateLimiter(300, time.Minute)
+	mux.HandleFunc("POST /api/v1/auth/login", authLoginLimiter.Middleware(api.HandleAgentLogin))
+	mux.HandleFunc("POST /api/v1/auth/refresh", authRefreshLimiter.Middleware(api.HandleAgentRefresh))
 
 	// Admin UI session
 	adminLimiter := api.NewRateLimiter(5, time.Minute)
-	mux.HandleFunc("/api/v1/admin/login", adminLimiter.Middleware(api.HandleAdminLogin))
-	mux.HandleFunc("/api/v1/admin/logout", api.HandleAdminLogout)
+	mux.HandleFunc("POST /api/v1/admin/login", adminLimiter.Middleware(api.HandleAdminLogin))
+	mux.HandleFunc("POST /api/v1/admin/logout", api.HandleAdminLogout)
 
 	// WebSocket
 	mux.HandleFunc("/ws", websocket.HandleWebSocket)

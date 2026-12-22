@@ -41,13 +41,18 @@ func controllerEndpoint(raw, endpoint string) (*url.URL, error) {
 	if ip := net.ParseIP(u.Hostname()); ip != nil {
 		loopback = ip.IsLoopback()
 	}
+	if strings.TrimSpace(CommandPubKey) != "" {
+		if _, err := validateCommandPubKey(CommandPubKey); err != nil {
+			return nil, err
+		}
+	}
 	if u.Scheme == "http" {
 		switch {
 		case !loopback:
 			return nil, fmt.Errorf("SERVER_URL requires HTTPS for non-loopback controllers")
 		case !AllowInsecureLoopback:
 			return nil, fmt.Errorf("SERVER_URL uses plain HTTP, which cannot authenticate the controller; use HTTPS or set ALLOW_INSECURE_LOOPBACK=true for local development")
-		case CommandPubKey == "":
+		case strings.TrimSpace(CommandPubKey) == "":
 			return nil, fmt.Errorf("plain HTTP controllers require COMMAND_PUB_KEY so that commands are authenticated")
 		}
 	}

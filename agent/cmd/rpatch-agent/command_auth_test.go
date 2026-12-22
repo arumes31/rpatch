@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -98,6 +99,16 @@ func TestVerifyCommand(t *testing.T) {
 				t.Fatal("command accepted")
 			}
 		})
+	}
+	// Corrupt seen-commands.json must fail closed rather than silently resetting replay state.
+	if err := os.WriteFile(seenCommandsFile, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seenCommandsMu.Lock()
+	seenCommands, seenCommandsLoaded = map[string]time.Time{}, false
+	seenCommandsMu.Unlock()
+	if err := verifyCommand(signTestCommand(t, priv, CommandPayload{ID: "job-3", Action: "check_updates", NodeID: "node-1", ExpiresAt: now.Add(time.Minute).Unix()}), "node-1", now); err == nil {
+		t.Fatal("command accepted when seen-commands file is corrupt")
 	}
 }
 

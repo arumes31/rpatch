@@ -105,7 +105,7 @@ func TestAptRecoversInterruptedDpkg(t *testing.T) {
 	if err != nil || !res.Success {
 		t.Fatalf("not recovered: %v\n%s", err, res.Output)
 	}
-	want := "apt-get update,apt-get --with-new-pkgs,dpkg -a,apt-get --with-new-pkgs"
+	want := "apt-get update,apt-get --with-new-pkgs,dpkg --force-confold,apt-get --with-new-pkgs"
 	if got := strings.Join(calls, ","); got != want {
 		t.Fatalf("commands: %s", got)
 	}

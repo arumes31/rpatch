@@ -16,7 +16,35 @@ type State struct {
 	Status string `json:"status"` // "running", "completed", "failed"
 }
 
-// SaveState persists the current job state to disk.
+// WriteFileAtomic writes data to path via a temp file in the same directory
+// with fsync before rename, so a crash or power cut cannot truncate path.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := os.Chmod(name, perm); err != nil { // #nosec G302 -- callers pass the file mode explicitly.
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+// SaveState persists the current job state to disk atomically.
 func SaveState(state State) error {
 	dir := filepath.Dir(stateFile)
 	if err := os.MkdirAll(dir, 0750); err != nil {
@@ -28,18 +56,17 @@ func SaveState(state State) error {
 		return err
 	}
 
-	return os.WriteFile(stateFile, data, 0600)
+	return WriteFileAtomic(stateFile, data, 0600)
 }
 
 // LoadState reads the last known job state from disk.
 func LoadState() (*State, error) {
-	if _, err := os.Stat(stateFile); os.IsNotExist(err) {
-		return nil, nil
-	}
-
 	// #nosec G304 -- Fixed local state path initialized at startup, not network input.
 	data, err := os.ReadFile(stateFile)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 
@@ -75,32 +102,20 @@ func statusFile() string { return filepath.Join(filepath.Dir(stateFile), "status
 // SaveStatus replaces the status file atomically.
 func SaveStatus(s Status) error {
 	dir := filepath.Dir(stateFile)
-	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- the status holds no secrets and is meant to be read without root.
-		return err
+	if info, err := os.Stat(dir); err != nil {
+		if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- the status holds no secrets and is meant to be read without root.
+			return err
+		}
+	} else if info.Mode().Perm() != 0o755 {
+		// The job state may have created the directory 0750; its files stay 0600.
+		_ = os.Chmod(dir, 0o755) // #nosec G302 -- see above.
 	}
-	// The job state may have created the directory 0750; its files stay 0600.
-	_ = os.Chmod(dir, 0o755) // #nosec G302 -- see above.
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".status-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 	// shortcut: on Windows the file inherits the token directory's admin-only ACL (Chmod does not change it), so --status needs an administrator shell; add an explicit read ACE if users need it.
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil { // #nosec G302 -- no secrets, see above.
-		return err
-	}
-	return os.Rename(tmp.Name(), statusFile())
+	return WriteFileAtomic(statusFile(), data, 0o644) // #nosec G302 -- no secrets, see above.
 }
 
 // LoadStatus reads the status file.

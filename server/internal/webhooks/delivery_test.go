@@ -1,6 +1,7 @@
 package webhooks
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -38,7 +39,7 @@ func TestProviderWebhookPayloads(t *testing.T) {
 	got := capture(t, 200)
 	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack", DiscordURL: "https://hooks.example.invalid/discord", TeamsURL: "https://hooks.example.invalid/teams"}
 	for _, d := range senders(set, WebhookPayload{Event: "job_failed", Message: strings.Repeat("x", 3000)}) {
-		if err := d.send(); err != nil {
+		if err := d.send(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -85,22 +86,31 @@ func TestNotifyWebhooksOnlyWhenEnabled(t *testing.T) {
 }
 
 func TestWebhookErrorsHideTheURL(t *testing.T) {
+	ctx := context.Background()
 	capture(t, 503)
-	err := postJSON("Slack", "https://hooks.example.invalid/secret-token", map[string]string{"text": "x"})
+	err := postJSON(ctx, "Slack", "https://hooks.example.invalid/secret-token", map[string]string{"text": "x"})
 	if err == nil || strings.Contains(err.Error(), "secret-token") || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("err = %v", err)
 	}
+	capture(t, 302)
+	if err := postJSON(ctx, "Slack", "https://hooks.example.invalid/secret-token", map[string]string{"text": "x"}); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("302 redirect must fail delivery, got %v", err)
+	}
 	webhookClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) { return nil, errors.New("unreachable") })}
-	if err := postJSON("Slack", "https://hooks.example.invalid/secret-token", nil); err == nil || strings.Contains(err.Error(), "secret-token") {
+	if err := postJSON(ctx, "Slack", "https://hooks.example.invalid/secret-token", nil); err == nil || strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("err = %v", err)
 	}
-	if err := postJSON("Slack", "file:///etc/passwd", nil); err == nil {
+	if err := postJSON(ctx, "Slack", "file:///etc/passwd", nil); err == nil {
 		t.Fatal("invalid URL reached the transport")
 	}
 }
 
 func TestURLValidationRejectsLocalAndUnsupportedDestinations(t *testing.T) {
-	for _, u := range []string{"%", "ftp://example.com", "http://localhost", "http://127.0.0.1:8080", "http://10.0.0.1", "http://169.254.169.254", "http://example.com/hook"} {
+	for _, u := range []string{
+		"%", "ftp://example.com", "http://localhost", "https://localhost./hook",
+		"https://foo.localhost/hook", "https://:443/hook", "https://[fe80::1%25eth0]/hook",
+		"http://127.0.0.1:8080", "http://10.0.0.1", "http://169.254.169.254", "http://example.com/hook",
+	} {
 		if ValidateURL(u) == nil {
 			t.Errorf("accepted %q", u)
 		}
@@ -131,13 +141,13 @@ func TestSendTest(t *testing.T) {
 	t.Cleanup(func() { sendMail = oldMail })
 	block, finished := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() { close(block); <-finished }) // before sendMail is restored
-	sendMail = func(string, smtp.Auth, string, []string, []byte) error { <-block; close(finished); return nil }
+	sendMail = func(context.Context, string, smtp.Auth, string, []string, []byte) error { <-block; close(finished); return nil }
 	oldTimeout := testTimeout
 	t.Cleanup(func() { testTimeout = oldTimeout })
 	testTimeout = 200 * time.Millisecond
 	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack/SECRET", SMTPHost: "mail.example.test",
 		MailFrom: "rpatch@example.test", MailTo: "ops@example.test"} // off: tests are sent anyway
-	res := SendTest(set)
+	res := SendTest(context.Background(), set)
 	<-got
 	if len(res) != 2 || res[0].Target != "Slack" || res[0].OK || !strings.Contains(res[0].Error, "HTTP 500") || strings.Contains(res[0].Error, "SECRET") {
 		t.Fatalf("slack result %+v", res)
