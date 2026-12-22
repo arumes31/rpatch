@@ -28,6 +28,9 @@ func writeTokens(path string, data []byte) error {
 	if _, err := file.Write(data); err != nil {
 		return err
 	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
 	if err := file.Close(); err != nil {
 		return err
 	}

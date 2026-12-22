@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,7 +56,15 @@ func resolveBaseURL(r *http.Request) (string, error) {
 		baseURL = fmt.Sprintf("%s://%s", proxy.Scheme(r), r.Host)
 	}
 	parsedURL, err := url.Parse(baseURL)
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+	if err != nil || parsedURL.Host == "" {
+		return "", errInvalidBaseURL
+	}
+	parsedURL.Scheme = strings.ToLower(parsedURL.Scheme)
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return "", errInvalidBaseURL
+	}
+	if parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" ||
+		strings.ContainsAny(parsedURL.Path, " \t\r\n'\"`$;|&\\<>()") {
 		return "", errInvalidBaseURL
 	}
 	// Generated install commands pipe the downloaded script into a privileged
@@ -64,7 +73,7 @@ func resolveBaseURL(r *http.Request) (string, error) {
 	if parsedURL.Scheme == "http" && !isLoopbackHost(parsedURL.Hostname()) {
 		return "", errInsecureBaseURL
 	}
-	return baseURL, nil
+	return strings.TrimRight(parsedURL.String(), "/"), nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -98,16 +107,16 @@ func HandleSetupRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	// Wrong install tokens count against the same per-IP budget as wrong Bearer tokens.
 	ip := clientIP(r)
-	if badTokenLimiter.full(ip) {
+	if !badTokenLimiter.allow(ip) {
 		tooManyRequests(w)
 		return
 	}
 	nonce, ok := auth.ValidateSetupToken(groupParam(r), token, time.Now())
 	if !ok {
-		badTokenLimiter.allow(ip)
 		http.Error(w, "Invalid or expired install token", http.StatusUnauthorized)
 		return
 	}
+	badTokenLimiter.refund(ip)
 	HandleSetup(w, r.WithContext(context.WithValue(r.Context(), setupNonceKey{}, nonce)))
 }
 
@@ -122,6 +131,7 @@ func HandleSetupToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid group name", http.StatusBadRequest)
 		return
 	}
+	setAuditDetail(r, "group="+group)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -153,23 +163,26 @@ func HandleSetup(w http.ResponseWriter, r *http.Request) {
 	nonce, _ := r.Context().Value(setupNonceKey{}).(string)
 	if nonce == "" {
 		nonce = auth.NewRegistrationNonce()
+		actor := "ui"
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			actor = "api"
+		}
+		recordAudit(r, actor, "installer fetched", "", "group="+group)
 	}
 	signature := auth.GenerateRegistrationSignature(group, timestamp, nonce)
 
 	script := generateLinuxScript(group, timestamp, nonce, signature, baseURL)
 
 	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Cache-Control", "no-store")
 	if _, err := fmt.Fprint(w, script); err != nil {
 		log.Printf("Setup response write failed: %v", err)
 	}
 }
 
+var setupTemplate = template.Must(template.ParseFS(static.FS, "setup.html"))
+
 func ServeSetupUI(w http.ResponseWriter, r *http.Request) {
-	tmpl, err := template.ParseFS(static.FS, "setup.html")
-	if err != nil {
-		http.Error(w, "Failed to load setup page", http.StatusInternalServerError)
-		return
-	}
 	baseURL, err := resolveBaseURL(r)
 	if err != nil {
 		log.Printf("BaseURL rejected for host %q: %v", r.Host, err) // #nosec G706 -- %q escapes control characters.
@@ -177,12 +190,14 @@ func ServeSetupUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data := struct{ BaseURL string }{BaseURL: baseURL}
-	if err := tmpl.Execute(w, data); err != nil {
+	var buf bytes.Buffer
+	if err := setupTemplate.Execute(&buf, struct{ BaseURL string }{BaseURL: baseURL}); err != nil {
 		log.Printf("Error executing template: %v", err)
 		http.Error(w, "Failed to render setup page", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(buf.Bytes())
 }
 
 // generateLinuxScript returns a POSIX sh installer for systemd and OpenRC

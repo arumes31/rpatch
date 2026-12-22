@@ -3,6 +3,7 @@ package webhooks
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -41,12 +42,48 @@ var mailTimeout = 2 * time.Minute
 
 var sendMail = sendMailTimeout
 
+// ValidateMailSettings validates SMTP host, sender, and recipient addresses
+// with the same rules enforced when sending mail.
+func ValidateMailSettings(host, from, to string) error {
+	if host != "" && (strings.ContainsAny(host, " \t\r\n/[]") || (strings.Contains(host, ":") && net.ParseIP(host) == nil)) {
+		return errors.New("SMTP host must be a host name or address")
+	}
+	if strings.ContainsAny(from+to, "\r\n") {
+		return errors.New("mail addresses must not contain line breaks")
+	}
+	if from != "" {
+		sender, err := mail.ParseAddress(from)
+		if err != nil {
+			return errors.New("sender is not a valid mail address")
+		}
+		// shortcut: quoted local parts ("a b"@x) would need re-quoting in the envelope; rejected instead.
+		if strings.ContainsAny(sender.Address, " \"\\") {
+			return errors.New("quoted local parts are not supported in addresses")
+		}
+	}
+	if to != "" {
+		rcpts, err := mail.ParseAddressList(to)
+		if err != nil {
+			return errors.New("recipients must be mail addresses separated by commas")
+		}
+		for _, r := range rcpts {
+			if strings.ContainsAny(r.Address, " \"\\") {
+				return errors.New("quoted local parts are not supported in addresses")
+			}
+		}
+	}
+	return nil
+}
+
 // sendNotificationMail mails message to the configured recipients.
-func sendNotificationMail(set db.Notifications, subject, message string) error {
+func sendNotificationMail(ctx context.Context, set db.Notifications, subject, message string) error {
+	if err := ValidateMailSettings(set.SMTPHost, set.MailFrom, set.MailTo); err != nil {
+		return fmt.Errorf("mail: %w", err)
+	}
 	// The envelope takes the bare addresses; display names stay in the headers.
 	sender, ferr := mail.ParseAddress(set.MailFrom)
 	rcpts, terr := mail.ParseAddressList(set.MailTo) // keeps commas inside quoted names
-	if ferr != nil || terr != nil || strings.ContainsAny(set.MailFrom+set.MailTo, "\r\n") {
+	if ferr != nil || terr != nil {
 		return errors.New("mail: invalid sender or recipient address")
 	}
 	envelope := []string{sender.Address}
@@ -55,18 +92,12 @@ func sendNotificationMail(set db.Notifications, subject, message string) error {
 		envelope = append(envelope, r.Address)
 		header = append(header, r.String())
 	}
-	for _, a := range envelope {
-		// shortcut: quoted local parts ("a b"@x) would need re-quoting in the envelope; rejected instead.
-		if strings.ContainsAny(a, " \"\\") {
-			return errors.New("mail: quoted local parts are not supported in addresses")
-		}
-	}
 	var auth smtp.Auth
 	if set.SMTPUser != "" {
 		auth = smtp.PlainAuth("", set.SMTPUser, set.SMTPPass, set.SMTPHost)
 	}
 	addr := net.JoinHostPort(set.SMTPHost, cmp.Or(set.SMTPPort, "587"))
-	if err := sendMail(addr, auth, envelope[0], envelope[1:], buildMail(sender.String(), strings.Join(header, ","), subject, message)); err != nil {
+	if err := sendMail(ctx, addr, auth, envelope[0], envelope[1:], buildMail(sender.String(), strings.Join(header, ",\r\n "), subject, message)); err != nil {
 		return fmt.Errorf("mail: %w", err)
 	}
 	return nil
@@ -87,25 +118,40 @@ func buildMail(from, to, subject, message string) []byte {
 	qp := quotedprintable.NewWriter(&body)
 	_, _ = qp.Write([]byte(strings.ReplaceAll(text, "\n", "\r\n") + "\r\n"))
 	_ = qp.Close()
-	// One recipient per folded line keeps each header line under 998 bytes.
-	head := "From: " + from + "\r\nTo: " + strings.ReplaceAll(to, ">,", ">,\r\n ") + "\r\nSubject: " + subject +
+	// One recipient per folded line (joined in sendNotificationMail) keeps header lines under 998 bytes.
+	head := "From: " + from + "\r\nTo: " + to + "\r\nSubject: " + subject +
 		"\r\nDate: " + time.Now().Format(time.RFC1123Z) +
 		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n"
 	return append([]byte(head), body.Bytes()...)
 }
 
-// sendMailTimeout is smtp.SendMail with a deadline for the whole exchange.
-func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
-	host, _, err := net.SplitHostPort(addr)
+// sendMailTimeout is smtp.SendMail with a deadline for the whole exchange,
+// context cancellation, and implicit TLS on port 465 (SMTPS).
+func sendMailTimeout(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return err
 	}
-	conn, err := net.DialTimeout("tcp", addr, 30*time.Second) // #nosec G704 -- addr is the mail server the admin configured.
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	var conn net.Conn
+	if port == "465" {
+		tlsDialer := &tls.Dialer{
+			NetDialer: dialer,
+			Config:    &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr) // #nosec G704 -- addr is the mail server the admin configured.
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr) // #nosec G704 -- addr is the mail server the admin configured.
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(mailTimeout)); err != nil {
+	deadline := time.Now().Add(mailTimeout)
+	if cd, ok := ctx.Deadline(); ok && cd.Before(deadline) {
+		deadline = cd
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
 	c, err := smtp.NewClient(conn, host)
@@ -113,9 +159,11 @@ func sendMailTimeout(addr string, auth smtp.Auth, from string, to []string, msg 
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	if ok, _ := c.Extension("STARTTLS"); ok {
-		if err := c.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-			return err
+	if _, isTLS := c.TLSConnectionState(); !isTLS {
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+				return err
+			}
 		}
 	}
 	if _, isTLS := c.TLSConnectionState(); !isTLS {

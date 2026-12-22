@@ -72,7 +72,7 @@ func TestGenerateAgentJWT(t *testing.T) {
 		t.Error("Generated token is empty")
 	}
 
-	claims, err := ValidateToken(token)
+	claims, err := validateToken(token)
 	if err != nil {
 		t.Fatalf("Failed to validate token: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestGenerateTokenPair(t *testing.T) {
 		t.Error("Generated tokens should not be empty")
 	}
 
-	accessClaims, err := ValidateToken(pair.AccessToken)
+	accessClaims, err := validateToken(pair.AccessToken)
 	if err != nil {
 		t.Fatalf("Failed to validate access token: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestGenerateTokenPair(t *testing.T) {
 		t.Errorf("Expected sub claim to be %s, got %v", mac, (*accessClaims)["sub"])
 	}
 
-	refreshClaims, err := ValidateToken(pair.RefreshToken)
+	refreshClaims, err := validateToken(pair.RefreshToken)
 	if err != nil {
 		t.Fatalf("Failed to validate refresh token: %v", err)
 	}

@@ -90,9 +90,9 @@ func fullestDisk(metrics json.RawMessage) (string, float64) {
 			Free, Total uint64
 		} `json:"disks"`
 	}
-	path, worst := "", 0.0
+	path, worst := "", -1.0
 	if json.Unmarshal(metrics, &m) != nil {
-		return path, worst
+		return path, 0
 	}
 	for _, d := range m.Disks {
 		if d.Total == 0 || d.Free > d.Total {
@@ -101,6 +101,9 @@ func fullestDisk(metrics json.RawMessage) (string, float64) {
 		if used := 100 - float64(d.Free)/float64(d.Total)*100; used > worst {
 			path, worst = d.Path, used
 		}
+	}
+	if worst < 0 {
+		return "", 0
 	}
 	return path, worst
 }
@@ -166,7 +169,7 @@ func checkConditions() {
 				continue // the resolved notice waits until notifications are on
 			}
 			if r := set.Events[c.Event]; r.On != nil && *r.On {
-				notify(webhooks.WebhookPayload{Event: c.Event, Message: "Resolved: " + c.Name + ": no longer " + strings.ReplaceAll(c.Event, "_", " "), NodeMac: c.NodeID})
+				notify(webhooks.WebhookPayload{Event: c.Event, Message: "Resolved: " + c.Name + ": no longer " + strings.ReplaceAll(c.Event, "_", " ")})
 			}
 		}
 		if err := db.DeleteCondition(c.NodeID, c.Event); err != nil {
@@ -180,7 +183,7 @@ func checkConditions() {
 		}
 		send := set.Enabled && t.Sub(c.FirstSeen) >= a.delay && (c.NotifiedAt == nil || t.Sub(*c.NotifiedAt) >= reminderInterval)
 		if send {
-			notify(webhooks.WebhookPayload{Event: key.event, Message: a.msg, NodeMac: key.node})
+			notify(webhooks.WebhookPayload{Event: key.event, Message: a.msg})
 			// shortcut: delivery runs in the background, so a failed delivery still counts as notified until the next reminder; needs per-target delivery state (a schema change) if missed alerts matter.
 			c.NotifiedAt, c.Name = &t, a.name
 		}

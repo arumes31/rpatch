@@ -1,10 +1,12 @@
 package websocket
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -45,6 +47,21 @@ const (
 // isEnrolled is a test seam.
 var isEnrolled = db.IsEnrolled
 
+var activeHandlers sync.WaitGroup
+
+// WaitHandlers blocks until all active WebSocket handlers return or ctx expires.
+func WaitHandlers(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		activeHandlers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
@@ -60,6 +77,8 @@ var upgrader = websocket.Upgrader{
 }
 
 func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
+	activeHandlers.Add(1)
+	defer activeHandlers.Done()
 	// Require Auth
 	authHeader := r.Header.Get("Authorization")
 	if !strings.HasPrefix(authHeader, "Bearer ") {
@@ -106,9 +125,6 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	conn.SetReadLimit(maxMessageBytes)
 	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
-	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(readTimeout))
-	})
 
 	var registered bool
 
@@ -154,12 +170,17 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p.MacAddress = nodeID
-			fleet.Registry.Register(nodeID, conn)
 			if !registered {
-				// Re-check after the first registration: a revocation that
-				// ran between the upgrade and the registration found nothing
-				// to disconnect. Revocation deletes the claim before it
-				// disconnects, so one of the two always sees the other.
+				// Check before registering so a stale revoked connection cannot
+				// evict a healthy successor, then re-check after registering so
+				// a concurrent revocation cannot miss this socket.
+				if ok, err := isEnrolled(nodeID, issuedAt); err != nil || !ok {
+					_ = conn.WriteControl(websocket.CloseMessage,
+						websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "enrollment revoked"),
+						time.Now().Add(time.Second))
+					return
+				}
+				fleet.Registry.Register(nodeID, conn)
 				if ok, err := isEnrolled(nodeID, issuedAt); err != nil || !ok {
 					fleet.Registry.UnregisterConn(nodeID, conn)
 					_ = conn.WriteControl(websocket.CloseMessage,
@@ -167,8 +188,8 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 						time.Now().Add(time.Second))
 					return
 				}
+				registered = true
 			}
-			registered = true
 
 			patching.HandleHeartbeat(nodeID, p)
 

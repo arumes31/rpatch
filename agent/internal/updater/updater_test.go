@@ -132,8 +132,6 @@ func TestSelfDestruct(t *testing.T) {
 	defer func() { execCommand = oldExec }()
 	oldStat := statFunc
 	defer func() { statFunc = oldStat }()
-	oldRemoveAll := removeAllFunc
-	defer func() { removeAllFunc = oldRemoveAll }()
 	oldExe := osExecutableFunc
 	defer func() { osExecutableFunc = oldExe }()
 	oldGoos := goosFunc
@@ -168,13 +166,11 @@ func TestSelfDestruct(t *testing.T) {
 			calls = append(calls, name+" "+strings.Join(arg, " "))
 			return getMockCommandNoCtx(name, arg...)
 		}
-		var removed []string
-		removeAllFunc = func(name string) error { removed = append(removed, name); return nil }
 		if err := SelfDestruct(); err != nil {
 			t.Errorf("SelfDestruct failed: %v", err)
 		}
-		if len(calls) != 1 || calls[0] != want || len(removed) != 0 {
-			t.Errorf("calls %q, removed %q", calls, removed)
+		if len(calls) != 1 || calls[0] != want {
+			t.Errorf("calls %q, want %q", calls, want)
 		}
 	}
 	const files = "; rm -rf /etc/rpatch /var/lib/rpatch; rm -f '/path/to/exe' '/path/to/exe.bak'"
@@ -195,14 +191,27 @@ func TestSelfDestruct(t *testing.T) {
 	t.Run("FullSuccessWindows", func(t *testing.T) {
 		goosFunc = func() string { return "windows" }
 		statFunc = func(name string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+		var gotName string
+		var gotArgs []string
+		var gotCmd *exec.Cmd
 		execCommand = func(name string, arg ...string) *exec.Cmd {
-			return getMockCommandNoCtx(name, arg...)
+			gotName, gotArgs = name, arg
+			gotCmd = getMockCommandNoCtx(name, arg...)
+			return gotCmd
 		}
-		removeAllFunc = func(name string) error { return nil }
 
-		err := SelfDestruct()
-		if err != nil {
+		if err := SelfDestruct(); err != nil {
 			t.Errorf("SelfDestruct failed: %v", err)
+		}
+		if gotName != "powershell.exe" || len(gotArgs) != 4 || gotArgs[0] != "-NoProfile" || gotArgs[1] != "-NonInteractive" || gotArgs[2] != "-Command" {
+			t.Fatalf("unexpected Windows worker command: %s %q", gotName, gotArgs)
+		}
+		if strings.Contains(gotArgs[3], "/path/to/exe") {
+			t.Fatalf("executable path must be passed via env, not interpolated: %s", gotArgs[3])
+		}
+		envStr := strings.Join(gotCmd.Env, "\n")
+		if !strings.Contains(envStr, "RPATCH_EXE=/path/to/exe") || !strings.Contains(envStr, "RPATCH_PROGRAMDATA=") {
+			t.Fatalf("missing RPATCH_* env vars in Windows worker: %v", gotCmd.Env)
 		}
 	})
 
@@ -215,16 +224,14 @@ func TestSelfDestruct(t *testing.T) {
 		osExecutableFunc = func() (string, error) { return "/path/to/exe", nil }
 	})
 
-	t.Run("PartialFailuresWindows", func(t *testing.T) {
+	t.Run("StartFailureWindows", func(t *testing.T) {
 		goosFunc = func() string { return "windows" }
-		execCommand = func(name string, arg ...string) *exec.Cmd {
-			return getMockCommandNoCtx(name, arg...)
+		execCommand = func(string, ...string) *exec.Cmd {
+			return exec.Command("nonexistent-command-that-fails-to-start")
 		}
-		removeAllFunc = func(name string) error { return fmt.Errorf("removeAll error") }
 
-		err := SelfDestruct()
-		if err == nil || !strings.Contains(err.Error(), "removeAll error") {
-			t.Errorf("Expected the removal error, got: %v", err)
+		if err := SelfDestruct(); err == nil {
+			t.Error("Expected failure due to Windows worker start failure")
 		}
 	})
 
@@ -232,7 +239,6 @@ func TestSelfDestruct(t *testing.T) {
 		goosFunc = func() string { return "linux" }
 		statFunc = func(name string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 		lookPathFunc = func(string) (string, error) { return "", exec.ErrNotFound }
-		removeAllFunc = func(name string) error { t.Errorf("removed %s before the worker started", name); return nil }
 		execCommand = func(name string, arg ...string) *exec.Cmd {
 			if name == "sh" || name == "cmd.exe" {
 				return exec.Command("nonexistent-command-that-fails-to-start")
@@ -254,8 +260,6 @@ func TestSelfDestruct_SystemdFailures(t *testing.T) {
 	defer func() { execCommand = oldExec }()
 	oldStat := statFunc
 	defer func() { statFunc = oldStat }()
-	oldRemoveAll := removeAllFunc
-	defer func() { removeAllFunc = oldRemoveAll }()
 	oldExe := osExecutableFunc
 	defer func() { osExecutableFunc = oldExe }()
 	oldGoos := goosFunc
@@ -273,7 +277,6 @@ func TestSelfDestruct_SystemdFailures(t *testing.T) {
 	execCommand = func(name string, arg ...string) *exec.Cmd {
 		return getMockCommandNoCtx(name, arg...)
 	}
-	removeAllFunc = func(name string) error { return nil }
 
 	err := SelfDestruct()
 	if err != nil {

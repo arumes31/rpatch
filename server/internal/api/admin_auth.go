@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 
 	"github.com/arumes31/rpatch/server/internal/auth"
+	"github.com/arumes31/rpatch/server/internal/proxy"
 )
 
 // SessionCookie holds the admin UI session.
@@ -27,12 +29,16 @@ func hasAdminSession(r *http.Request) bool {
 // sameOrigin rejects cross-site requests that ride on the session cookie.
 // Browsers always send Origin on cross-origin and on same-origin POSTs.
 func sameOrigin(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return r.Header.Get("Sec-Fetch-Site") != "cross-site"
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
+		return false
 	}
-	u, err := url.Parse(origin)
-	return err == nil && u.Host == r.Host
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		return err == nil && u.Host != "" &&
+			strings.EqualFold(u.Scheme, proxy.Scheme(r)) &&
+			strings.EqualFold(u.Host, r.Host)
+	}
+	return true
 }
 
 func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
@@ -89,11 +95,11 @@ func HandleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
-	if hasAdminSession(r) { // no audit entries for sessionless requests
+	if hasAdminSession(r) { // no audit entries or revocations for sessionless requests
 		recordAudit(r, "ui", "sign-out", "", "")
-	}
-	if c, err := r.Cookie(SessionCookie); err == nil {
-		auth.RevokeAdminSession(c.Value) // a copied cookie must not outlive the logout
+		if c, err := r.Cookie(SessionCookie); err == nil {
+			auth.RevokeAdminSession(c.Value) // a copied cookie must not outlive the logout
+		}
 	}
 	setSessionCookie(w, "", -1)
 	w.WriteHeader(http.StatusNoContent)
@@ -102,6 +108,7 @@ func HandleAdminLogout(w http.ResponseWriter, r *http.Request) {
 // RequireAdminPage redirects browsers without a session to /login.
 func RequireAdminPage(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if !hasAdminSession(r) {
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return

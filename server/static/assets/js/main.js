@@ -1,11 +1,17 @@
 // Entry point of the main page: periodic refresh, tabs, theme and sign-out.
 import { S, api } from './api.js';
-import { renderNodes, renderTiles, renderWindow, renderRunSchedules, refreshRollout, tickCountdown } from './fleet.js';
+import { renderNodes, renderTiles, renderWindow, renderRunSchedules, renderRollout, tickCountdown } from './fleet.js';
 import { loadJobs } from './jobs.js';
 import { loadSchedules, loadDailyCheck, renderOrder } from './schedules.js';
 import { renderContainers, loadContainerOptions } from './containers.js';
 import { loadNotifications } from './notifications.js';
 import { loadAudit } from './audit.js';
+
+const TABS = ['fleet', 'jobs', 'containers', 'settings', 'notifications', 'audit'];
+const currentTab = () => {
+  const t = (location.hash || '#fleet').slice(1);
+  return TABS.includes(t) ? t : 'fleet';
+};
 
 const POLL_MS = 5000;
 let pollTimer = 0, nextPoll = 0, refreshSeq = 0;
@@ -22,15 +28,22 @@ export async function refresh() {
     S.windowInfo = o.window || {};
     S.stats = o.stats || {};
     S.schedules = o.schedules || [];
+    S.rollout = o.rollout || {};
     setOffline(false);
-    renderRunSchedules();
-    if (location.hash === '#settings') renderOrder();
-    if (location.hash === '#containers') renderContainers();
-    renderTiles();
-    refreshRollout();
-    renderNodes();
-    renderWindow();
-    if (location.hash === '#jobs') loadJobs();
+    const tab = currentTab();
+    if (tab === 'fleet') {
+      renderRunSchedules();
+      renderTiles();
+      renderRollout();
+      renderNodes();
+      renderWindow();
+    } else if (tab === 'settings') {
+      renderOrder();
+    } else if (tab === 'containers') {
+      renderContainers();
+    } else if (tab === 'jobs') {
+      loadJobs();
+    }
   } catch (e) {
     if (e.message === 'unauthorized' || seq !== refreshSeq) return; // unauthorized: api() is already on its way to /login
     setOffline(true);
@@ -65,12 +78,13 @@ function poll() {
 document.addEventListener('visibilitychange', poll);
 
 function showTab() {
-  const tab = (location.hash || '#fleet').slice(1);
-  for (const t of ['fleet', 'jobs', 'containers', 'settings', 'notifications', 'audit']) {
+  const tab = currentTab();
+  for (const t of TABS) {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
     const link = document.querySelector(`nav a[data-tab="${t}"]`);
     if (t === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
+  if (tab === 'fleet') { renderRunSchedules(); renderTiles(); renderRollout(); renderNodes(); renderWindow(); }
   if (tab === 'jobs') loadJobs();
   if (tab === 'settings') { loadSchedules(); loadDailyCheck(); }
   if (tab === 'containers') { renderContainers(); loadContainerOptions(); }

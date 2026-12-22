@@ -3,9 +3,12 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -31,6 +34,37 @@ func restrictTokenPath(path string, directory bool) error {
 		return err
 	}
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+}
+
+func rebootHost() error {
+	systemDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return err
+	}
+	// #nosec G204 -- Windows system directory selects shutdown.exe with constant arguments.
+	return exec.Command(filepath.Join(systemDir, "shutdown.exe"), "/r", "/t", "0").Run()
+}
+
+func cleanupOldBackup() {
+	if exe, err := os.Executable(); err == nil {
+		_ = os.Remove(exe + ".bak")
+	}
+}
+
+var getTickCount64Proc = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetTickCount64")
+
+func platformHostInfo() (osVersion, kernel, bootID string) {
+	v := windows.RtlGetVersion()
+	if v != nil {
+		osVersion = fmt.Sprintf("Windows %d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)
+		kernel = fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)
+	}
+	r1, _, _ := getTickCount64Proc.Call()
+	uptimeSec := int64(uint64(r1) / 1000)
+	// Round boot epoch to the nearest minute so jitter across heartbeats stays stable.
+	bootMinute := (time.Now().Unix() - uptimeSec + 30) / 60 * 60
+	bootID = fmt.Sprintf("win-boot-%d", bootMinute)
+	return osVersion, kernel, bootID
 }
 
 func restartWindowsAgent() ([]byte, error) {

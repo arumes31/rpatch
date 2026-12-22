@@ -22,7 +22,10 @@ func SetContainerExcluded(nodeID, name string, excluded bool) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		var exists bool
-		if err := DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM nodes WHERE mac_address = $1)`, nodeID).Scan(&exists); err != nil || !exists {
+		if err := DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM nodes WHERE mac_address = $1)`, nodeID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
 			return sql.ErrNoRows
 		}
 	}

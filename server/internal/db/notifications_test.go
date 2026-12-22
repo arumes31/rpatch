@@ -3,10 +3,10 @@ package db
 import "testing"
 
 func TestClipKeepsWholeCharacters(t *testing.T) {
-	if got := clip("aéé", 4); got != "aé" { // 'é' is 2 bytes; byte 4 is inside the second one
-		t.Fatalf("clip: %q", got)
+	if got := Clip("aéé", 2); got != "aé" {
+		t.Fatalf("Clip: %q", got)
 	}
-	if got := clip("abc", 5); got != "abc" {
+	if got := Clip("abc", 5); got != "abc" {
 		t.Fatalf("short: %q", got)
 	}
 }

@@ -39,6 +39,9 @@ func TestMigrationsSchedules(t *testing.T) {
 	if _, err := CreateSchedule(Schedule{Name: "Evening", WindowStart: "20:00", WindowEnd: "21:00", Timezone: "UTC"}); !errors.Is(err, ErrDuplicateName) {
 		t.Fatalf("duplicate name: %v", err)
 	}
+	if err := SetScheduleOrder(id, []string{}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("empty order: %v", err)
+	}
 	if err := SetScheduleOrder(id, []string{"node-c", "node-a"}); err != nil {
 		t.Fatal(err)
 	}

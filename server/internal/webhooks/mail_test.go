@@ -2,6 +2,7 @@ package webhooks
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"net/smtp"
 	"strings"
@@ -17,7 +18,7 @@ func TestNotifyMail(t *testing.T) {
 	var gotAddr, gotMsg string
 	var gotTo []string
 	calls := 0
-	sendMail = func(addr string, _ smtp.Auth, _ string, to []string, msg []byte) error {
+	sendMail = func(_ context.Context, addr string, _ smtp.Auth, _ string, to []string, msg []byte) error {
 		calls++
 		gotAddr, gotTo, gotMsg = addr, to, string(msg)
 		return nil
@@ -25,7 +26,7 @@ func TestNotifyMail(t *testing.T) {
 	set := db.Notifications{SMTPHost: "mail.example.test", MailFrom: "rpatch@example.test", MailTo: `"Doe, Jane" <ops@example.test>`}
 	notifyMail := func(p WebhookPayload) {
 		for _, d := range senders(set, p) {
-			_ = d.send()
+			_ = d.send(context.Background())
 		}
 	}
 
@@ -82,7 +83,7 @@ func TestSendMailTimeout(t *testing.T) {
 	t.Cleanup(func() { mailTimeout = old })
 	mailTimeout = 100 * time.Millisecond
 	start := time.Now()
-	if err := sendMailTimeout(ln.Addr().String(), nil, "a@b", []string{"c@d"}, []byte("x")); err == nil {
+	if err := sendMailTimeout(context.Background(), ln.Addr().String(), nil, "a@b", []string{"c@d"}, []byte("x")); err == nil {
 		t.Fatal("silent server accepted")
 	}
 	if time.Since(start) > time.Second {
@@ -143,9 +144,10 @@ func fakeSMTP(t *testing.T) (string, <-chan string) {
 }
 
 func TestSendMailDelivers(t *testing.T) {
+	ctx := context.Background()
 	addr, got := fakeSMTP(t)
 	msg := buildMail("rpatch@example.test", "ops@example.test", "rpatch: patch window summary", "Patch window done: 2 ok.")
-	if err := sendMailTimeout(addr, nil, "rpatch@example.test", []string{"ops@example.test"}, msg); err != nil {
+	if err := sendMailTimeout(ctx, addr, nil, "rpatch@example.test", []string{"ops@example.test"}, msg); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -158,10 +160,44 @@ func TestSendMailDelivers(t *testing.T) {
 	}
 	// PlainAuth would allow plaintext to localhost; credentials need TLS anyway.
 	addr2, _ := fakeSMTP(t)
-	if err := sendMailTimeout(addr2, smtp.PlainAuth("", "u", "p", "127.0.0.1"), "a@b", []string{"c@d"}, msg); err == nil || !strings.Contains(err.Error(), "STARTTLS") {
+	if err := sendMailTimeout(ctx, addr2, smtp.PlainAuth("", "u", "p", "127.0.0.1"), "a@b", []string{"c@d"}, msg); err == nil || !strings.Contains(err.Error(), "STARTTLS") {
 		t.Fatalf("credentials sent without TLS: %v", err)
 	}
-	if err := sendMailTimeout("no-port", nil, "a", []string{"b"}, msg); err == nil {
+	if err := sendMailTimeout(ctx, "no-port", nil, "a", []string{"b"}, msg); err == nil {
 		t.Fatal("invalid address accepted")
+	}
+}
+
+func TestSendNotificationMailFoldedCommaDisplay(t *testing.T) {
+	old := sendMail
+	t.Cleanup(func() { sendMail = old })
+	var gotMsg string
+	sendMail = func(_ context.Context, _ string, _ smtp.Auth, _ string, _ []string, msg []byte) error {
+		gotMsg = string(msg)
+		return nil
+	}
+	set := db.Notifications{
+		SMTPHost: "mail.example.test",
+		MailFrom: "rpatch@example.test",
+		MailTo:   `"Ops >," <ops@example.test>, "Sec" <sec@example.test>`,
+	}
+	if err := sendNotificationMail(context.Background(), set, "subj", "body"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotMsg, "To: \"Ops >,\" <ops@example.test>,\r\n \"Sec\" <sec@example.test>\r\n") {
+		t.Fatalf("unexpected folded To header: %q", gotMsg)
+	}
+}
+
+func TestSendMailPort465ImplicitTLS(t *testing.T) {
+	// Calling a plain TCP listener via port 465 would fail TLS handshake; verify ValidateMailSettings rejects bad hosts too.
+	if err := ValidateMailSettings("mail.example.test:465", "a@b", "c@d"); err == nil {
+		t.Fatal("host with port accepted")
+	}
+	if err := ValidateMailSettings("mail.example.test", "bad", "c@d"); err == nil || !strings.Contains(err.Error(), "sender") {
+		t.Fatalf("expected lowercase sender error, got %v", err)
+	}
+	if err := ValidateMailSettings("mail.example.test", "a@b", "bad"); err == nil || !strings.Contains(err.Error(), "recipients") {
+		t.Fatalf("expected lowercase recipients error, got %v", err)
 	}
 }

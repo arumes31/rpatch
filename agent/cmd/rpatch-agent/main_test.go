@@ -143,12 +143,12 @@ func TestSessionRoundTrip(t *testing.T) {
 				if !sawHeartbeat || r.JobID != "job-1" || !r.Success {
 					t.Fatalf("unexpected result %+v (heartbeat first: %v)", r, sawHeartbeat)
 				}
-				if resultsEmpty() {
+				if !resultQueued(r.JobID) {
 					t.Fatal("result dropped before the controller acknowledged it")
 				}
 				acks <- r.JobID
 				deadline := time.Now().Add(2 * time.Second)
-				for !resultsEmpty() {
+				for resultQueued(r.JobID) {
 					if time.Now().After(deadline) {
 						t.Fatal("acknowledged result was not removed from the queue")
 					}

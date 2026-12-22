@@ -65,11 +65,13 @@ func printStatus(w io.Writer, now time.Time) int {
 		if st.NodeID != "" {
 			node = st.NodeID
 		}
-		at := time.Unix(st.LastConnected, 0)
-		last = at.Format(time.RFC3339) + " (" + now.Sub(at).Round(time.Second).String() + " ago)"
-		// A heartbeat "from the future" (the clock went back) proves nothing.
-		age := now.Sub(at)
-		connected = st.LastConnected > 0 && age >= 0 && age <= 2*heartbeatInterval
+		if st.LastConnected > 0 {
+			at := time.Unix(st.LastConnected, 0)
+			last = at.Format(time.RFC3339) + " (" + now.Sub(at).Round(time.Second).String() + " ago)"
+			// A heartbeat "from the future" (the clock went back) proves nothing.
+			age := now.Sub(at)
+			connected = age >= 0 && age <= 2*heartbeatInterval
+		}
 	} else if !errors.Is(serr, os.ErrNotExist) {
 		last = "unknown (" + serr.Error() + ")"
 	}

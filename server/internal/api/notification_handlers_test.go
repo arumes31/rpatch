@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -53,6 +54,15 @@ func TestHandleNotifications(t *testing.T) {
 			t.Errorf("%.60s: %d", bad, rr.Code)
 		}
 	}
+	// Changing SMTP host or user must not copy the hidden stored password.
+	if rr := do(http.MethodPut, `{"smtp_host":"other.example.test","smtp_user":"u","mail_from":"a@example.test","mail_to":"b@example.test"}`); rr.Code != http.StatusNoContent || stored.SMTPPass != "" {
+		t.Fatalf("host change leaked password: %d %+v", rr.Code, stored)
+	}
+	stored = db.Notifications{SMTPHost: "mail.example.test", SMTPUser: "u", SMTPPass: "secret", MailFrom: "a@example.test", MailTo: "b@example.test"}
+	if rr := do(http.MethodPut, `{"smtp_host":"mail.example.test","smtp_user":"other","mail_from":"a@example.test","mail_to":"b@example.test"}`); rr.Code != http.StatusNoContent || stored.SMTPPass != "" {
+		t.Fatalf("user change leaked password: %d %+v", rr.Code, stored)
+	}
+	stored = db.Notifications{SMTPHost: "mail.example.test", SMTPUser: "u", SMTPPass: "secret", MailFrom: "a@example.test", MailTo: "b@example.test"}
 	// Events: missing ones take the defaults, given ones are kept.
 	if rr := do(http.MethodPut, `{"events":{"disk_full":{"on":false,"threshold":80}}}`); rr.Code != http.StatusNoContent ||
 		*stored.Events["disk_full"].On || stored.Events["disk_full"].Threshold != 80 || stored.Events["host_offline"].Threshold != 24 {
@@ -61,7 +71,7 @@ func TestHandleNotifications(t *testing.T) {
 
 	oldTest := sendTest
 	t.Cleanup(func() { sendTest = oldTest })
-	sendTest = func(n db.Notifications) []webhooks.TestResult {
+	sendTest = func(_ context.Context, n db.Notifications) []webhooks.TestResult {
 		return []webhooks.TestResult{{Target: "Mail", OK: n.Events["disk_full"].Threshold == 80}} // the saved settings
 	}
 	rr := httptest.NewRecorder()

@@ -1,13 +1,6 @@
 @font-face {
   font-family: 'JetBrains Mono';
   font-style: normal;
-  font-weight: 300;
-  font-display: swap;
-  src: url('../fonts/jetbrains-mono-300.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'JetBrains Mono';
-  font-style: normal;
   font-weight: 400;
   font-display: swap;
   src: url('../fonts/jetbrains-mono-400.woff2') format('woff2');
@@ -25,13 +18,6 @@
   font-weight: 400;
   font-display: swap;
   src: url('../fonts/barlow-semi-condensed-400.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'Barlow Semi Condensed';
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url('../fonts/barlow-semi-condensed-500.woff2') format('woff2');
 }
 @font-face {
   font-family: 'Barlow Semi Condensed';

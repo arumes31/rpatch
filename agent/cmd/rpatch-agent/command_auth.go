@@ -8,14 +8,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/arumes31/rpatch/agent/internal/state"
 )
 
 // CommandPubKey is the base64 Ed25519 public key matching the server's
 // COMMAND_SIGNING_KEY. When set, only commands signed for this node and not
 // yet expired are executed.
-var CommandPubKey = os.Getenv("COMMAND_PUB_KEY")
+var CommandPubKey = strings.TrimSpace(os.Getenv("COMMAND_PUB_KEY"))
+
+// validateCommandPubKey checks that raw (when trimmed) is a valid 32-byte
+// base64-encoded Ed25519 public key.
+func validateCommandPubKey(raw string) ([]byte, error) {
+	pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid COMMAND_PUB_KEY")
+	}
+	return pub, nil
+}
 
 // commandSignaturePrefix must match the server (internal/cmdsign).
 const commandSignaturePrefix = "rpatch-command-v1\n"
@@ -58,31 +71,38 @@ var (
 	seenCommandsLoaded bool
 	// seenCommandsFile keeps the replay cache across agent restarts: a signed
 	// reboot or update_agent restarts the agent well within the command lifetime.
-	seenCommandsFile = filepath.Join(filepath.Dir(getTokenFile()), "seen-commands.json")
+	seenCommandsFile = filepath.Join(getDataDir(), "seen-commands.json")
 )
 
 // loadSeenCommands reads the persisted replay cache once. Caller holds seenCommandsMu.
-func loadSeenCommands() {
+// Any read or decode error other than os.ErrNotExist fails closed so a
+// corrupted replay cache cannot silently allow command replays.
+func loadSeenCommands() error {
 	if seenCommandsLoaded {
-		return
+		return nil
 	}
-	seenCommandsLoaded = true
 	data, err := os.ReadFile(seenCommandsFile) // #nosec G304 -- fixed agent state path.
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			seenCommandsLoaded = true
+			return nil
+		}
+		return fmt.Errorf("read replay cache: %w", err)
 	}
 	var saved map[string]int64 // base64 signature -> unix expiry
-	if json.Unmarshal(data, &saved) != nil {
-		return
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return fmt.Errorf("decode replay cache: %w", err)
 	}
 	for k, exp := range saved {
 		if sig, err := base64.StdEncoding.DecodeString(k); err == nil {
 			seenCommands[string(sig)] = time.Unix(exp, 0)
 		}
 	}
+	seenCommandsLoaded = true
+	return nil
 }
 
-// saveSeenCommands persists the replay cache atomically. Caller holds seenCommandsMu.
+// saveSeenCommands persists the replay cache atomically with fsync. Caller holds seenCommandsMu.
 func saveSeenCommands() error {
 	saved := make(map[string]int64, len(seenCommands))
 	for k, exp := range seenCommands {
@@ -95,11 +115,7 @@ func saveSeenCommands() error {
 	if err := os.MkdirAll(filepath.Dir(seenCommandsFile), 0700); err != nil {
 		return err
 	}
-	tmp := seenCommandsFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, seenCommandsFile)
+	return state.WriteFileAtomic(seenCommandsFile, data, 0600)
 }
 
 // verifyCommand enforces command signatures when COMMAND_PUB_KEY is set.
@@ -107,12 +123,12 @@ func saveSeenCommands() error {
 // is logged at startup); controllerEndpoint only allows that over verified
 // TLS.
 func verifyCommand(cmd CommandPayload, nodeID string, now time.Time) error {
-	if CommandPubKey == "" {
+	if strings.TrimSpace(CommandPubKey) == "" {
 		return nil
 	}
-	pub, err := base64.StdEncoding.DecodeString(CommandPubKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return errors.New("invalid COMMAND_PUB_KEY")
+	pub, err := validateCommandPubKey(CommandPubKey)
+	if err != nil {
+		return err
 	}
 	if cmd.Signature == "" {
 		return errors.New("command is not signed")
@@ -142,7 +158,9 @@ func verifyCommand(cmd CommandPayload, nodeID string, now time.Time) error {
 	replayKey := string(sig)
 	seenCommandsMu.Lock()
 	defer seenCommandsMu.Unlock()
-	loadSeenCommands()
+	if err := loadSeenCommands(); err != nil {
+		return err
+	}
 	for k, exp := range seenCommands {
 		if !now.Before(exp) {
 			delete(seenCommands, k)

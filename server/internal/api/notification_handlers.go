@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"net/mail"
 	"strconv"
 	"strings"
 
@@ -43,18 +42,8 @@ func validateNotifications(n *db.Notifications) string {
 			return "SMTP port must be 1 to 65535"
 		}
 	}
-	if strings.ContainsAny(n.SMTPHost, " /\r\n") {
-		return "SMTP host must be a host name or address"
-	}
-	if n.MailFrom != "" {
-		if _, err := mail.ParseAddress(n.MailFrom); err != nil {
-			return "Sender is not a valid mail address"
-		}
-	}
-	if n.MailTo != "" {
-		if _, err := mail.ParseAddressList(n.MailTo); err != nil {
-			return "Recipients must be mail addresses separated by commas"
-		}
+	if err := webhooks.ValidateMailSettings(n.SMTPHost, n.MailFrom, n.MailTo); err != nil {
+		return err.Error()
 	}
 	if n.SMTPHost != "" && (n.MailFrom == "" || n.MailTo == "") {
 		return "Mail needs a sender and at least one recipient"
@@ -72,13 +61,13 @@ func validateNotifications(n *db.Notifications) string {
 // settings. The SMTP password is never returned; an empty smtp_pass in a
 // PUT keeps the stored one.
 func HandleNotifications(w http.ResponseWriter, r *http.Request) {
-	stored, _, err := getNotifications()
-	if err != nil {
-		log.Printf("Reading notification settings failed: %v", err)
-		http.Error(w, "Failed to read the notification settings", http.StatusInternalServerError)
-		return
-	}
 	if r.Method == http.MethodGet {
+		stored, _, err := getNotifications()
+		if err != nil {
+			log.Printf("Reading notification settings failed: %v", err)
+			http.Error(w, "Failed to read the notification settings", http.StatusInternalServerError)
+			return
+		}
 		v := notificationView{Notifications: stored, SMTPPassSet: stored.SMTPPass != ""}
 		v.SMTPPass = ""
 		w.Header().Set("Cache-Control", "no-store")
@@ -94,7 +83,15 @@ func HandleNotifications(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, http.StatusBadRequest)
 		return
 	}
-	if n.SMTPPass == "" && n.SMTPUser != "" {
+	stored, _, err := getNotifications()
+	if err != nil {
+		log.Printf("Reading notification settings failed: %v", err)
+		http.Error(w, "Failed to read the notification settings", http.StatusInternalServerError)
+		return
+	}
+	// Only keep the stored SMTP password when host and user are unchanged so
+	// switching hosts or users cannot leak the hidden secret.
+	if n.SMTPPass == "" && n.SMTPUser != "" && n.SMTPHost == stored.SMTPHost && n.SMTPUser == stored.SMTPUser {
 		n.SMTPPass = stored.SMTPPass
 	}
 	if err := saveNotifications(n); err != nil {
@@ -111,8 +108,9 @@ func HandleNotifications(w http.ResponseWriter, r *http.Request) {
 func HandleNotificationTest(w http.ResponseWriter, r *http.Request) {
 	stored, _, err := getNotifications()
 	if err != nil {
+		log.Printf("Reading notification settings failed: %v", err)
 		http.Error(w, "Failed to read the notification settings", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, sendTest(stored))
+	writeJSON(w, http.StatusOK, sendTest(r.Context(), stored))
 }

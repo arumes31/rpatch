@@ -17,7 +17,7 @@ export const JOBSTATE = { ok: 's-ok', failed: 's-bad', sent: 's-info s-run', reb
 export const ACTION = { check_updates: 'Check', apply_updates: 'Patch', reboot: 'Reboot', update_agent: 'Agent update', check_containers: 'Container check', update_containers: 'Container update', self_destruct: 'Uninstall' };
 
 // S holds the data of the last refresh; modules read and replace its fields.
-export const S = { nodes: [], windowInfo: {}, schedules: [], stats: {} };
+export const S = { nodes: [], windowInfo: {}, schedules: [], stats: {}, rollout: {} };
 export const selected = new Set();
 export const hostSchedules = () => S.schedules.filter((s) => s.kind !== 'containers');
 export const containerSchedules = () => S.schedules.filter((s) => s.kind === 'containers');
@@ -44,6 +44,7 @@ export function toast(msg) {
 export function ago(iso) {
   if (!iso) return 'never';
   const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  if (!Number.isFinite(s)) return 'never';
   if (s < 60) return 'just now';
   if (s < 3600) return Math.floor(s / 60) + 'm ago';
   if (s < 86400) return Math.floor(s / 3600) + 'h ago';
@@ -52,7 +53,7 @@ export function ago(iso) {
 export function fmtTime(iso) { return iso ? new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : ''; }
 export function duration(a, b) {
   if (!b) return '';
-  const s = Math.round((Date.parse(b) - Date.parse(a)) / 1000);
+  const s = Math.max(0, Math.round((Date.parse(b) - Date.parse(a)) / 1000));
   return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
 }
 // num returns v if it is a finite number, else 0 (metrics come from agents).
@@ -64,19 +65,21 @@ export async function api(path, opts = {}) {
   return res;
 }
 
-// errorText is the server's error message: plain text, or the error field of a JSON body.
+// errorText returns the server's plain-text error message.
 export async function errorText(res) {
-  const text = (await res.text()).trim();
-  try {
-    const j = JSON.parse(text);
-    if (j && typeof j.error === 'string') return j.error;
-  } catch { /* plain text */ }
-  return text;
+  return (await res.text()).trim();
 }
 
+const iconTemplates = {};
 export function iconButton(icon, label, onclick, disabled) {
   const b = el('button', { class: 'icon', title: label, 'aria-label': label, onclick });
-  b.innerHTML = ICONS[icon];
+  let tpl = iconTemplates[icon];
+  if (!tpl) {
+    tpl = document.createElement('template');
+    tpl.innerHTML = ICONS[icon];
+    iconTemplates[icon] = tpl;
+  }
+  b.append(tpl.content.cloneNode(true));
   b.disabled = !!disabled;
   return b;
 }

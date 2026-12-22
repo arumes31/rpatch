@@ -17,8 +17,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -49,22 +51,55 @@ func loadKey(path string) (ed25519.PrivateKey, error) {
 	return nil, errors.New("key must be a 32-byte seed or 64-byte private key")
 }
 
-func sign(key ed25519.PrivateKey, bin string, m manifest) error {
-	data, err := os.ReadFile(bin) // #nosec G304 -- the binary to sign.
+func writeAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".sign-*")
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(data)
-	m.SHA256, m.Size = hex.EncodeToString(sum[:]), int64(len(data))
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := os.Chmod(name, 0o644); err != nil { // #nosec G302 -- public release metadata.
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func sign(key ed25519.PrivateKey, bin string, m manifest) error {
+	f, err := os.Open(bin) // #nosec G304 -- the binary to sign.
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return err
+	}
+	if size == 0 {
+		return errors.New("refusing to sign empty binary")
+	}
+	m.SHA256, m.Size = hex.EncodeToString(h.Sum(nil)), size
 	body, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(bin+".manifest", body, 0o644); err != nil { // #nosec G306 -- public release data.
+	if err := writeAtomic(bin+".manifest", body); err != nil {
 		return err
 	}
 	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(key, body))
-	return os.WriteFile(bin+".manifest.sig", []byte(sig), 0o644) // #nosec G306 -- public release data.
+	return writeAtomic(bin+".manifest.sig", []byte(sig))
 }
 
 func main() {
@@ -83,7 +118,7 @@ func main() {
 		fmt.Println(base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)))
 		return
 	}
-	if flag.NArg() != 1 || *version == "" || *built <= 0 || *arch == "" {
+	if flag.NArg() != 1 || *version == "" || *built <= 0 || *goos == "" || *arch == "" {
 		log.Fatal("usage: rpatch-sign -key K -version V -built N -os linux -arch A <binary>")
 	}
 	if err := sign(key, flag.Arg(0), manifest{Version: *version, OS: *goos, Arch: *arch, Built: *built}); err != nil {

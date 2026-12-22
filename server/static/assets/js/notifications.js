@@ -50,14 +50,22 @@ export async function loadNotifications() {
 }
 document.getElementById('n-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const body = { enabled: document.getElementById('n-enabled').checked, smtp_pass: document.getElementById('n-smtp-pass').value, events: {} };
-  for (const [k, id] of Object.entries(NOTIFY_FIELDS)) body[k] = document.getElementById(id).value.trim();
-  for (const [key] of EVENTS) {
-    body.events[key] = { on: document.getElementById('ev-on-' + key).checked, threshold: parseInt(document.getElementById('ev-th-' + key).value, 10) || 0 };
+  const save = document.getElementById('n-save');
+  save.disabled = true;
+  try {
+    const body = { enabled: document.getElementById('n-enabled').checked, smtp_pass: document.getElementById('n-smtp-pass').value, events: {} };
+    for (const [k, id] of Object.entries(NOTIFY_FIELDS)) body[k] = document.getElementById(id).value.trim();
+    for (const [key] of EVENTS) {
+      body.events[key] = { on: document.getElementById('ev-on-' + key).checked, threshold: parseInt(document.getElementById('ev-th-' + key).value, 10) || 0 };
+    }
+    const res = await api('/api/v1/notifications', { method: 'PUT', body: JSON.stringify(body) });
+    toast(res.ok ? 'Notification settings saved' : (await res.text()).trim());
+    if (res.ok) loadNotifications();
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Saving failed: connection lost');
+  } finally {
+    save.disabled = false;
   }
-  const res = await api('/api/v1/notifications', { method: 'PUT', body: JSON.stringify(body) });
-  toast(res.ok ? 'Notification settings saved' : (await res.text()).trim());
-  if (res.ok) loadNotifications();
 });
 document.getElementById('n-test').addEventListener('click', async (e) => {
   const btn = e.currentTarget;

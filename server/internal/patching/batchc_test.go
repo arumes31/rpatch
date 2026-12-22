@@ -125,6 +125,12 @@ func TestEvaluateConditions(t *testing.T) {
 	if !strings.Contains(got[conditionKey{"a", "disk_full"}].msg, "alpha: filesystem / is 95% full") {
 		t.Errorf("disk message %q", got[conditionKey{"a", "disk_full"}].msg)
 	}
+	if p, used := fullestDisk(json.RawMessage(`{"disks":[{"path":"/","free":100,"total":100}]}`)); p != "/" || used != 0 {
+		t.Errorf("0%% used disk: got %q %.1f", p, used)
+	}
+	if p, used := fullestDisk(json.RawMessage(`{"disks":[{"path":"/bad","free":0,"total":0}]}`)); p != "" || used != 0 {
+		t.Errorf("zero-total disk: got %q %.1f", p, used)
+	}
 	off := false
 	rules["disk_full"] = db.EventRule{On: &off, Threshold: 90}
 	if _, ok := evaluate(nodes, func(string) bool { return false }, rules, at)[conditionKey{"a", "disk_full"}]; ok {

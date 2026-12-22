@@ -10,11 +10,15 @@ let formDirty = false, session = 0;
 function startSession(id) { editSchedule = id; formDirty = false; session++; }
 
 export async function loadSchedules() {
-  const res = await api('/api/v1/schedules');
-  if (!res.ok) return;
-  S.schedules = await res.json();
-  renderRunSchedules();
-  if (location.hash === '#settings') { if (formDirty) renderOrder(); else renderScheduleForm(); }
+  try {
+    const res = await api('/api/v1/schedules');
+    if (!res.ok) return;
+    S.schedules = await res.json();
+    renderRunSchedules();
+    if (location.hash === '#settings') { if (formDirty) renderOrder(); else renderScheduleForm(); }
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Could not load schedules');
+  }
 }
 
 // The host (prefix s) and container (prefix c) schedule forms have the same fields.
@@ -57,7 +61,7 @@ function renderScheduleForm() {
     ...hostSchedules().filter((x) => x.id !== editSchedule).map((x) => el('option', { value: String(x.id) }, x.name)));
   after.value = s.after_schedule_id ? String(s.after_schedule_id) : '';
   const del = document.getElementById('s-delete');
-  del.disabled = editSchedule === 1;
+  del.disabled = editSchedule <= 1;
   document.getElementById('s-delete-why').textContent = editSchedule === 1 ? 'The default schedule cannot be deleted.' : '';
   renderOrder();
 }
@@ -153,9 +157,13 @@ document.getElementById('s-delete').addEventListener('click', async () => {
   const s = S.schedules.find((x) => x.id === editSchedule);
   if (!s || s.id === 1) return;
   if (!await confirmDialog({ title: `Delete schedule "${s.name}"?`, text: `Its ${s.hosts} host(s) move to the default schedule.`, confirm: "Delete", danger: true })) return;
-  const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
-  toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
-  if (res.ok) { startSession(1); await loadSchedules(); refresh(); }
+  try {
+    const res = await api(`/api/v1/schedules/${s.id}`, { method: 'DELETE' });
+    toast(res.ok ? `Deleted ${s.name}` : (await res.text()).trim());
+    if (res.ok) { startSession(1); await loadSchedules(); refresh(); }
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Delete failed: connection lost');
+  }
 });
 document.getElementById('settings-form').addEventListener('input', () => { formDirty = true; });
 document.getElementById('settings-form').addEventListener('submit', async (e) => {
@@ -186,25 +194,51 @@ export async function loadDailyCheck() {
 }
 document.getElementById('d-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const body = { enabled: document.getElementById('d-enabled').checked, time: document.getElementById('d-time').value };
-  const res = await api('/api/v1/daily-check', { method: 'PUT', body: JSON.stringify(body) });
-  toast(res.ok ? 'Daily update check saved' : (await res.text()).trim());
-  if (res.ok) loadDailyCheck();
+  try {
+    const body = { enabled: document.getElementById('d-enabled').checked, time: document.getElementById('d-time').value };
+    const res = await api('/api/v1/daily-check', { method: 'PUT', body: JSON.stringify(body) });
+    toast(res.ok ? 'Daily update check saved' : (await res.text()).trim());
+    if (res.ok) loadDailyCheck();
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Saving failed: connection lost');
+  }
 });
 
 // Configuration export / import (Settings).
-document.getElementById('cfg-export').addEventListener('click', () => { location.href = '/api/v1/config/export'; });
+document.getElementById('cfg-export').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await api('/api/v1/config/export');
+    if (!res.ok) { toast(`Export failed: ${(await res.text()).trim()}`); return; }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = el('a', { href: url, download: 'rpatch-config.json' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Export failed: connection lost');
+  } finally {
+    btn.disabled = false;
+  }
+});
 document.getElementById('cfg-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const file = document.getElementById('cfg-file').files[0];
   if (!file) return;
   if (!await confirmDialog({ title: `Import "${file.name}"?`, text: 'Schedules, host policies and settings of the file replace the current ones; nothing is deleted.', confirm: 'Import' })) return;
-  const res = await api('/api/v1/config/import', { method: 'POST', body: await file.text() });
-  if (!res.ok) { toast(`Import failed: ${(await res.text()).trim()}`); return; }
-  const r = await res.json();
-  toast(`Imported ${r.schedules} schedule(s) and the policies of ${r.hosts} host(s)`);
-  document.getElementById('cfg-file').value = '';
-  await loadSchedules();
-  loadDailyCheck(); // the file may carry the daily check too
-  refresh();
+  try {
+    const res = await api('/api/v1/config/import', { method: 'POST', body: await file.text() });
+    if (!res.ok) { toast(`Import failed: ${(await res.text()).trim()}`); return; }
+    const r = await res.json();
+    toast(`Imported ${r.schedules} schedule(s) and the policies of ${r.hosts} host(s)`);
+    document.getElementById('cfg-file').value = '';
+    await loadSchedules();
+    loadDailyCheck(); // the file may carry the daily check too
+    refresh();
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Import failed: connection lost');
+  }
 });

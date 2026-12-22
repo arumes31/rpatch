@@ -38,8 +38,18 @@ func TestConfigImport(t *testing.T) {
 	if got.Containers.KeepImages != 5 || got.Containers.Cleanup != nil {
 		t.Fatalf("legacy cleanup=false must become keep 5: %+v", got.Containers)
 	}
-	if got.Notifications.SlackURL != "https://hooks.example.com/secret" || got.Notifications.SMTPPass != "pw" || !got.Notifications.Enabled {
-		t.Fatalf("secrets must be kept: %+v", got.Notifications)
+	if got.Notifications.SlackURL != "https://hooks.example.com/secret" || got.Notifications.SMTPPass != "" || !got.Notifications.Enabled {
+		t.Fatalf("SMTP pass must be cleared when host/user changed: %+v", got.Notifications)
+	}
+	// Preserve SMTPPass when host and user match stored settings.
+	getNotifications = func() (db.Notifications, bool, error) {
+		return db.Notifications{SlackURL: "https://hooks.example.com/secret", SMTPHost: "mail.example.test", SMTPUser: "u", SMTPPass: "pw"}, true, nil
+	}
+	keepSMTP := strings.Replace(body("1", sch, `{"id":"n1","display_name":"   ","schedule":"Default","container_mode":"after_host"}`),
+		`"slack_url":"https://evil.example.com/x"`,
+		`"smtp_host":"mail.example.test","smtp_user":"u","mail_from":"a@example.test","mail_to":"b@example.test"`, 1)
+	if rr := do(keepSMTP); rr.Code != http.StatusOK || got.Notifications.SMTPPass != "pw" || got.Hosts[0].DisplayName != "" {
+		t.Fatalf("matching smtp/whitespace display name: %d %+v %+v", rr.Code, got.Notifications, got.Hosts)
 	}
 	for name, b := range map[string]string{
 		"version":        body("2", sch, ""),

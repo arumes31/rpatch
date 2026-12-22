@@ -122,7 +122,7 @@ func TestBlackoutDates(t *testing.T) {
 }
 
 func TestPackageList(t *testing.T) {
-	ok := packageList(Result{Action: "check_updates", Packages: []byte(`[{"name":"libc6","from":"1","to":"2","security":true,"extra":"<script>"}]`)})
+	ok := packageList("check_updates", Result{Packages: []byte(`[{"name":"libc6","from":"1","to":"2","security":true,"extra":"<script>"}]`)})
 	if string(ok) != `[{"name":"libc6","from":"1","to":"2","security":true}]` {
 		t.Fatalf("list: %s", ok)
 	}
@@ -131,15 +131,19 @@ func TestPackageList(t *testing.T) {
 		{Action: "check_updates", Packages: []byte(`null`)},
 		{Action: "apply_updates", Packages: []byte(`[]`)},
 	} {
-		if got := packageList(r); got != nil {
+		if got := packageList(r.Action, r); got != nil {
 			t.Errorf("%s %s: got %s", r.Action, r.Packages, got)
 		}
 	}
-	if got := packageList(Result{Action: "check_updates", Packages: []byte(`{"name":"x"}`)}); string(got) != "null" {
+	if got := packageList("check_updates", Result{Packages: []byte(`{"name":"x"}`)}); string(got) != "null" {
 		t.Errorf("rejected report must mark the list unknown: %s", got)
 	}
-	if got := packageList(Result{Action: "check_updates", Packages: []byte(`[]`)}); string(got) != "[]" {
+	if got := packageList("check_updates", Result{Packages: []byte(`[]`)}); string(got) != "[]" {
 		t.Errorf("empty list: %s", got)
+	}
+	// DB job action wins over an empty/mismatched agent r.Action.
+	if got := packageList("check_updates", Result{Action: "apply_updates", Packages: []byte(`[{"name":"openssl"}]`)}); string(got) != `[{"name":"openssl"}]` {
+		t.Errorf("job action ignored: %s", got)
 	}
 }
 

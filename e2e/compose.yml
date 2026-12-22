@@ -12,7 +12,7 @@ services:
       - "127.0.0.1:8080:8080"
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: rpatch
       POSTGRES_PASSWORD: e2e

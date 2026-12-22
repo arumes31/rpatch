@@ -125,9 +125,22 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// validRef matches image references and IDs. They are used in URL paths
-// unescaped because the daemon routes on raw slashes (library/nginx:1).
+// isSafeRef matches image references and IDs without allowing path traversal
+// segments ("." or "..") or double slashes. References are used unescaped in
+// URL paths because the daemon routes on raw slashes (library/nginx:1).
 var validRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$`)
+
+func isSafeRef(ref string) bool {
+	if !validRef.MatchString(ref) || strings.Contains(ref, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
 
 // dockerConfigFile is where `docker login` stores registry logins.
 var dockerConfigFile = func() string {
@@ -180,7 +193,7 @@ func registryAuth(ref string) string {
 			}
 		}
 		if len(login) == 1 {
-			return ""
+			continue
 		}
 		header, _ := json.Marshal(login)
 		return base64.URLEncoding.EncodeToString(header)
@@ -288,7 +301,7 @@ type image struct {
 
 func (c *client) inspectImage(ctx context.Context, ref string) (image, error) {
 	var im image
-	if !validRef.MatchString(ref) {
+	if !isSafeRef(ref) {
 		return im, fmt.Errorf("invalid image reference %q", ref)
 	}
 	err := c.do(ctx, http.MethodGet, "/images/"+ref+"/json", nil, &im)

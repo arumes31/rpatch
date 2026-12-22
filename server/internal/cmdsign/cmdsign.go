@@ -4,6 +4,7 @@
 package cmdsign
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -43,6 +44,9 @@ func Init() error {
 	case ed25519.SeedSize:
 		SetKey(ed25519.NewKeyFromSeed(b))
 	case ed25519.PrivateKeySize:
+		if !bytes.Equal(b, ed25519.NewKeyFromSeed(b[:ed25519.SeedSize])) {
+			return errors.New("COMMAND_SIGNING_KEY public half does not match its seed")
+		}
 		SetKey(ed25519.PrivateKey(b))
 	default:
 		return errors.New("COMMAND_SIGNING_KEY must be a 32-byte seed or 64-byte Ed25519 private key")

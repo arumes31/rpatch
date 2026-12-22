@@ -59,10 +59,10 @@ func TestHandleNodesStatus(t *testing.T) {
 		t.Errorf("stats %v", st)
 	}
 
-	oldSch, oldWin := listSchedules, windowStatus
-	t.Cleanup(func() { listSchedules, windowStatus = oldSch, oldWin })
+	oldSch, oldWin := listSchedules, windowStatusFor
+	t.Cleanup(func() { listSchedules, windowStatusFor = oldSch, oldWin })
 	listSchedules = func() ([]db.Schedule, error) { return []db.Schedule{{ID: 1, Name: "Default"}}, nil }
-	windowStatus = func() patching.Status { return patching.Status{Running: true} }
+	windowStatusFor = func([]db.Schedule, []db.Node) patching.Status { return patching.Status{Running: true} }
 	rr = httptest.NewRecorder()
 	HandleOverview(rr, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
 	var ov struct {
@@ -327,5 +327,41 @@ func TestHandleAgentUpdate(t *testing.T) {
 	var st patching.RolloutStatus
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &st) != nil {
 		t.Fatalf("status: %d %s", rr.Code, rr.Body)
+	}
+}
+
+func TestFleetStatsOutdatedAgents(t *testing.T) {
+	oldVer, oldOnline := patching.AgentVersion, isOnline
+	t.Cleanup(func() { patching.AgentVersion, isOnline = oldVer, oldOnline })
+	isOnline = func(string) bool { return true }
+	nodes := []db.Node{
+		{ID: "a", AgentVersion: "1.0.0"},
+		{ID: "b", AgentVersion: "1.1.0"},
+		{ID: "c", AgentVersion: ""},
+	}
+	patching.AgentVersion = "dev"
+	if st := fleetStats(nodes); st.Outdated != 0 {
+		t.Fatalf("dev server counted outdated agents: %+v", st)
+	}
+	patching.AgentVersion = ""
+	if st := fleetStats(nodes); st.Outdated != 0 {
+		t.Fatalf("empty server version counted outdated agents: %+v", st)
+	}
+	patching.AgentVersion = "1.1.0"
+	if st := fleetStats(nodes); st.Outdated != 1 {
+		t.Fatalf("release server outdated=%d want 1", st.Outdated)
+	}
+}
+
+func TestHandleJobDBError(t *testing.T) {
+	oldGet := getJob
+	t.Cleanup(func() { getJob = oldGet })
+	getJob = func(string) (db.Job, error) { return db.Job{}, sql.ErrConnDone }
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/jobs/{id}", HandleJob)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v1/jobs/j1", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("DB error code=%d want 500", rr.Code)
 	}
 }

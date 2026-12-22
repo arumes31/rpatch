@@ -1,6 +1,14 @@
 .git
+.github
+.claude
+.env
+.env.*
+*.pem
+*.key
 data
+graphify-out
+docs
+e2e
+assets
 **/coverage.out
 **/*.exe
-.env
-*.pem
