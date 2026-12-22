@@ -76,6 +76,14 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if n, _ := GetNode(node); n.PendingUpdates != 0 || !n.RebootRequired || n.LastPatchAt == nil || string(n.PendingPackages) != "[]" {
 		t.Fatalf("after patch: %+v %s", n, n.PendingPackages)
 	}
+	// A failed job must not clear reboot_required.
+	fid, _ := CreateJob(node, "check_updates", "manual", "boot-1")
+	if err := RecordResult(node, fid, "check_updates", false, "boom", "", false, -1, -1, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := GetNode(node); !n.RebootRequired {
+		t.Fatal("failed job overwrote reboot_required")
+	}
 
 	// reboot -> rebooting -> ok once the boot ID changes
 	id, _ = CreateJob(node, "reboot", "schedule", "boot-1")
@@ -126,7 +134,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if j, _ := GetJob(stale); j.State != "failed" {
 		t.Fatalf("stale reboot not expired: %+v", j)
 	}
-	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 8 || jobs[7].ID != stale {
+	if jobs, err := ListJobs(node, 10); err != nil || len(jobs) != 9 || jobs[8].ID != stale {
 		t.Fatalf("ListJobs: %d %v", len(jobs), err)
 	}
 	if jobs, err := ListJobs("", 2); err != nil || len(jobs) != 2 {

@@ -49,7 +49,7 @@ func TestHandleWebSocket(t *testing.T) {
 	header := http.Header{}
 	header.Add("Authorization", "Bearer "+token)
 
-	t.Run("Heartbeat and Logs", func(t *testing.T) {
+	t.Run("Heartbeat", func(t *testing.T) {
 		ws, _, err := websocket.DefaultDialer.Dial(u, header)
 		if err != nil {
 			t.Fatalf("Failed to connect to websocket: %v", err)
@@ -64,15 +64,6 @@ func TestHandleWebSocket(t *testing.T) {
 			Payload: json.RawMessage(`{"mac_address":"test-mac", "hostname":"test-node", "os":"Linux"}`),
 		}
 		_ = ws.WriteJSON(heartbeat)
-
-		logMsg := struct {
-			Type    string          `json:"type"`
-			Payload json.RawMessage `json:"payload"`
-		}{
-			Type:    "log",
-			Payload: json.RawMessage(`{"job_id":"123", "data":"test log"}`),
-		}
-		_ = ws.WriteJSON(logMsg)
 
 		time.Sleep(50 * time.Millisecond)
 	})
@@ -128,7 +119,7 @@ func TestHandleWebSocket(t *testing.T) {
 func FuzzMessage(f *testing.F) {
 	seeds := [][]byte{
 		[]byte(`{"type":"heartbeat","payload":{"mac_address":"00:11:22:33:44:55","hostname":"test-node","os":"Linux"}}`),
-		[]byte(`{"type":"log","payload":{"job_id":"123","data":"test log"}}`),
+		[]byte(`{"type":"result","payload":{"job_id":"123","success":true}}`),
 	}
 	for _, seed := range seeds {
 		f.Add(seed)
@@ -143,12 +134,9 @@ func FuzzMessage(f *testing.F) {
 			return
 		}
 
-		switch wsMsg.Type {
-		case "heartbeat":
+		if wsMsg.Type == "heartbeat" {
 			var p models.HeartbeatPayload
 			_ = json.Unmarshal(wsMsg.Payload, &p)
-		case "log":
-			// ...
 		}
 	})
 }
@@ -364,7 +352,6 @@ func TestRevocationClosesLiveSessionAndRefusesReconnect(t *testing.T) {
 	// The heartbeat may still run during the revocation.
 	mock.MatchExpectationsInOrder(false)
 	mock.ExpectExec("INSERT INTO nodes").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("UPDATE jobs SET state = 'ok'").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectBegin()
 	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("DELETE FROM refresh_tokens").WithArgs(mac).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -450,5 +437,132 @@ func TestTailUTF8(t *testing.T) {
 	got := tailUTF8(s, 7)        // would start inside a character
 	if !utf8.ValidString(got) || got != "ééé" {
 		t.Fatalf("tail: %q", got)
+	}
+}
+
+func TestHandleWebSocketResultAndAck(t *testing.T) {
+	fleet.Registry.Reset()
+	t.Cleanup(fleet.Registry.Reset)
+	const mac = "result-node"
+	enroll(mac)
+	t.Cleanup(func() { enrolled.Delete(mac) })
+
+	conn2, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := db.DB
+	db.DB = conn2
+	t.Cleanup(func() { db.DB = previous; _ = conn2.Close() })
+	mock.MatchExpectationsInOrder(false)
+	mock.ExpectExec("INSERT INTO nodes").WillReturnResult(sqlmock.NewResult(0, 1))
+	// j-miss hits a DB error in GetJob (HandleResult false) -> server must NOT ack.
+	mock.ExpectQuery("SELECT j.id, j.node_id").WithArgs("j-miss").WillReturnError(errors.New("transient db error"))
+	// j-ok succeeds recording result -> server sends ack.
+	jobCols := []string{"id", "node_id", "hostname", "action", "state", "trigger", "error", "output", "reboot_needed", "containers_updated", "created_at", "finished_at"}
+	mock.ExpectQuery("SELECT j.id, j.node_id").WithArgs("j-ok").WillReturnRows(
+		sqlmock.NewRows(jobCols).AddRow("j-ok", mac, "result-host", "check_updates", "sent", "manual", "", "", false, 0, time.Now(), nil),
+	)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE jobs").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE nodes").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	server := httptest.NewServer(http.HandlerFunc(HandleWebSocket))
+	defer server.Close()
+	token, err := auth.GenerateAgentJWT(mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header{"Authorization": []string{"Bearer " + token}}
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), header)
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Pre-registration result must be ignored (no ack, no DB query).
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"result","payload":{"job_id":"j-early","success":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"heartbeat","payload":{"hostname":"result-host"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !fleet.Registry.IsOnline(mac) {
+		if time.Now().After(deadline) {
+			t.Fatal("node never registered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"result","payload":{"job_id":"j-miss","success":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"result","payload":{"job_id":"j-ok","success":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, raw, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	if !strings.Contains(string(raw), `"type":"ack"`) || !strings.Contains(string(raw), `"j-ok"`) {
+		t.Fatalf("unexpected ack message: %s", raw)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sql expectations: %v", err)
+	}
+}
+
+func TestHandleWebSocketPostRegisterRevocation(t *testing.T) {
+	fleet.Registry.Reset()
+	t.Cleanup(fleet.Registry.Reset)
+	const mac = "race-revoke-node"
+	orig := isEnrolled
+	t.Cleanup(func() { isEnrolled = orig })
+	var mu sync.Mutex
+	calls := 0
+	isEnrolled = func(m string, _ time.Time) (bool, error) {
+		if m != mac {
+			return orig(m, time.Time{})
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		// 1: HTTP upgrade check, 2: pre-register check, 3: post-register check fails.
+		return calls < 3, nil
+	}
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		HandleWebSocket(w, r)
+	}))
+	defer server.Close()
+	token, err := auth.GenerateAgentJWT(mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header{"Authorization": []string{"Bearer " + token}}
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), header)
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"heartbeat","payload":{"hostname":"race"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not close after post-register revocation")
+	}
+	if fleet.Registry.IsOnline(mac) {
+		t.Fatal("revoked node remained registered after post-register check failed")
 	}
 }

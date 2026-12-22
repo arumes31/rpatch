@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/arumes31/rpatch/agent/internal/state"
 )
 
 // Options mirror Watchtower's flags.
@@ -130,9 +132,9 @@ func skipReason(ct container, o Options) string {
 		return "left over from an interrupted update; remove it by hand"
 	case ref == "" || strings.HasPrefix(ref, "sha256:") || strings.Contains(ref, "@"):
 		return "image pinned by ID or digest"
-	case !validRef.MatchString(ref):
+	case !isSafeRef(ref):
 		return "unsupported image reference"
-	case ct.State.Status == "restarting" || ct.State.Status == "dead" || ct.State.Status == "removing":
+	case ct.State.Status == "restarting" || ct.State.Status == "dead" || ct.State.Status == "removing" || ct.State.Status == "paused":
 		return "state " + ct.State.Status
 	case !ct.State.Running && !o.IncludeStopped && !o.ReviveStopped:
 		return "stopped"
@@ -190,19 +192,51 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		rep.logf("no container named %s", o.Only)
 	}
 
-	// Pull every image once and note its new ID.
+	latest := c.pullImages(ctx, cands, rep)
+	var stale []container
+	for _, ct := range cands {
+		if id := latest[withTag(ct.ref())]; id != "" && id != ct.Image {
+			stale = append(stale, ct)
+		}
+	}
+	rep.Stale = len(stale)
+	updated := map[string]bool{} // container IDs
+	defer func() { remember(cands, latest, updated, inspected, o.Only == "") }()
+	if o.CheckOnly {
+		for _, ct := range stale {
+			rep.logf("update available: %s (%s)", ct.name(), ct.ref())
+		}
+		return rep, ctx.Err()
+	}
+
+	replaced, cancelled := c.updateStale(ctx, stale, all, o, updated, rep)
+	if o.Keep >= 0 {
+		c.pruneImages(ctx, replaced, o.Keep, rep)
+	}
+	return rep, cancelled
+}
+
+// perPullTimeout caps one registry pull so a stalled registry cannot starve
+// the rest of the containers on the host.
+var perPullTimeout = 10 * time.Minute
+
+func (c *client) pullImages(ctx context.Context, cands []container, rep *Report) map[string]string {
 	latest := map[string]string{}
 	for _, ct := range cands {
 		ref := ct.ref()
-		if _, done := latest[ref]; done {
+		key := withTag(ref)
+		if _, done := latest[key]; done {
 			continue
 		}
-		latest[ref] = ""
+		latest[key] = ""
 		if cur, err := c.inspectImage(ctx, ct.Image); err == nil && len(cur.RepoDigests) == 0 {
 			rep.logf("skip %s: image built locally (no registry digest)", ref)
 			continue
 		}
-		if err := c.pull(ctx, withTag(ref)); err != nil {
+		pctx, cancel := context.WithTimeout(ctx, perPullTimeout)
+		err := c.pull(pctx, key)
+		cancel()
+		if err != nil {
 			// 404: a local image whose name looks like a registry reference.
 			if isStatus(err, http.StatusNotFound) {
 				rep.logf("skip %s: not in a registry (%v)", ref, err)
@@ -212,31 +246,18 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			rep.logf("pull %s failed: %v", ref, err)
 			continue
 		}
-		im, err := c.inspectImage(ctx, withTag(ref))
+		im, err := c.inspectImage(ctx, key)
 		if err != nil {
 			rep.Failed++
 			rep.logf("inspect %s failed: %v", ref, err)
 			continue
 		}
-		latest[ref] = im.ID
+		latest[key] = im.ID
 	}
+	return latest
+}
 
-	var stale []container
-	for _, ct := range cands {
-		if id := latest[ct.ref()]; id != "" && id != ct.Image {
-			stale = append(stale, ct)
-		}
-	}
-	rep.Stale = len(stale)
-	updated := map[string]bool{} // container IDs
-	defer func() { remember(cands, latest, updated) }()
-	if o.CheckOnly {
-		for _, ct := range stale {
-			rep.logf("update available: %s (%s)", ct.name(), ct.ref())
-		}
-		return rep, ctx.Err()
-	}
-
+func (c *client) updateStale(ctx context.Context, stale, all []container, o Options, updated map[string]bool, rep *Report) ([][2]string, error) {
 	// The rpatch server goes last: recreating it restarts the controller,
 	// and the agent's result waits in its spool until the new one is up.
 	stale = selfLast(parentsFirst(stale))
@@ -251,7 +272,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		if cancelled = ctx.Err(); cancelled != nil {
 			break // still record what was replaced so far
 		}
-		children := dependants(ct, all)
+		children := allDependants(ct, all)
 		// A dependant that may not be recreated (opted out, auto-remove, ...)
 		// would be left on the old, removed namespace: keep the parent.
 		if blocked := blockedDependant(children, pending, o); blocked != "" {
@@ -275,26 +296,34 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 		rep.Updated++
 		updated[ct.ID] = true
 		replaced = append(replaced, [2]string{ct.ref(), ct.Image})
+		// Propagate new IDs across multi-hop chains (A <- B <- C).
+		newIDs := map[string]string{ct.ID: newID, ct.name(): newID}
 		for _, child := range children {
+			target := child.networkMode()
+			if mode := parentOf[child.ID]; mode != "" {
+				target = mode
+			}
+			if pID := newIDs[strings.TrimPrefix(target, "container:")]; pID != "" {
+				target = "container:" + pID
+			}
 			if pending[child.ID] {
-				parentOf[child.ID] = "container:" + newID
+				parentOf[child.ID] = target
 				continue
 			}
 			// A dependant that is not updated keeps its image and its state.
 			ro := o
 			ro.ReviveStopped = false
-			if _, err := c.recreate(ctx, child, ro, "container:"+newID, child.Image); err != nil {
+			childNewID, err := c.recreate(ctx, child, ro, target, child.Image)
+			if err != nil {
 				rep.Failed++
 				rep.logf("reattach %s to %s failed: %v", child.name(), ct.name(), err)
-			} else {
-				rep.logf("reattached %s to the new %s", child.name(), ct.name())
+				continue
 			}
+			newIDs[child.ID], newIDs[child.name()] = childNewID, childNewID
+			rep.logf("reattached %s to the new %s", child.name(), ct.name())
 		}
 	}
-	if o.Keep >= 0 {
-		c.pruneImages(ctx, replaced, o.Keep, rep)
-	}
-	return rep, cancelled
+	return replaced, cancelled
 }
 
 // selfLast moves the rpatch server container and the containers that join
@@ -334,12 +363,20 @@ var (
 	avail   = map[string]string{}
 )
 
-// remember stores what a run learned about the candidates it pulled.
-func remember(cands []container, latest map[string]string, updated map[string]bool) {
+// remember stores what a run learned about the candidates it pulled and, on
+// full runs, prunes removed or opted-out containers from avail.
+func remember(cands []container, latest map[string]string, updated map[string]bool, inspected map[string]container, prune bool) {
 	availMu.Lock()
 	defer availMu.Unlock()
+	if prune {
+		for name := range avail {
+			if _, ok := inspected[name]; !ok {
+				delete(avail, name)
+			}
+		}
+	}
 	for _, ct := range cands {
-		switch id := latest[ct.ref()]; {
+		switch id := latest[withTag(ct.ref())]; {
 		case id == "": // not pulled: keep what is known
 		case id != ct.Image && !updated[ct.ID]:
 			avail[ct.name()] = ct.Image
@@ -389,7 +426,7 @@ func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int
 		for ref, ids := range hist {
 			var kept []string
 			for _, id := range ids {
-				if used[id] || !validRef.MatchString(id) {
+				if used[id] || !isSafeRef(id) {
 					kept = append(kept, id)
 					continue
 				}
@@ -415,27 +452,13 @@ func (c *client) pruneImages(ctx context.Context, replaced [][2]string, keep int
 	}
 }
 
-// writeHistory replaces ImagesFile through a temporary file, so a crash
-// never leaves it half written.
+// writeHistory replaces ImagesFile atomically with fsync.
 func writeHistory(hist map[string][]string) error {
 	data, _ := json.Marshal(hist)
-	dir := filepath.Dir(ImagesFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(ImagesFile), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".replaced-images-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }() // fails once renamed
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), ImagesFile)
+	return state.WriteFileAtomic(ImagesFile, data, 0o600)
 }
 
 // recoverLeftovers handles containers an interrupted update left renamed to
@@ -454,41 +477,64 @@ func (c *client) recoverLeftovers(ctx context.Context, byName map[string]contain
 			rep.logf("leftover %s from an interrupted update: %s exists; check and remove the leftover by hand", name, orig)
 			continue
 		}
-		err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/rename?name="+url.QueryEscape(orig), nil, nil)
-		if err == nil {
-			err = c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil)
+		if o.CheckOnly {
+			rep.logf("leftover %s from an interrupted update (check only: not restored)", name)
+			continue
 		}
-		if err != nil {
+		if err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/rename?name="+url.QueryEscape(orig), nil, nil); err != nil {
 			rep.logf("leftover %s from an interrupted update could not be restored: %v", name, err)
 			continue
 		}
-		rep.logf("restored %s from an interrupted update", orig)
 		delete(byName, name)
-		ct.Name, ct.State.Running = "/"+orig, true
+		ct.Name = "/" + orig
 		byName[orig] = ct
+		if err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil); err != nil {
+			rep.logf("leftover %s renamed back to %s, but start failed: %v", name, orig, err)
+			continue
+		}
+		ct.State.Running, ct.State.Status = true, "running"
+		byName[orig] = ct
+		rep.logf("restored %s from an interrupted update", orig)
 	}
 }
 
-// dependants returns the containers that share ct's network namespace.
-func dependants(ct container, all []container) []container {
+// allDependants returns every container sharing ct's network namespace
+// directly or transitively (A <- B <- C), in parent-first order.
+func allDependants(root container, all []container) []container {
 	var out []container
-	for _, child := range all {
-		if m := child.networkMode(); m == "container:"+ct.ID || m == "container:"+ct.name() {
-			out = append(out, child)
+	seen := map[string]bool{root.ID: true}
+	queue := []container{root}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range all {
+			if seen[child.ID] {
+				continue
+			}
+			if m := child.networkMode(); m == "container:"+cur.ID || m == "container:"+cur.name() {
+				seen[child.ID] = true
+				out = append(out, child)
+				queue = append(queue, child)
+			}
 		}
 	}
 	return out
 }
 
 // blockedDependant names a dependant that is not itself being updated and
-// may not be recreated, or returns "".
+// may not be recreated, or returns "". Digest/ID-pinned images are allowed
+// because reattaching pins child.Image without pulling or upgrading it.
 func blockedDependant(children []container, pending map[string]bool, o Options) string {
 	for _, child := range children {
 		if pending[child.ID] {
 			continue
 		}
 		// Stopped containers can be recreated (they stay stopped).
-		if r := skipReason(child, Options{IncludeStopped: true, LabelEnable: o.LabelEnable, Exclude: o.Exclude}); r != "" {
+		r := skipReason(child, Options{IncludeStopped: true, LabelEnable: o.LabelEnable, Exclude: o.Exclude})
+		if r == "image pinned by ID or digest" {
+			continue
+		}
+		if r != "" {
 			return child.name() + " (" + r + ")"
 		}
 	}
@@ -540,11 +586,7 @@ func recovery() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 2*time.Minute)
 }
 
-// recreate replaces ct with a container from its image reference, keeping
-// its configuration, networks and volumes. The old container is renamed and
-// kept until the new one runs; any failure restores it. A non-empty pin
-// creates it from that image ID instead.
-func (c *client) recreate(ctx context.Context, ct container, o Options, networkMode, pin string) (string, error) {
+func (c *client) prepareCreateConfig(ctx context.Context, ct container, networkMode, pin string) map[string]any {
 	cfg := createConfig(ct, c.imageConfig(ctx, ct.Image))
 	if pin != "" {
 		labels, _ := cfg["Labels"].(map[string]any)
@@ -566,11 +608,22 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 			delete(cfg, k)
 		}
 	}
-	first, rest := endpoints(ct, mode)
+	first, _ := endpoints(ct, mode)
 	if first != "" {
 		cfg["NetworkingConfig"] = map[string]any{"EndpointsConfig": map[string]any{first: cleanEndpoint(ct.NetworkSettings.Networks[first], ct.ID)}}
 	}
 	cfg["HostConfig"] = hc
+	return cfg
+}
+
+// recreate replaces ct with a container from its image reference, keeping
+// its configuration, networks and volumes. The old container is renamed and
+// kept until the new one runs; any failure restores it. A non-empty pin
+// creates it from that image ID instead.
+func (c *client) recreate(ctx context.Context, ct container, o Options, networkMode, pin string) (string, error) {
+	cfg := c.prepareCreateConfig(ctx, ct, networkMode, pin)
+	mode, _ := cfg["HostConfig"].(map[string]any)["NetworkMode"].(string)
+	_, rest := endpoints(ct, mode)
 
 	wasRunning := ct.State.Running
 	startOld := func() error {
@@ -581,7 +634,9 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		defer cancel()
 		return c.do(bg, http.MethodPost, "/containers/"+ct.ID+"/start", nil, nil)
 	}
-	// restore renames the old container back and starts it again.
+	// restore renames the old container back and starts it again. If its
+	// parent network container was already replaced (404), recreate it pinned
+	// to its old image on the new parent networkMode.
 	restore := func() error {
 		bg, cancel := recovery()
 		defer cancel()
@@ -589,6 +644,20 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 			return fmt.Errorf("renaming the old container back failed: %w", err)
 		}
 		if err := startOld(); err != nil {
+			if networkMode != "" && isStatus(err, http.StatusNotFound) {
+				_ = c.do(bg, http.MethodDelete, "/containers/"+ct.ID+"?force=1", nil, nil)
+				oldCfg := c.prepareCreateConfig(bg, ct, networkMode, ct.Image)
+				var rebuilt struct {
+					ID string `json:"Id"`
+				}
+				if cerr := c.do(bg, http.MethodPost, "/containers/create?name="+url.QueryEscape(ct.name()), oldCfg, &rebuilt); cerr != nil {
+					return fmt.Errorf("recreating the old container on %s failed: %w", networkMode, cerr)
+				}
+				if serr := c.do(bg, http.MethodPost, "/containers/"+rebuilt.ID+"/start", nil, nil); serr != nil {
+					return fmt.Errorf("starting the restored container failed: %w", serr)
+				}
+				return nil
+			}
 			return fmt.Errorf("restarting the old container failed: %w", err)
 		}
 		return nil
@@ -600,7 +669,7 @@ func (c *client) recreate(ctx context.Context, ct container, o Options, networkM
 		}
 		if err := c.do(ctx, http.MethodPost, "/containers/"+ct.ID+"/stop"+q, nil, nil); err != nil {
 			// The stop may have happened although the request failed.
-			if rerr := startOld(); rerr != nil && !isStatus(rerr, http.StatusNotModified) {
+			if rerr := startOld(); rerr != nil {
 				return "", fmt.Errorf("stop: %w; restarting it failed: %v", err, rerr)
 			}
 			return "", fmt.Errorf("stop: %w", err)
@@ -676,13 +745,14 @@ func (c *client) verify(ctx context.Context, id string, restartsOK bool) error {
 		if !restartsOK && (ct.State.Status == "restarting" || ct.RestartCount > 0) {
 			return fmt.Errorf("new container keeps restarting (exit code %d)", ct.State.ExitCode)
 		}
+		noHealth := ct.State.Health == nil || ct.State.Health.Status == "" || ct.State.Health.Status == "none"
 		elapsed := time.Since(start)
 		switch {
-		case ct.State.Health == nil && elapsed >= minRunTime:
+		case noHealth && elapsed >= minRunTime:
 			return nil
-		case ct.State.Health != nil && ct.State.Health.Status == "healthy":
+		case !noHealth && ct.State.Health.Status == "healthy":
 			return nil
-		case ct.State.Health != nil && ct.State.Health.Status == "unhealthy":
+		case !noHealth && ct.State.Health.Status == "unhealthy":
 			return fmt.Errorf("new container is unhealthy")
 		case elapsed >= verifyTimeout:
 			return nil // still starting: keep it, Docker keeps checking
@@ -728,7 +798,7 @@ func (c *client) imageConfig(ctx context.Context, id string) map[string]any {
 func createConfig(ct container, imageCfg map[string]any) map[string]any {
 	cfg := cloneMap(ct.Config)
 	cfg["Image"] = ct.ref()
-	if h, _ := cfg["Hostname"].(string); h != "" && strings.HasPrefix(ct.ID, h) {
+	if h, _ := cfg["Hostname"].(string); len(h) == 12 && strings.HasPrefix(ct.ID, h) {
 		delete(cfg, "Hostname") // the default: the old container's short ID
 	}
 	if imageCfg == nil {
@@ -835,9 +905,11 @@ func endpoints(ct container, mode string) (string, []string) {
 
 // cleanEndpoint keeps the user settings of a network endpoint; addresses
 // and IDs the daemon assigned are dropped (static IPs live in IPAMConfig).
+// MacAddress is omitted because Docker populates its dynamic IP-derived MAC
+// there, which would cause duplicate MACs and break Docker < 25 bridge runs.
 func cleanEndpoint(ep map[string]any, oldID string) map[string]any {
 	out := map[string]any{}
-	for _, k := range []string{"IPAMConfig", "Links", "DriverOpts", "MacAddress"} {
+	for _, k := range []string{"IPAMConfig", "Links", "DriverOpts"} {
 		if v, ok := ep[k]; ok && v != nil && v != "" {
 			out[k] = v
 		}
@@ -845,7 +917,7 @@ func cleanEndpoint(ep map[string]any, oldID string) map[string]any {
 	if aliases, ok := ep["Aliases"].([]any); ok {
 		var keep []any
 		for _, a := range aliases {
-			if s, _ := a.(string); s != "" && !strings.HasPrefix(oldID, s) {
+			if s, _ := a.(string); s != "" && (len(s) != 12 || !strings.HasPrefix(oldID, s)) {
 				keep = append(keep, a)
 			}
 		}

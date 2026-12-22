@@ -15,8 +15,9 @@ B=http://localhost:8080
 
 cleanup() {
   status=$?
+  rm -f installer.sh
   if [ $status -ne 0 ]; then
-    docker compose logs --no-color server | tail -80
+    docker compose logs --no-color server 2>/dev/null | tail -80 || true
     docker compose exec -T agent tail -80 /var/log/rpatch-agent.log 2>/dev/null || true
   fi
   docker compose down -v >/dev/null 2>&1 || true
@@ -118,8 +119,7 @@ echo "ok: window"
 echo "== agent --version and --status (as an unprivileged user)"
 [ -n "$(docker compose exec -T agent /usr/local/bin/rpatch-agent --version)" ] || fail "--version printed nothing"
 st=$(docker compose exec -T -u nobody agent /usr/local/bin/rpatch-agent --status) || fail "--status: not connected: $st"
-printf '%s
-' "$st" | grep -q "Node ID: *$NODE" || fail "--status: $st"
+printf '%s\n' "$st" | grep -q "Node ID: *$NODE" || fail "--status: $st"
 echo "ok: --status"
 
 echo "== uninstall and remove the host"

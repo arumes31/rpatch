@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/arumes31/rpatch/agent/internal/containers"
@@ -35,17 +37,20 @@ import (
 // -ldflags "-X main.trustedPubKeyBuild=<base64>"; TRUSTED_PUB_KEY overrides it.
 var trustedPubKeyBuild string
 
-var TrustedPubKey = firstNonEmpty(os.Getenv("TRUSTED_PUB_KEY"), trustedPubKeyBuild)
+var TrustedPubKey = strings.TrimSpace(cmp.Or(os.Getenv("TRUSTED_PUB_KEY"), trustedPubKeyBuild))
 
 // buildUnix is the build time (Unix seconds, -X main.buildUnix=...). A
 // self-update only accepts a signed build that is newer.
 var buildUnix = "0"
 
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
+var (
+	rebootRequired   atomic.Bool
+	rebootCacheReady atomic.Bool
+)
+
+func refreshRebootRequired(pm updater.PackageManager) {
+	rebootRequired.Store(pm.RebootRequired())
+	rebootCacheReady.Store(true)
 }
 
 // Version is the agent release version, set at build time with
@@ -75,7 +80,6 @@ var (
 const (
 	MsgTypeHeartbeat = "heartbeat"
 	MsgTypeCommand   = "command"
-	MsgTypeLog       = "log"
 	MsgTypeResult    = "result"
 	MsgTypeAck       = "ack"
 	MsgTypeProgress  = "progress"
@@ -181,6 +185,7 @@ func controllerHealthy(ctx context.Context, serverURL string) error {
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("health check answered %d", resp.StatusCode)
@@ -189,14 +194,7 @@ func controllerHealthy(ctx context.Context, serverURL string) error {
 }
 
 func getTokenFile() string {
-	if runtime.GOOS == "windows" {
-		pd := os.Getenv("PROGRAMDATA")
-		if pd == "" {
-			pd = `C:\ProgramData`
-		}
-		return filepath.Join(pd, "rpatch", "tokens.json")
-	}
-	return "/etc/rpatch/tokens.json"
+	return filepath.Join(getDataDir(), "tokens.json")
 }
 
 func saveTokens(pair TokenPair) error {
@@ -245,8 +243,11 @@ func refreshTokens(ctx context.Context, serverURL, nodeID string, refreshToken s
 	}
 
 	var pair TokenPair
-	if err := json.NewDecoder(resp.Body).Decode(&pair); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&pair); err != nil {
 		return nil, err
+	}
+	if pair.AccessToken == "" || pair.RefreshToken == "" {
+		return nil, errors.New("refresh response missing tokens")
 	}
 	return &pair, nil
 }
@@ -296,14 +297,23 @@ func RunAgent(ctx context.Context) {
 	}
 	log.Printf("Agent Identity (UUID): %s", nodeID)
 
+	CommandPubKey = strings.TrimSpace(CommandPubKey)
 	if CommandPubKey == "" {
 		log.Println("WARNING: COMMAND_PUB_KEY is not set; server commands are executed without signature verification.")
+	} else if _, err := validateCommandPubKey(CommandPubKey); err != nil {
+		log.Fatalf("Invalid COMMAND_PUB_KEY: %v", err)
 	}
 
+	cleanupOldBackup()
 	_ = dockerInfoFunc() // start the first Docker probe before the first heartbeat
-	reportInterruptedJob(func() *state.State { st, _ := loadStateFunc(); return st }())
+	lastState, serr := loadStateFunc()
+	if serr != nil {
+		log.Printf("Failed to load saved job state: %v", serr)
+	}
+	reportInterruptedJob(lastState)
 	disableUnattendedUpgrades()
 	refreshAutoUpdates()
+	refreshRebootRequired(pm)
 	go runWatchdog(ctx)
 
 	serverURL := os.Getenv("SERVER_URL")
@@ -316,13 +326,19 @@ func RunAgent(ctx context.Context) {
 	containers.SelfHealthy = func(ctx context.Context) error { return controllerHealthy(ctx, serverURL) }
 
 	backoff := minBackoff
+	retried := false
 	for {
 		markAlive()
 		started := time.Now()
 		err := connectOnce(ctx, serverURL, nodeID, pm)
-		if errors.Is(err, errRetryNow) {
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errRetryNow) && !retried {
+			retried = true
 			continue
 		}
+		retried = false
 		if time.Since(started) > time.Minute {
 			backoff = minBackoff // the session ran; reconnect quickly
 		}
@@ -411,6 +427,7 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 	// A controller that vanished without closing (host reboot behind NAT)
 	// leaves writes succeeding for ~15 min; pings plus a read deadline
 	// notice it within readTimeout. The server answers pings automatically.
+	conn.SetReadLimit(1 << 20)
 	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(readTimeout)) })
 	readErr := make(chan error, 1)
@@ -421,7 +438,8 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 				readErr <- err
 				return
 			}
-			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+			conn.SetReadLimit(1 << 20)
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 			if wsMsg.Type == MsgTypeAck {
 				var ack struct {
 					JobID string `json:"job_id"`
@@ -479,12 +497,30 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 		return true, nil
 	}
 	resultsHeld := false // results wait until the rest of the output is sent
+	const (
+		progressIdleEvery  = 3 * time.Second
+		progressDrainEvery = 50 * time.Millisecond
+	)
+	progressTicker := time.NewTicker(progressIdleEvery)
+	defer progressTicker.Stop()
 	// Results stay queued until the controller acknowledges them; a result
 	// sent again after a reconnect is recorded only once. The rest of a
 	// job's output goes first, so the controller has the whole log.
+	setHeld := func(held bool) {
+		if held == resultsHeld {
+			return
+		}
+		resultsHeld = held
+		if held {
+			progressTicker.Reset(progressDrainEvery)
+		} else {
+			progressTicker.Reset(progressIdleEvery)
+		}
+	}
 	flushResults := func() error {
 		more, err := sendProgress()
-		if resultsHeld = more; err != nil || more {
+		setHeld(more)
+		if err != nil || more {
 			return err
 		}
 		for _, data := range pendingResults() {
@@ -505,8 +541,6 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
-	progressTicker := time.NewTicker(3 * time.Second)
-	defer progressTicker.Stop()
 	reconnect := time.NewTimer(sessionLifetime)
 	defer reconnect.Stop()
 	for {
@@ -541,6 +575,10 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 func newHeartbeat(nodeID string, pm updater.PackageManager) HeartbeatPayload {
 	hostname, _ := os.Hostname()
 	osVersion, kernel, bootID := hostInfo()
+	reboot := pm.RebootRequired()
+	if rebootCacheReady.Load() {
+		reboot = rebootRequired.Load()
+	}
 	return HeartbeatPayload{
 		MacAddress:   nodeID,
 		Hostname:     hostname,
@@ -549,7 +587,7 @@ func newHeartbeat(nodeID string, pm updater.PackageManager) HeartbeatPayload {
 		Kernel:       kernel,
 		BootID:       bootID,
 		AgentVersion: Version,
-		RebootNeeded: pm.RebootRequired(),
+		RebootNeeded: reboot,
 		Metrics:      collectMetrics(),
 		Time:         time.Now().Unix(),
 	}
@@ -602,7 +640,7 @@ func enroll(ctx context.Context) error {
 		return fmt.Errorf("enrollment rejected: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var pair TokenPair
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&pair); err != nil || pair.AccessToken == "" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&pair); err != nil || pair.AccessToken == "" || pair.RefreshToken == "" {
 		return fmt.Errorf("invalid enrollment response: %v", err)
 	}
 	if err := saveTokens(pair); err != nil {
@@ -624,7 +662,9 @@ type agentManifest struct {
 	Built   int64  `json:"built"` // Unix seconds; must be newer than this agent's build
 }
 
-var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResult {
+var performSecureAgentUpdateFunc = performSecureAgentUpdate
+
+func performSecureAgentUpdate(ctx context.Context) updater.UpdateResult {
 	serverURL := os.Getenv("SERVER_URL")
 	client := controllerClient(5 * time.Minute)
 
@@ -661,6 +701,9 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 	if err != nil {
 		return updater.UpdateResult{Success: false, Error: fmt.Errorf("failed to determine executable path: %v", err)}
 	}
+	if resolved, rerr := filepath.EvalSymlinks(agentPath); rerr == nil {
+		agentPath = resolved
+	}
 	// Next to the binary, so the final rename stays on one filesystem.
 	tmpFile, err := os.CreateTemp(filepath.Dir(agentPath), ".rpatch-agent-*")
 	if err != nil {
@@ -675,6 +718,10 @@ var performSecureAgentUpdateFunc = func(ctx context.Context) updater.UpdateResul
 	hasher := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, manifest.Size+1))
 	if err != nil {
+		_ = tmpFile.Close()
+		return updater.UpdateResult{Success: false, Error: err}
+	}
+	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
 		return updater.UpdateResult{Success: false, Error: err}
 	}
@@ -778,7 +825,10 @@ func verifyManifest(manifestBytes, sigBase64 []byte, currentVersion, currentBuil
 	if len(m.SHA256) != sha256.Size*2 {
 		return nil, fmt.Errorf("invalid binary hash")
 	}
-	built, _ := strconv.ParseInt(currentBuild, 10, 64)
+	built, err := strconv.ParseInt(currentBuild, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid build timestamp %q: %w", currentBuild, err)
+	}
 	if m.Version == "" || m.Version == currentVersion {
 		return nil, fmt.Errorf("version %q is already running", m.Version)
 	}

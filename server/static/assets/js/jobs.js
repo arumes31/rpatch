@@ -44,11 +44,12 @@ export async function loadJobs() {
   const tbody = document.getElementById('jobs');
   // The rows are rebuilt on every refresh: keep the keyboard on the same job.
   const focused = tbody.contains(document.activeElement) ? document.activeElement.dataset.job : null;
+  const names = new Map(S.nodes.map((n) => [n.id, n.display_name]));
   tbody.replaceChildren();
   for (const j of jobs) {
     const tr = el('tr', { tabindex: '0', style: 'cursor:pointer' },
       el('td', { class: 'muted' }, fmtTime(j.created_at)),
-      el('td', {}, (S.nodes.find((n) => n.id === j.node_id) || {}).display_name || j.hostname),
+      el('td', {}, names.get(j.node_id) || j.hostname),
       el('td', {}, ACTION[j.action] || j.action),
       el('td', { class: 'muted' }, j.trigger),
       el('td', {}, pill(j.state, JOBSTATE[j.state])),
@@ -100,8 +101,11 @@ async function openJob(id, follow) {
   document.getElementById('drawer-meta').textContent = `${j.state} · ${j.trigger} · ${fmtTime(j.created_at)}${j.finished_at ? ' · ' + duration(j.created_at, j.finished_at) : ''}${j.error ? ' · ' + j.error : ''}`;
   const out = document.getElementById('drawer-output');
   const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 20;
-  if (j.output_from > 0) out.append(j.output);
-  else out.textContent = j.output || (j.state === 'sent' ? '(waiting for output…)' : '(no output)');
+  if (j.output_from > 0) {
+    if (j.output) out.append(j.output);
+  } else {
+    out.textContent = j.output || (j.state === 'sent' ? '(waiting for output…)' : '(no output)');
+  }
   liveOffset = j.state === 'sent' ? j.output_offset : 0;
   if (follow && atEnd) out.scrollTop = out.scrollHeight;
   if (follow) return;

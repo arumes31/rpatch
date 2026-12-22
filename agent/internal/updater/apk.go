@@ -33,7 +33,7 @@ func (m *ApkManager) CheckUpdates(ctx context.Context) (UpdateResult, error) {
 }
 
 func (m *ApkManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
-	cmd := execCommandContext(ctx, "apk", "upgrade")
+	cmd := execCommandContext(ctx, "apk", "upgrade", "-U")
 
 	var out bytes.Buffer
 	w := outputTo(ctx, &out)

@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"strings"
+	"time"
 )
 
 // YumManager implements the PackageManager interface for yum (Older RHEL/CentOS).
@@ -30,55 +30,34 @@ func (m *YumManager) ApplyUpdates(ctx context.Context) (UpdateResult, error) {
 	cmd := execCommandContext(ctx, "yum", "update", "-y")
 
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	w := outputTo(ctx, &out)
+	cmd.Stdout = w
+	cmd.Stderr = w
 
 	err := cmd.Run()
 	return UpdateResult{Success: err == nil, Output: out.String(), Error: err}, err
 }
 
 func (m *YumManager) RebootRequired() bool {
-	cmd := execCommand("needs-restarting", "-r")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := execCommandContext(ctx, "needs-restarting", "-r")
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
 			return true
 		}
 	}
-
-	unameOut, err := execCommand("uname", "-r").Output()
-	if err == nil {
-		runningKernel := strings.TrimSpace(string(unameOut))
-		// Extract only the first line (most recent kernel) and compare directly
-		rpmOut, err := execCommand("rpm", "-q", "--last", "kernel").Output()
-		if err == nil {
-			lines := strings.Split(strings.TrimSpace(string(rpmOut)), "\n")
-			if len(lines) > 0 {
-				latestKernelLine := strings.Fields(lines[0])
-				if len(latestKernelLine) > 0 {
-					latestKernel := latestKernelLine[0]
-					// kernel-VERSION-ARCH -> extract VERSION-ARCH
-					parts := strings.SplitN(latestKernel, "kernel-", 2)
-					if len(parts) == 2 && parts[1] != runningKernel {
-						return true
-					}
-				}
-			}
-		}
-	}
-
-	return false
+	return rpmNewerKernel(ctx, "kernel")
 }
 
 func (m *YumManager) PreFlightCheck(ctx context.Context) error {
-	if err := checkDiskSpaceFunc("/var/lib/rpatch", 1024*1024*1024); err != nil {
+	if err := checkCacheAndBoot("/var/cache/yum", 1024*1024*1024); err != nil {
 		return err
 	}
-	if _, err := statFunc("/var/run/yum.pid"); err == nil {
+	if pidFileActive("/var/run/yum.pid") {
 		return fmt.Errorf("yum is currently locked or in use")
 	}
-
-	cmd := execCommandContext(ctx, "pgrep", "-x", "yum")
-	if err := cmd.Run(); err == nil {
+	if err := execCommandContext(ctx, "pgrep", "-x", "yum").Run(); err == nil {
 		return fmt.Errorf("yum is currently locked or in use")
 	}
 	return nil

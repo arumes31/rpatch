@@ -150,7 +150,7 @@ func GenerateTokenPair(macAddr string) (*TokenPair, error) {
 	}, nil
 }
 
-func ValidateToken(tokenStr string) (*jwt.MapClaims, error) {
+func validateToken(tokenStr string) (*jwt.MapClaims, error) {
 	token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
@@ -172,7 +172,7 @@ func ValidateToken(tokenStr string) (*jwt.MapClaims, error) {
 // ValidateAccessToken validates an agent access token: signature, expiry,
 // audience and token type.
 func ValidateAccessToken(tokenStr string) (*jwt.MapClaims, error) {
-	claims, err := ValidateToken(tokenStr)
+	claims, err := validateToken(tokenStr)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +185,7 @@ func ValidateAccessToken(tokenStr string) (*jwt.MapClaims, error) {
 // ValidateRefreshToken validates an agent refresh token: signature, expiry,
 // audience and token type.
 func ValidateRefreshToken(tokenStr string) (*jwt.MapClaims, error) {
-	claims, err := ValidateToken(tokenStr)
+	claims, err := validateToken(tokenStr)
 	if err != nil {
 		return nil, err
 	}
@@ -246,8 +246,12 @@ var (
 // RevokeAdminSession makes a session token invalid before it expires (logout).
 // shortcut: revocations live in memory and are lost on a server restart; persist them if copied cookies must stay dead across restarts.
 func RevokeAdminSession(tokenStr string) {
-	claims, err := ValidateToken(tokenStr)
-	if err != nil {
+	claims, err := validateToken(tokenStr)
+	if err != nil || (*claims)["typ"] != TokenTypeAdmin {
+		return
+	}
+	aud, err := claims.GetAudience()
+	if err != nil || len(aud) != 1 || aud[0] != AdminAudience {
 		return
 	}
 	jti, _ := (*claims)["jti"].(string)
@@ -291,7 +295,7 @@ func NewAdminSession(adminToken string) (string, error) {
 // ValidAdminSession reports whether tokenStr is an unexpired, unrevoked admin
 // session signed in with adminToken.
 func ValidAdminSession(tokenStr, adminToken string) bool {
-	claims, err := ValidateToken(tokenStr)
+	claims, err := validateToken(tokenStr)
 	if err != nil || (*claims)["typ"] != TokenTypeAdmin {
 		return false
 	}

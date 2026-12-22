@@ -5,28 +5,43 @@ package updater
 import (
 	"fmt"
 	"path/filepath"
+
+	"golang.org/x/sys/windows"
 )
+
+func diskSpaceEx(path string) (free, total uint64, err error) {
+	volume := filepath.VolumeName(path)
+	if volume == "" {
+		volume = `C:\`
+	} else if volume[len(volume)-1] != '\\' {
+		volume += `\`
+	}
+	ptr, err := windows.UTF16PtrFromString(volume)
+	if err != nil {
+		return 0, 0, err
+	}
+	var freeAvail, totalBytes, totalFree uint64
+	if err := windows.GetDiskFreeSpaceEx(ptr, &freeAvail, &totalBytes, &totalFree); err != nil {
+		return 0, 0, err
+	}
+	return freeAvail, totalBytes, nil
+}
 
 // CheckDiskSpace ensures there is at least minBytes available on the root drive of the path.
 func CheckDiskSpace(path string, minBytes uint64) error {
-	volume := filepath.VolumeName(path)
-	if volume == "" {
-		volume = "C:"
+	available, _, err := diskSpaceEx(path)
+	if err != nil {
+		return fmt.Errorf("failed to check disk space on %s: %w", path, err)
 	}
-	script := fmt.Sprintf(`
-$disk = Get-WmiObject Win32_LogicalDisk -Filter "DeviceID='%s'"
-if ($disk.FreeSpace -lt %d) { exit 1 }
-`, volume, minBytes)
-	cmd := execCommand("powershell", "-NoProfile", "-Command", script)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("insufficient disk space on %s", volume)
+	if available < minBytes {
+		return fmt.Errorf("insufficient disk space: required %d bytes, available %d bytes", minBytes, available)
 	}
 	return nil
 }
 
-// DiskUsage is not reported on Windows.
+// DiskUsage returns free and total bytes for the volume holding path.
 func DiskUsage(path string) (free, total uint64, err error) {
-	return 0, 0, fmt.Errorf("disk usage is not reported on windows")
+	return diskSpaceEx(path)
 }
 
 // DeviceID is not reported on Windows.

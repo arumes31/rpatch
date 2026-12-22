@@ -70,6 +70,19 @@ func TestHandleSetup(t *testing.T) {
 			expectedStatus: http.StatusOK,
 		},
 		{
+			name:           "Trailing slash trimmed and uppercase scheme normalized",
+			query:          "group=test",
+			env:            map[string]string{"BASE_URL": "HTTPS://rpatch.example.com/"},
+			expectedInBody: []string{"SERVER_URL='https://rpatch.example.com'"},
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:           "BASE_URL with shell metacharacters rejected",
+			query:          "group=test",
+			env:            map[string]string{"BASE_URL": "https://rpatch.example.com/a;id"},
+			expectedStatus: http.StatusInternalServerError,
+		},
+		{
 			name:           "Remote HTTP BASE_URL rejected",
 			query:          "group=test",
 			env:            map[string]string{"BASE_URL": "http://rpatch.example.com"},

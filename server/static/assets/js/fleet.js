@@ -9,29 +9,34 @@ export async function runAction(node, action, btn) {
     const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) });
     if (res.ok) toast(`${ACTION[action]} started on ${nameOf(node)}`);
     else toast(`${nameOf(node)}: ${await errorText(res)}`);
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast(`${nameOf(node)}: connection lost`);
   } finally {
+    if (btn) btn.disabled = false;
     refresh();
   }
 }
 
 function rebootButton(node, busy) {
-  return iconButton('reboot', `Reboot ${node.hostname}`, async (e) => {
-    const b = e.currentTarget;
-    if (await confirmDialog({ title: `Reboot ${nameOf(node)}?`, text: 'The host restarts now; its services are briefly unavailable.', confirm: 'Reboot', danger: true })) runAction(node, 'reboot', b);
+  const b = iconButton('reboot', `Reboot ${node.hostname}`, async (e) => {
+    const btn = e.currentTarget;
+    if (await confirmDialog({ title: `Reboot ${nameOf(node)}?`, text: 'The host restarts now; its services are briefly unavailable.', confirm: 'Reboot', danger: true })) runAction(node, 'reboot', btn);
   }, busy || !node.online);
+  b.dataset.focus = 'reboot-' + node.id;
+  return b;
 }
 
 // uninstallButton removes a host: an online agent uninstalls itself first
 // (self_destruct, then its result is awaited); an offline host is only
 // removed from rpatch and its agent stays installed.
 function uninstallButton(node, busy) {
-  return iconButton('remove', `Uninstall or remove ${nameOf(node)}`, async (e) => {
-    const b = e.currentTarget;
+  const b = iconButton('remove', `Uninstall or remove ${nameOf(node)}`, async (e) => {
+    const btn = e.currentTarget;
     const ok = node.online
       ? await confirmDialog({ title: `Uninstall the agent on ${nameOf(node)}?`, text: 'The agent confirms that it can uninstall itself and then removes itself; on that confirmation the host is removed from rpatch. If the removal fails after the confirmation, the agent stays installed on the host (uninstall it there by hand). Its job history stays.', confirm: 'Uninstall', danger: true })
       : await confirmDialog({ title: `Remove ${nameOf(node)} from rpatch?`, text: 'The host is offline, so the agent stays installed on it: uninstall it there by hand, or it cannot connect again until it is enrolled anew. Its job history stays.', confirm: 'Remove from rpatch only', danger: true });
     if (!ok) return;
-    b.disabled = true;
+    btn.disabled = true;
     try {
       if (node.online) {
         const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/action`, { method: 'POST', body: JSON.stringify({ action: 'self_destruct' }) });
@@ -42,10 +47,15 @@ function uninstallButton(node, busy) {
       }
       const del = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' });
       toast(del.ok ? `Removed ${nameOf(node)}` : `${nameOf(node)}: ${(await del.text()).trim()}`);
+    } catch (err) {
+      if (err.message !== 'unauthorized') toast(`${nameOf(node)}: connection lost`);
     } finally {
+      btn.disabled = false;
       refresh();
     }
   }, busy);
+  b.dataset.focus = 'remove-' + node.id;
+  return b;
 }
 
 // waitForJob polls a job until it finished, or gives up after two minutes.
@@ -72,18 +82,27 @@ async function waitForJob(id) {
 // One host's policy writes run in order, so an earlier, slower write cannot
 // land after a later one.
 const policyWrites = new Map(); // host ID -> its last write
-export function savePolicy(node, body) {
-  const p = (policyWrites.get(node.id) || Promise.resolve()).catch(() => {}).then(() => writePolicy(node, body));
+export function savePolicy(node, body, quiet = false) {
+  const p = (policyWrites.get(node.id) || Promise.resolve()).catch(() => {}).then(() => writePolicy(node, body, quiet));
   policyWrites.set(node.id, p);
+  p.finally(() => { if (policyWrites.get(node.id) === p) policyWrites.delete(node.id); });
   return p;
 }
 
-async function writePolicy(node, body) {
-  const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
-  const what = body.display_name !== undefined ? 'name' : body.schedule_id !== undefined ? 'schedule' : 'policy';
-  toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
-  refresh();
-  return res.ok;
+async function writePolicy(node, body, quiet) {
+  try {
+    const res = await api(`/api/v1/nodes/${encodeURIComponent(node.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) });
+    if (!quiet) {
+      const what = body.display_name !== undefined ? 'name' : body.schedule_id !== undefined ? 'schedule' : 'policy';
+      toast(res.ok ? `Saved ${what} for ${body.display_name || nameOf(node)}` : `Saving failed: ${(await res.text()).trim()}`);
+      refresh();
+    }
+    return res.ok;
+  } catch (err) {
+    if (!quiet && err.message !== 'unauthorized') toast('Saving failed: connection lost');
+    if (err.message === 'unauthorized') throw err;
+    return false;
+  }
 }
 
 function gib(b) { return (b / 2 ** 30).toFixed(b < 10 * 2 ** 30 ? 1 : 0) + ' GiB'; }
@@ -124,21 +143,27 @@ function resources(n) {
 const openPackages = new Set();
 const packageScroll = new Map();
 // updatesCell shows the pending count; with a package list from the last
-// check it expands to name, versions and a security flag.
+// check it expands to name, versions and a security flag (built lazily when opened).
 function updatesCell(n, pending) {
   const list = Array.isArray(n.pending_packages) ? n.pending_packages.filter((p) => p && typeof p.name === 'string') : [];
   if (!list.length) return pending;
   const sec = list.filter((p) => p.security === true).length;
   const summary = el('summary', { 'aria-label': `${list.length} updates for ${nameOf(n)}${sec ? ', ' + sec + ' security' : ''}` }, pending);
   if (sec) summary.append(' ', pill(sec + ' security', 's-bad'));
-  const d = el('details', { class: 'pkgs' }, summary, el('ul', {}, ...list.map((p) => el('li', { class: p.security === true ? 'sec' : '' },
-    el('b', {}, String(p.name)), p.security === true ? el('span', { class: 'sec-tag' }, ' security') : '', ' ', el('span', { class: 'muted' }, `${p.from ? String(p.from) + ' → ' : ''}${String(p.to || '')}`)))));
+  const d = el('details', { class: 'pkgs' }, summary);
+  const fill = () => {
+    if (d.querySelector('ul')) return;
+    const ul = el('ul', {}, ...list.map((p) => el('li', { class: p.security === true ? 'sec' : '' },
+      el('b', {}, String(p.name)), p.security === true ? el('span', { class: 'sec-tag' }, ' security') : '', ' ', el('span', { class: 'muted' }, `${p.from ? String(p.from) + ' → ' : ''}${String(p.to || '')}`))));
+    ul.addEventListener('scroll', () => packageScroll.set(n.id, ul.scrollTop));
+    d.append(ul);
+    requestAnimationFrame(() => { ul.scrollTop = packageScroll.get(n.id) || 0; });
+  };
   d.open = openPackages.has(n.id);
-  d.addEventListener('toggle', () => { if (d.open) openPackages.add(n.id); else openPackages.delete(n.id); });
-  // Keep the scroll position of an open list across the periodic re-render.
-  const ul = d.querySelector('ul');
-  requestAnimationFrame(() => { ul.scrollTop = packageScroll.get(n.id) || 0; });
-  ul.addEventListener('scroll', () => packageScroll.set(n.id, ul.scrollTop));
+  if (d.open) fill();
+  d.addEventListener('toggle', () => {
+    if (d.open) { openPackages.add(n.id); fill(); } else { openPackages.delete(n.id); }
+  });
   return d;
 }
 
@@ -189,7 +214,8 @@ let page = 0;
 const saveView = () => { try { localStorage.setItem('rpatch-hosts', JSON.stringify(view)); } catch { /* storage disabled: not kept */ } };
 const SORTS = {
   host: (n) => nameOf(n), status: (n) => n.status, updates: (n) => n.pending_updates, kernel: (n) => n.kernel || '',
-  seen: (n) => n.last_heartbeat || '', patch: (n) => n.last_patch_at || '',
+  seen: (n) => n.last_heartbeat ? Date.parse(n.last_heartbeat) : 0,
+  patch: (n) => n.last_patch_at ? Date.parse(n.last_patch_at) : 0,
 };
 // filteredNodes applies the search and the sort order to the loaded hosts.
 function filteredNodes() {
@@ -205,14 +231,21 @@ function filteredNodes() {
   return list;
 }
 
-// policyBusy: a bulk policy batch runs; a second one could land in any order.
-let policyBusy = false;
+// policyBusy/bulkBusy: avoid overlapping bulk batches.
+let policyBusy = false, bulkBusy = false;
 function updateBulk(shown) {
-  for (const id of [...selected]) if (!S.nodes.some((n) => n.id === id)) selected.delete(id);
-  const hidden = [...selected].filter((id) => !shown.some((n) => n.id === id)).length;
+  const liveIDs = new Set(S.nodes.map((n) => n.id));
+  const shownIDs = new Set(shown.map((n) => n.id));
+  for (const id of [...selected]) if (!liveIDs.has(id)) selected.delete(id);
+  for (const id of [...openPackages]) if (!liveIDs.has(id)) openPackages.delete(id);
+  for (const id of [...packageScroll.keys()]) if (!liveIDs.has(id)) packageScroll.delete(id);
+  let hidden = 0;
+  for (const id of selected) if (!shownIDs.has(id)) hidden++;
   document.getElementById('bulk-count').textContent = selected.size
     ? `${selected.size} host${selected.size === 1 ? '' : 's'} selected${hidden ? ` (${hidden} not matching the search)` : ''}` : 'No hosts selected';
-  for (const b of document.querySelectorAll('[data-bulk], [data-policy], #bulk-schedule')) b.disabled = !selected.size || (policyBusy && !b.dataset.bulk);
+  for (const b of document.querySelectorAll('[data-bulk], [data-policy], #bulk-schedule')) {
+    b.disabled = !selected.size || (b.dataset.bulk ? bulkBusy : policyBusy);
+  }
   const all = document.getElementById('select-all');
   const picked = shown.filter((n) => selected.has(n.id)).length;
   all.checked = shown.length > 0 && picked === shown.length;
@@ -244,24 +277,29 @@ export function renderNodes() {
   for (const n of rows) {
     const busy = !!n.job_id;
     const pending = n.pending_updates < 0 ? '–' : String(n.pending_updates);
-    const pick = el('input', { type: 'checkbox', 'aria-label': `Select ${nameOf(n)}` });
+    const pick = el('input', { type: 'checkbox', 'aria-label': `Select ${nameOf(n)}`, 'data-focus': `pick-${n.id}` });
     pick.checked = selected.has(n.id);
     pick.addEventListener('change', () => { if (pick.checked) selected.add(n.id); else selected.delete(n.id); updateBulk(shown); });
-    const auto = el('input', { type: 'checkbox', 'aria-label': `Auto-reboot ${n.hostname}` });
+    const auto = el('input', { type: 'checkbox', 'aria-label': `Auto-reboot ${n.hostname}`, 'data-focus': `auto-${n.id}` });
     auto.checked = n.auto_reboot;
 
-    const excl = el('input', { type: 'checkbox', 'aria-label': `Skip ${n.hostname} in patch windows` });
+    const excl = el('input', { type: 'checkbox', 'aria-label': `Skip ${n.hostname} in patch windows`, 'data-focus': `excl-${n.id}` });
     excl.checked = n.excluded;
 
     // Send only the changed field, so one save cannot undo another.
     auto.addEventListener('change', () => savePolicy(n, { auto_reboot: auto.checked }));
     excl.addEventListener('change', () => savePolicy(n, { excluded: excl.checked }));
-    const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}` },
+    const sched = el('select', { 'aria-label': `Patch schedule of ${n.hostname}`, 'data-focus': `sched-${n.id}` },
       ...hostSchedules().map((s) => el('option', { value: String(s.id) }, s.name)));
     sched.value = String(n.schedule_id);
     sched.addEventListener('change', () => { sched.dataset.changed = '1'; savePolicy(n, { schedule_id: parseInt(sched.value, 10) }); });
 
+    const checkBtn = iconButton('check', `Check ${n.hostname} for updates`, (e) => runAction(n, 'check_updates', e.currentTarget), busy || !n.online);
+    checkBtn.dataset.focus = `check-${n.id}`;
+    const patchBtn = iconButton('patch', `Patch ${n.hostname} now`, (e) => runAction(n, 'apply_updates', e.currentTarget), busy || !n.online);
+    patchBtn.dataset.focus = `patch-${n.id}`;
     const logs = iconButton('logs', `Job history of ${nameOf(n)}`, () => showHostJobs(n));
+    logs.dataset.focus = `logs-${n.id}`;
     tbody.append(el('tr', {},
       el('td', {}, pick),
       nameCell(n),
@@ -276,8 +314,8 @@ export function renderNodes() {
         el('label', { class: 'check' }, auto, 'auto-reboot'),
         el('label', { class: 'check', title: 'Patch windows skip this host; manual Check, Patch and Reboot still work' }, excl, 'skip in windows'))),
       el('td', {}, el('div', { class: 'actions' },
-        iconButton('check', `Check ${n.hostname} for updates`, (e) => runAction(n, 'check_updates', e.currentTarget), busy || !n.online),
-        iconButton('patch', `Patch ${n.hostname} now`, (e) => runAction(n, 'apply_updates', e.currentTarget), busy || !n.online),
+        checkBtn,
+        patchBtn,
         rebootButton(n, busy),
         logs,
         uninstallButton(n, busy))),
@@ -392,14 +430,12 @@ export function tickCountdown() {
   document.getElementById('t-window').textContent = `${Math.floor(s / 3600)}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
 }
 
-export async function refreshRollout() {
-  const res = await api('/api/v1/agents/update');
-  if (!res.ok) return;
-  const r = await res.json();
+export function renderRollout() {
+  const r = S.rollout || {};
   const btn = document.getElementById('update-agents');
-  btn.disabled = r.running || !S.stats.outdated_agents;
+  btn.disabled = !!r.running || !S.stats.outdated_agents;
   btn.textContent = S.stats.outdated_agents ? `Update agents (${S.stats.outdated_agents})` : 'Agents up to date';
-  document.getElementById('rollout-state').textContent = r.running ? `Updating ${r.current || '…'} (${r.updated.length} done)`
+  document.getElementById('rollout-state').textContent = r.running ? `Updating ${r.current || '…'} (${(r.updated || []).length} done)`
     : r.failed ? `Agent update stopped: ${r.failed}` : '';
 }
 
@@ -428,10 +464,17 @@ document.getElementById('pause-window').addEventListener('click', async (e) => {
   }
 });
 document.getElementById('update-agents').addEventListener('click', async (e) => {
-  e.currentTarget.disabled = true;
-  const res = await api('/api/v1/agents/update', { method: 'POST' });
-  toast(res.ok ? 'Agent update started (one host at a time)' : (await res.text()).trim());
-  refresh();
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await api('/api/v1/agents/update', { method: 'POST' });
+    toast(res.ok ? 'Agent update started (one host at a time)' : (await res.text()).trim());
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Cannot reach the server');
+  } finally {
+    btn.disabled = false;
+    refresh();
+  }
 });
 // "Select all" selects every host that matches the search, on all pages.
 document.getElementById('select-all').addEventListener('change', (e) => {
@@ -454,6 +497,24 @@ pageSize.addEventListener('change', () => { view.size = parseInt(pageSize.value,
 document.getElementById('page-prev').addEventListener('click', () => { page--; renderNodes(); });
 document.getElementById('page-next').addEventListener('click', () => { page++; renderNodes(); });
 
+// runPool runs fn over items with at most limit promises in flight.
+async function runPool(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try {
+        results[i] = { status: 'fulfilled', value: await fn(items[i]) };
+      } catch (reason) {
+        results[i] = { status: 'rejected', reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 // bulkPolicy sends the one changed field to every selected host.
 async function bulkPolicy(body, what) {
   if (policyBusy) return;
@@ -461,8 +522,8 @@ async function bulkPolicy(body, what) {
   for (const b of document.querySelectorAll('[data-policy], #bulk-schedule')) b.disabled = true;
   try {
     const targets = S.nodes.filter((n) => selected.has(n.id));
-    const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/policy`, { method: 'PUT', body: JSON.stringify(body) })));
-    const ok = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+    const results = await runPool(targets, 10, (n) => savePolicy(n, body, true));
+    const ok = results.filter((r) => r.status === 'fulfilled' && r.value).length;
     toast(`${what}: saved for ${ok} of ${targets.length} host${targets.length === 1 ? '' : 's'}${ok < targets.length ? `, ${targets.length - ok} failed` : ''}`);
   } finally {
     policyBusy = false;
@@ -484,16 +545,23 @@ document.getElementById('bulk-schedule').addEventListener('change', async (e) =>
 });
 for (const b of document.querySelectorAll('[data-bulk]')) {
   b.addEventListener('click', async () => {
+    if (bulkBusy) return;
     const action = b.dataset.bulk;
     const targets = S.nodes.filter((n) => selected.has(n.id));
     const hosts = `${targets.length} host${targets.length === 1 ? '' : 's'}`;
     if (action === 'apply_updates' && !await confirmDialog({ title: `Patch ${hosts}?`, text: 'All selected hosts are patched now, at the same time. Hosts with auto-reboot may restart.', confirm: 'Patch now', danger: true })) return;
     if (action === 'reboot' && !await confirmDialog({ title: `Reboot ${hosts}?`, text: 'All selected hosts restart now, at the same time.', confirm: 'Reboot', danger: true })) return;
-    const results = await Promise.allSettled(targets.map((n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) })));
-    const started = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
-    const unknown = results.filter((r) => r.status === 'rejected').length;
-    toast(`${ACTION[action]} started on ${started} of ${targets.length} host${targets.length === 1 ? '' : 's'}${unknown ? ` (${unknown} unreachable, state unknown)` : started < targets.length ? ' (others offline or busy)' : ''}`);
-    refresh();
+    bulkBusy = true;
+    for (const elBtn of document.querySelectorAll('[data-bulk]')) elBtn.disabled = true;
+    try {
+      const results = await runPool(targets, 10, (n) => api(`/api/v1/nodes/${encodeURIComponent(n.id)}/action`, { method: 'POST', body: JSON.stringify({ action }) }));
+      const started = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
+      const unknown = results.filter((r) => r.status === 'rejected').length;
+      toast(`${ACTION[action]} started on ${started} of ${targets.length} host${targets.length === 1 ? '' : 's'}${unknown ? ` (${unknown} unreachable, state unknown)` : started < targets.length ? ' (others offline or busy)' : ''}`);
+    } finally {
+      bulkBusy = false;
+      refresh();
+    }
   });
 }
 document.getElementById('run-window').addEventListener('click', async (e) => {
@@ -502,9 +570,14 @@ document.getElementById('run-window').addEventListener('click', async (e) => {
   const id = pick.value;
   if (!await confirmDialog({ title: 'Run the patch window now?', text: `Hosts of ${id ? '"' + pick.selectedOptions[0].textContent + '"' : 'all schedules'} are patched one after the other and may reboot.`, confirm: 'Run window' })) return;
   btn.disabled = true;
-  const res = await api('/api/v1/window/run' + (id ? `?schedule=${encodeURIComponent(id)}` : ''), { method: 'POST' });
-  if (res.ok) toast((await res.json()).queued ? 'Patch window queued: it runs after the current one' : 'Patch window started');
-  else toast((await res.text()).trim());
-  btn.disabled = false;
-  refresh();
+  try {
+    const res = await api('/api/v1/window/run' + (id ? `?schedule=${encodeURIComponent(id)}` : ''), { method: 'POST' });
+    if (res.ok) toast((await res.json()).queued ? 'Patch window queued: it runs after the current one' : 'Patch window started');
+    else toast((await res.text()).trim());
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast('Cannot reach the server');
+  } finally {
+    btn.disabled = false;
+    refresh();
+  }
 });

@@ -24,20 +24,19 @@ func HandleContainerExclusion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAuditDetail(r, map[bool]string{true: "excluded ", false: "included "}[*req.Excluded]+name) // name matches ValidContainerName
-	// An agent that does not list the container may ignore exclude=.
-	if *req.Excluded {
-		switch n, err := getNode(r.PathValue("id")); {
-		case errors.Is(err, sql.ErrNoRows):
-			http.NotFound(w, r)
-			return
-		case err != nil:
-			log.Printf("Reading node failed: %v", err)
-			http.Error(w, "Failed to save", http.StatusInternalServerError)
-			return
-		case !n.HasContainer(name):
-			http.Error(w, patching.ErrUnknownContainer.Error(), http.StatusConflict)
-			return
-		}
+	// Verify the node exists for both exclude and include; excluding also
+	// requires the agent to list the container (older agents ignore exclude=).
+	switch n, err := getNode(r.PathValue("id")); {
+	case errors.Is(err, sql.ErrNoRows):
+		http.NotFound(w, r)
+		return
+	case err != nil:
+		log.Printf("Reading node failed: %v", err)
+		http.Error(w, "Failed to save", http.StatusInternalServerError)
+		return
+	case *req.Excluded && !n.HasContainer(name):
+		http.Error(w, patching.ErrUnknownContainer.Error(), http.StatusConflict)
+		return
 	}
 	err := setContainerExcluded(r.PathValue("id"), name, *req.Excluded)
 	switch {

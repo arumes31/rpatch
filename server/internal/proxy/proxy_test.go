@@ -18,6 +18,7 @@ func TestScheme(t *testing.T) {
 		{name: "untrusted forwarded header", trusted: "192.0.2.1", remote: "192.0.2.2:1234", proto: "https", want: "http"},
 		{name: "trusted forwarded header", trusted: "192.0.2.1", remote: "192.0.2.1:1234", proto: "HTTPS", want: "https"},
 		{name: "trusted forwarded http over TLS", trusted: "192.0.2.1", remote: "192.0.2.1:1234", proto: "http", tls: true, want: "http"},
+		{name: "trusted forwarded comma list", trusted: "192.0.2.1", remote: "192.0.2.1:1234", proto: "http, https", want: "https"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TRUSTED_PROXY", tc.trusted)
@@ -32,6 +33,20 @@ func TestScheme(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("multi-header X-Forwarded-Proto uses rightmost", func(t *testing.T) {
+		t.Setenv("TRUSTED_PROXY", "192.0.2.1")
+		req := httptest.NewRequest(http.MethodGet, "http://controller.example/", nil)
+		req.RemoteAddr = "192.0.2.1:1234"
+		req.Header.Add("X-Forwarded-Proto", "http")
+		req.Header.Add("X-Forwarded-Proto", "https")
+		if got := Scheme(req); got != "https" {
+			t.Fatalf("Scheme()=%q want https", got)
+		}
+		if got := LastForwarded(req.Header.Values("X-Forwarded-Proto")); got != "https" {
+			t.Fatalf("LastForwarded()=%q want https", got)
+		}
+	})
 }
 
 func TestIsTrustedListAndCIDR(t *testing.T) {

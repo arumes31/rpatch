@@ -689,3 +689,45 @@ func TestSocketPath(t *testing.T) {
 		t.Fatalf("tcp DOCKER_HOST must be ignored: %s", got)
 	}
 }
+
+func TestIsSafeRefAndCleanEndpoint(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"nginx:latest":    true,
+		"ghcr.io/a/b:1.2": true,
+		"a/../b:latest":   false,
+		"a/./b:latest":    false,
+		"a//b:latest":     false,
+		"":                false,
+	} {
+		if got := isSafeRef(ref); got != want {
+			t.Errorf("isSafeRef(%q)=%v want %v", ref, got, want)
+		}
+	}
+	ep := cleanEndpoint(map[string]any{
+		"MacAddress": "02:42:ac:11:00:02",
+		"Aliases":    []any{"0123456789ab", "db"},
+	}, "0123456789abcdef0123456789abcdef")
+	if _, ok := ep["MacAddress"]; ok {
+		t.Fatalf("MacAddress should be stripped: %+v", ep)
+	}
+	if al, _ := ep["Aliases"].([]any); len(al) != 1 || al[0] != "db" {
+		t.Fatalf("unexpected aliases: %+v", ep)
+	}
+}
+
+func TestRunSkipsPausedAndCheckOnlySkipsRecovery(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:new"
+	ct := f.addContainer(hexID('p'), "paused-web", "nginx:1", true, map[string]any{}, map[string]any{}, nil)
+	ct.State.Status = "paused"
+	leftover := f.addContainer(hexID('l'), "app"+oldSuffix, "nginx:1", false, map[string]any{}, map[string]any{}, nil)
+	c := testClient(t, f)
+	rep, err := run(context.Background(), c, Options{CheckOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Updated != 0 || f.byName("paused-web") == nil || f.byName(leftover.name()) == nil {
+		t.Fatalf("paused container or CheckOnly leftover mutated: %s %+v", rep, f.containers)
+	}
+}

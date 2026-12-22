@@ -24,18 +24,19 @@ func AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, "Unauthorized - Server Configuration Error", http.StatusUnauthorized)
 				return
 			}
-			// After too many wrong tokens every Bearer request of that IP is
-			// refused, a right token included: guessing learns nothing.
+			// Reserve a failure slot atomically so concurrent wrong-token
+			// bursts cannot exceed the limit; a valid token refunds it.
 			ip := clientIP(r)
-			if badTokenLimiter.full(ip) {
+			if !badTokenLimiter.allow(ip) {
 				tooManyRequests(w)
 				return
 			}
 			if !validAdminToken(strings.TrimPrefix(authHeader, "Bearer ")) {
-				badTokenLimiter.allow(ip)
+				recordAudit(r, "api", "sign-in failed", "", "")
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
+			badTokenLimiter.refund(ip)
 			// Scripts are limited per client IP; the UI (session cookie) is not.
 			apiLimiter.Middleware(audit("api", next))(w, r)
 			return
@@ -127,12 +128,13 @@ func (rl *RateLimiter) allow(ip string) bool {
 	return true
 }
 
-// full reports whether ip used up its limit, without counting a request.
-func (rl *RateLimiter) full(ip string) bool {
+// refund gives back one reserved slot within the active window.
+func (rl *RateLimiter) refund(ip string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	w, ok := rl.clients[ip]
-	return ok && time.Since(w.start) < rl.window && w.count >= rl.limit
+	if w, ok := rl.clients[ip]; ok && time.Since(w.start) < rl.window && w.count > 0 {
+		w.count--
+	}
 }
 
 func tooManyRequests(w http.ResponseWriter) {
@@ -156,8 +158,7 @@ func (rl *RateLimiter) Middleware(next http.HandlerFunc) http.HandlerFunc {
 // appended itself, is used there; earlier entries are client-supplied.
 func clientIP(r *http.Request) string {
 	if proxy.IsTrusted(r.RemoteAddr) {
-		xff := r.Header.Get("X-Forwarded-For")
-		if last := strings.TrimSpace(xff[strings.LastIndex(xff, ",")+1:]); last != "" {
+		if last := proxy.LastForwarded(r.Header.Values("X-Forwarded-For")); last != "" {
 			return last
 		}
 	}
@@ -168,12 +169,16 @@ func clientIP(r *http.Request) string {
 	return ip
 }
 
+var gzipPool = sync.Pool{
+	New: func() any { return gzip.NewWriter(nil) },
+}
+
 // Gzip compresses responses for clients that accept gzip. The WebSocket
-// upgrade and the agent downloads are passed through unchanged, as are
-// responses that already have a Content-Encoding.
+// upgrade, agent downloads, and already-compressed assets pass through.
 func Gzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/ws" || strings.HasPrefix(r.URL.Path, "/download/") {
+		p := r.URL.Path
+		if p == "/ws" || strings.HasPrefix(p, "/download/") || strings.HasSuffix(p, ".png") || strings.HasSuffix(p, ".woff2") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -186,6 +191,7 @@ func Gzip(next http.Handler) http.Handler {
 		defer func() {
 			if gw.gz != nil {
 				_ = gw.gz.Close()
+				gzipPool.Put(gw.gz)
 			}
 		}()
 		next.ServeHTTP(gw, r)
@@ -222,8 +228,10 @@ func (g *gzipWriter) WriteHeader(code int) {
 	}
 	g.started = true
 	h := g.Header()
-	// No body (204, 304) or a byte range of the uncompressed content (206).
-	if h.Get("Content-Encoding") == "" && code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusPartialContent {
+	ct := h.Get("Content-Type")
+	// No body (204, 304), byte range (206), or already-compressed media.
+	if h.Get("Content-Encoding") == "" && code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusPartialContent &&
+		!strings.HasPrefix(ct, "image/") && !strings.HasPrefix(ct, "font/") {
 		h.Del("Content-Length")
 		h.Set("Content-Encoding", "gzip")
 		// Other bytes than the identity response: a strong ETag would claim
@@ -231,7 +239,9 @@ func (g *gzipWriter) WriteHeader(code int) {
 		if e := h.Get("ETag"); strings.HasPrefix(e, `"`) {
 			h.Set("ETag", "W/"+e)
 		}
-		g.gz = gzip.NewWriter(g.ResponseWriter)
+		gz, _ := gzipPool.Get().(*gzip.Writer)
+		gz.Reset(g.ResponseWriter)
+		g.gz = gz
 	}
 	g.ResponseWriter.WriteHeader(code)
 }

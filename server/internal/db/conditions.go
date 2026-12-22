@@ -40,7 +40,7 @@ func SaveCondition(c Condition) error {
 	}
 	_, err := DB.Exec(`INSERT INTO node_conditions (node_id, event, name, first_seen, notified_at) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (node_id, event) DO UPDATE SET name = EXCLUDED.name, notified_at = EXCLUDED.notified_at`,
-		c.NodeID, c.Event, clip(c.Name, 255), c.FirstSeen, c.NotifiedAt)
+		c.NodeID, c.Event, Clip(c.Name, 255), c.FirstSeen, c.NotifiedAt)
 	return err
 }
 

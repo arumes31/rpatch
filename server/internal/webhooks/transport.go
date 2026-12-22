@@ -24,6 +24,8 @@ var webhookDeniedNetworks = []netip.Prefix{
 	netip.MustParsePrefix("3fff::/20"),
 }
 
+var globalUnicastV6 = netip.MustParsePrefix("2000::/3")
+
 func publicWebhookIP(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
@@ -33,7 +35,7 @@ func publicWebhookIP(ip net.IP) bool {
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
 		return false
 	}
-	if addr.Is6() && !netip.MustParsePrefix("2000::/3").Contains(addr) {
+	if addr.Is6() && !globalUnicastV6.Contains(addr) {
 		return false
 	}
 	for _, prefix := range webhookDeniedNetworks {
@@ -69,19 +71,39 @@ func dialWebhookAddresses(ctx context.Context, network, port string, addresses [
 		}
 	}
 	var err error
-	for _, addr := range addresses {
-		conn, dialErr := dial(ctx, network, net.JoinHostPort(addr.IP.String(), port))
+	for i, addr := range addresses {
+		actx := ctx
+		cancel := func() {}
+		// Cap each attempt so a blackholed first IP (e.g. IPv6) leaves room for fallback IPs.
+		if len(addresses)-i > 1 {
+			timeout := 3 * time.Second
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl) / time.Duration(len(addresses)-i); rem < timeout {
+					timeout = max(rem, 200*time.Millisecond)
+				}
+			}
+			actx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		conn, dialErr := dial(actx, network, net.JoinHostPort(addr.IP.String(), port))
+		cancel()
 		if dialErr == nil {
 			return conn, nil
 		}
 		err = dialErr
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	return nil, err
 }
 
 var webhookClient = &http.Client{
-	Timeout:   10 * time.Second,
-	Transport: &http.Transport{DialContext: dialWebhook, TLSHandshakeTimeout: 10 * time.Second},
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		DialContext:         dialWebhook,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
+	},
 	// A configured webhook endpoint should not forward payloads to another URL.
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 }

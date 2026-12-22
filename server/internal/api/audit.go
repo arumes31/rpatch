@@ -100,7 +100,7 @@ func audit(actor string, next http.HandlerFunc) http.HandlerFunc {
 		if target == "" {
 			target = r.PathValue("n")
 		}
-		if target == "" {
+		if target == "" && pattern == "POST /api/v1/window/run" {
 			target = r.URL.Query().Get("schedule")
 		}
 		status := rec.status

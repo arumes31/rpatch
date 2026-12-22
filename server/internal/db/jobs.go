@@ -46,7 +46,8 @@ type Node struct {
 	EnrollmentExpires *time.Time `json:"enrollment_expires"`
 }
 
-// nullJSON passes JSON to SQL, or NULL for empty or "null" input.
+// nullJSON passes JSON to SQL, or NULL for empty input (keeping "null" distinct
+// so RecordResult's NULLIF clears pending_packages on a rejected list).
 func nullJSON(b []byte) any {
 	if len(b) == 0 {
 		return nil
@@ -133,6 +134,8 @@ type Schedule struct {
 	AfterScheduleID *int `json:"after_schedule_id"`
 	// LastRunFailed is the number of failed hosts of the last window.
 	LastRunFailed int `json:"last_run_failed"`
+	// CheckDate is the last local date the daily update check was claimed.
+	CheckDate *string `json:"-"`
 }
 
 // DefaultSchedule is the schedule of new nodes.
@@ -163,7 +166,11 @@ func ListNodes() ([]Node, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
-	rows, err := DB.Query(`SELECT ` + nodeColumns + ` FROM nodes
+	return listNodesQ(DB)
+}
+
+func listNodesQ(q querier) ([]Node, error) {
+	rows, err := q.Query(`SELECT ` + nodeColumns + ` FROM nodes
 		WHERE mac_address IN (SELECT mac_address FROM node_enrollments) ORDER BY slot, hostname`)
 	if err != nil {
 		return nil, err
@@ -216,6 +223,9 @@ func UpdateHeartbeat(id, hostname, osName, osVersion, kernel, bootID, agentVersi
 				metrics = CASE WHEN $9::jsonb IS NULL OR nodes.metrics IS NOT DISTINCT FROM $9::jsonb THEN nodes.metrics ELSE $9::jsonb END`,
 		id, hostname, osName, osVersion, kernel, bootID, agentVersion, rebootRequired, m, clockSkew); err != nil {
 		return nil, err
+	}
+	if bootID == "" {
+		return nil, nil
 	}
 	rows, err := DB.Query(`UPDATE jobs SET state = 'ok', error = NULL, finished_at = CURRENT_TIMESTAMP
 		WHERE $2::varchar <> '' AND node_id = $1 AND action = 'reboot' AND state IN ('sent', 'rebooting')
@@ -390,8 +400,7 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 	res, err := tx.Exec(`UPDATE jobs SET state = $3::varchar, error = NULLIF($4::text,''), output = $5::text, reboot_needed = $6::bool,
 			containers_updated = $7::int,
 			finished_at = CASE WHEN $3::varchar = 'rebooting' THEN NULL ELSE CURRENT_TIMESTAMP END
-		WHERE id = $1 AND node_id = $2 AND state <> 'ok'
-			AND ($3::varchar <> 'rebooting' OR state IN ('sent', 'rebooting'))`, jobID, nodeID, state, errText, output, rebootNeeded, containersUpdated)
+		WHERE id = $1 AND node_id = $2 AND state IN ('sent', 'rebooting')`, jobID, nodeID, state, errText, output, rebootNeeded, containersUpdated)
 	if err != nil {
 		return err
 	}
@@ -409,7 +418,8 @@ func RecordResult(nodeID, jobID, action string, success bool, errText, output st
 		}
 		return tx.Commit()
 	}
-	if _, err := tx.Exec(`UPDATE nodes SET reboot_required = $2::bool,
+	if _, err := tx.Exec(`UPDATE nodes SET
+			reboot_required = CASE WHEN $4::bool THEN $2::bool ELSE reboot_required END,
 			pending_updates = CASE WHEN $3::int >= 0 THEN $3::int ELSE pending_updates END,
 			last_check_at = CASE WHEN $4::bool AND $5::text IN ('check_updates','apply_updates') THEN CURRENT_TIMESTAMP ELSE last_check_at END,
 			last_patch_at = CASE WHEN $4::bool AND $5::text = 'apply_updates' THEN CURRENT_TIMESTAMP ELSE last_patch_at END,
@@ -444,10 +454,19 @@ func ListJobs(nodeID string, limit int) ([]Job, error) {
 	if DB == nil {
 		return nil, errNoDB
 	}
-	rows, err := DB.Query(`SELECT j.id, j.node_id, COALESCE(NULLIF(j.hostname,''), n.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
-			j.reboot_needed, j.created_at, j.finished_at
-		FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id
-		WHERE ($1::varchar = '' OR j.node_id = $1::varchar) ORDER BY j.created_at DESC LIMIT $2`, nodeID, limit)
+	var rows *sql.Rows
+	var err error
+	if nodeID == "" {
+		rows, err = DB.Query(`SELECT j.id, j.node_id, COALESCE(NULLIF(j.hostname,''), n.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
+				j.reboot_needed, j.created_at, j.finished_at
+			FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id
+			ORDER BY j.created_at DESC LIMIT $1`, limit)
+	} else {
+		rows, err = DB.Query(`SELECT j.id, j.node_id, COALESCE(NULLIF(j.hostname,''), n.hostname, ''), j.action, j.state, j.trigger, COALESCE(j.error,''),
+				j.reboot_needed, j.created_at, j.finished_at
+			FROM jobs j LEFT JOIN nodes n ON n.mac_address = j.node_id
+			WHERE j.node_id = $1::varchar ORDER BY j.created_at DESC LIMIT $2`, nodeID, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

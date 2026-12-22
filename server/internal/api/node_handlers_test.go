@@ -55,6 +55,7 @@ func TestContainerExclusionAndUpdate(t *testing.T) {
 		{"PUT", "/api/v1/nodes/n1/containers/-web", `{"excluded":true}`, http.StatusBadRequest, ""},
 		{"PUT", "/api/v1/nodes/n1/containers/a=b", `{"excluded":true}`, http.StatusBadRequest, ""},
 		{"PUT", "/api/v1/nodes/missing/containers/web", `{"excluded":true}`, http.StatusNotFound, ""},
+		{"PUT", "/api/v1/nodes/missing/containers/web", `{"excluded":false}`, http.StatusNotFound, ""},
 		{"PUT", "/api/v1/nodes/n1/containers/unlisted", `{"excluded":true}`, http.StatusConflict, ""},
 		{"PUT", "/api/v1/nodes/n1/containers/unlisted", `{"excluded":false}`, http.StatusNoContent, "n1/unlisted/-"},
 		{"POST", "/api/v1/nodes/n1/containers/web/update", ``, http.StatusAccepted, "n1/web/manual"},

@@ -17,7 +17,7 @@ func TestSecretsInitialization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ValidateToken(token); err != nil {
+	if _, err := validateToken(token); err != nil {
 		t.Fatal(err)
 	}
 	for name, env := range map[string][2]string{
@@ -54,12 +54,12 @@ func TestRejectsUntrustedTokens(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ValidateToken(encoded); err == nil {
+			if _, err := validateToken(encoded); err == nil {
 				t.Fatal("untrusted token accepted")
 			}
 		})
 	}
-	if _, err := ValidateToken("malformed"); err == nil {
+	if _, err := validateToken("malformed"); err == nil {
 		t.Fatal("malformed token accepted")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/arumes31/rpatch/server/internal/db"
 )
@@ -78,7 +79,9 @@ func validateConfig(c *db.Config) string {
 		}
 	}
 	seen := map[string]bool{}
-	for _, h := range c.Hosts {
+	for i := range c.Hosts {
+		h := &c.Hosts[i]
+		h.DisplayName = strings.TrimSpace(h.DisplayName)
 		if !validNodeID.MatchString(h.ID) || seen[h.ID] {
 			return fmt.Sprintf("host %q: invalid or duplicate id", h.ID)
 		}
@@ -113,7 +116,7 @@ func validateConfig(c *db.Config) string {
 // db.ImportConfig). The file is validated completely before anything is
 // written; stored webhook URLs and the SMTP password are kept.
 func HandleConfigImport(w http.ResponseWriter, r *http.Request) {
-	var c db.Config
+	c := db.Config{Containers: db.ContainerSettings{KeepImages: 1}}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxImport))
 	// One JSON value only: trailing content (but whitespace) is rejected.
 	if err := dec.Decode(&c); err != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
@@ -126,11 +129,18 @@ func HandleConfigImport(w http.ResponseWriter, r *http.Request) {
 	}
 	stored, _, err := getNotifications()
 	if err != nil {
+		log.Printf("Reading notification settings failed: %v", err)
 		http.Error(w, "Failed to read the notification settings", http.StatusInternalServerError)
 		return
 	}
 	n := c.Notifications
-	n.SlackURL, n.DiscordURL, n.TeamsURL, n.SMTPPass = stored.SlackURL, stored.DiscordURL, stored.TeamsURL, stored.SMTPPass
+	n.SlackURL, n.DiscordURL, n.TeamsURL = stored.SlackURL, stored.DiscordURL, stored.TeamsURL
+	// Only preserve the stored SMTP password when host and user match.
+	if n.SMTPUser != "" && n.SMTPHost == stored.SMTPHost && n.SMTPUser == stored.SMTPUser {
+		n.SMTPPass = stored.SMTPPass
+	} else {
+		n.SMTPPass = ""
+	}
 	if msg := validateNotifications(&n); msg != "" {
 		http.Error(w, "notifications: "+msg, http.StatusBadRequest)
 		return
