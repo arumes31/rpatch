@@ -38,6 +38,7 @@ COPY server/ ./
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-X main.Version=${VERSION}" -o /out/rpatch-server ./cmd/rpatch-server
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+RUN apk add --no-cache --upgrade 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13'
 WORKDIR /app
 COPY --from=builder /out/rpatch-server .
 COPY --from=builder /out/agents/ ./agents/
