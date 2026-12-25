@@ -2,16 +2,18 @@
 # that the server hands to its installer).
 # Compile natively on the build host for the target platform (no QEMU emulation).
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
-ARG TARGETOS
-ARG TARGETARCH
+# Every ARG joins the cache key of the steps after it, so the downloads come first
+# and TARGETARCH last: the agents are then built once, not once per platform.
+WORKDIR /src
+COPY agent/go.mod agent/go.sum agent/
+COPY server/go.mod server/go.sum server/
+RUN go -C agent mod download && go -C server mod download
+
 ARG VERSION=dev
 # Public half of the release signing key, compiled into the agents; the
 # private half is the build secret agent_signing_key (CD only).
 ARG AGENT_PUBKEY=
-
 WORKDIR /src/agent
-COPY agent/go.mod agent/go.sum ./
-RUN go mod download
 COPY agent/ ./
 RUN --mount=type=secret,id=agent_signing_key \
     BUILT=$(date +%s); \
@@ -32,12 +34,13 @@ RUN --mount=type=secret,id=agent_signing_key \
     else echo "No agent signing key: agents cannot self-update from this image"; fi
 
 WORKDIR /src/server
-COPY server/go.mod server/go.sum ./
-RUN go mod download
 COPY server/ ./
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-X main.Version=${VERSION}" -o /out/rpatch-server ./cmd/rpatch-server
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o /out/rpatch-server ./cmd/rpatch-server
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+LABEL org.opencontainers.image.source=https://github.com/arumes31/rpatch
 RUN apk add --no-cache --upgrade 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13'
 WORKDIR /app
 COPY --from=builder /out/rpatch-server .
