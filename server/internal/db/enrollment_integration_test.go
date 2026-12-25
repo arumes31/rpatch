@@ -37,7 +37,7 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			token := fmt.Sprintf("token-%d", i)
-			switch err := EnrollNode(mac, fmt.Sprintf("race-nonce-%d", i), nonceExpires, token, expires); {
+			switch err := EnrollNode(mac, fmt.Sprintf("race-nonce-%d", i), nonceExpires, token, time.Now(), expires); {
 			case err == nil:
 				enrolled <- token
 			case !errors.Is(err, ErrAlreadyEnrolled):
@@ -69,7 +69,7 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if _, err := DB.Exec(`UPDATE refresh_tokens SET token_hash = $2 WHERE mac_address = $1`, mac, hashToken("token-1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnrollNode(mac, "nonce-2", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+	if err := EnrollNode(mac, "nonce-2", nonceExpires, "intruder", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("second enrollment: %v", err)
 	}
 
@@ -77,7 +77,7 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if _, err := DB.Exec(`DELETE FROM refresh_tokens WHERE mac_address = $1`, mac); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnrollNode(mac, "nonce-3", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+	if err := EnrollNode(mac, "nonce-3", nonceExpires, "intruder", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("enrollment without stored tokens: %v", err)
 	}
 	if _, err := DB.Exec(`INSERT INTO refresh_tokens (mac_address, token_hash, expires_at) VALUES ($1, $2, $3)`, mac, hashToken("token-1"), expires); err != nil {
@@ -129,21 +129,22 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if ok, err := IsEnrolled(mac, issued); err != nil || ok {
 		t.Fatalf("access token issued before the reuse still accepted: %v %v", ok, err)
 	}
-	if err := EnrollNode(mac, "nonce-4", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+	if err := EnrollNode(mac, "nonce-4", nonceExpires, "intruder", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("enrollment after reuse revocation: %v", err)
 	}
 
 	if err := RevokeEnrollment(mac); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnrollNode(mac, "nonce-5", nonceExpires, "token-2", expires); err != nil {
+	reissued := time.Now()
+	if err := EnrollNode(mac, "nonce-5", nonceExpires, "token-2", reissued, expires); err != nil {
 		t.Fatalf("re-enrollment after operator revocation: %v", err)
 	}
 	// Tokens from before the revocation stay useless, the new ones work.
-	if ok, err := IsEnrolled(mac, time.Now().Add(-2*time.Minute)); err != nil || ok {
+	if ok, err := IsEnrolled(mac, reissued.Truncate(time.Second).Add(-time.Second)); err != nil || ok {
 		t.Fatalf("token of the revoked enrollment accepted after re-enrollment: %v %v", ok, err)
 	}
-	if ok, err := IsEnrolled(mac, time.Now().Truncate(time.Second)); err != nil || !ok {
+	if ok, err := IsEnrolled(mac, reissued.Truncate(time.Second)); err != nil || !ok {
 		t.Fatalf("token of the new enrollment refused: %v %v", ok, err)
 	}
 	if ok, err := RotateRefreshToken(mac, "token-2", "token-3", expires); err != nil || !ok {

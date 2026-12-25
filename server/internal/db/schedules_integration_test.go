@@ -15,7 +15,7 @@ func TestMigrationsSchedules(t *testing.T) {
 
 	nodes := []string{"node-a", "node-b", "node-c"}
 	for i, n := range nodes {
-		if err := EnrollNode(n, "nonce-"+n, time.Now().Add(10*time.Minute), "tok-"+n, time.Now().Add(time.Hour)); err != nil {
+		if err := EnrollNode(n, "nonce-"+n, time.Now().Add(10*time.Minute), "tok-"+n, time.Now(), time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := UpdateHeartbeat(n, "host-"+string(rune('a'+i)), "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {
@@ -79,7 +79,7 @@ func TestMigrationsSchedules(t *testing.T) {
 func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
 	useMigrated(t)
 
-	if err := EnrollNode("node-a", "nonce-a", time.Now().Add(10*time.Minute), "tok-a", time.Now().Add(time.Hour)); err != nil {
+	if err := EnrollNode("node-a", "nonce-a", time.Now().Add(10*time.Minute), "tok-a", time.Now(), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := UpdateHeartbeat("node-a", "host-a", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {

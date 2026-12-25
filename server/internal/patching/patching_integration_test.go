@@ -90,7 +90,7 @@ func installFake(t *testing.T, f *fakeFleet) {
 
 func enroll(t *testing.T, id, host, boot string, slot int) {
 	t.Helper()
-	if err := db.EnrollNode(id, "nonce-"+id, time.Now().Add(10*time.Minute), "tok-"+id, time.Now().Add(time.Hour)); err != nil {
+	if err := db.EnrollNode(id, "nonce-"+id, time.Now().Add(10*time.Minute), "tok-"+id, time.Now(), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.UpdateHeartbeat(id, host, "linux", "Debian", "6.1", boot, "test", false, nil, nil); err != nil {

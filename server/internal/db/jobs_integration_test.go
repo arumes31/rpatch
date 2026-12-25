@@ -15,7 +15,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	useMigrated(t)
 
 	const node = "0b5e2c1a-7d4f-4e2b-9c3a-1f2e3d4c5b6a"
-	if err := EnrollNode(node, "jobs-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
+	if err := EnrollNode(node, "jobs-nonce", time.Now().Add(10*time.Minute), "tok", time.Now(), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := UpdateHeartbeat(node, "host-a", "linux", "Debian GNU/Linux 12 (bookworm)", "6.1.0", "boot-1", "v1", false, nil, nil); err != nil {
@@ -194,7 +194,7 @@ func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
 	useMigrated(t)
 
 	const node = "5c1d9e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
-	if err := EnrollNode(node, "metrics-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
+	if err := EnrollNode(node, "metrics-nonce", time.Now().Add(10*time.Minute), "tok", time.Now(), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := UpdateHeartbeat(node, "host-m", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {

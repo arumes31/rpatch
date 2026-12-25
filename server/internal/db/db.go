@@ -129,8 +129,9 @@ func withNodeLock(mac string, fn func(tx *sql.Tx) error) (err error) {
 // EnrollNode claims mac for a new enrollment, redeems the registration nonce
 // and stores the node's first refresh token as one atomic step. The claim is
 // a stable ownership record that outlives refresh token rotation: it is only
-// released when it expires or an operator revokes it.
-func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string, expiresAt time.Time) error {
+// released when it expires or an operator revokes it. issuedAt is the time just
+// before the node's new tokens were signed: IsEnrolled refuses all older ones.
+func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string, issuedAt, expiresAt time.Time) error {
 	return withNodeLock(mac, func(tx *sql.Tx) error {
 		var enrolled bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM node_enrollments WHERE mac_address = $1 AND expires_at > CURRENT_TIMESTAMP)", mac).Scan(&enrolled); err != nil {
@@ -146,8 +147,10 @@ func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string
 		if !fresh {
 			return ErrNonceUsed
 		}
+		// The iat claim has whole seconds and must be later than the cutoff.
+		cutoff := issuedAt.Truncate(time.Second).Add(-time.Millisecond)
 		if _, err := tx.Exec(`INSERT INTO node_enrollments (mac_address, enrolled_at, expires_at, tokens_valid_after) VALUES ($1, CURRENT_TIMESTAMP, $2, $3)
-			ON CONFLICT (mac_address) DO UPDATE SET enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, tokens_valid_after = EXCLUDED.tokens_valid_after`, mac, expiresAt, time.Now().Add(-time.Minute)); err != nil {
+			ON CONFLICT (mac_address) DO UPDATE SET enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, tokens_valid_after = EXCLUDED.tokens_valid_after`, mac, expiresAt, cutoff); err != nil {
 			return err
 		}
 		// refresh_tokens references nodes; the first heartbeat fills in the

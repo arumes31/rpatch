@@ -60,6 +60,7 @@ func HandleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	t, _ := time.Parse(time.RFC3339, req.Timestamp) // valid: checked above
 
+	issuedAt := time.Now() // before signing: no new token may be older
 	pair, err := auth.GenerateTokenPair(req.MAC)
 	if err != nil {
 		http.Error(w, "Failed to generate tokens", http.StatusInternalServerError)
@@ -74,7 +75,7 @@ func HandleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	expiresAt := time.Now().Add(auth.RefreshTokenDuration)
 	// The used nonce is kept past the install token lifetime: an install token
 	// can fetch fresh grants with the same nonce until it expires.
-	switch err := db.EnrollNode(req.MAC, req.Nonce, t.Add(auth.SetupTokenTTL+10*time.Minute), pair.RefreshToken, expiresAt); {
+	switch err := db.EnrollNode(req.MAC, req.Nonce, t.Add(auth.SetupTokenTTL+10*time.Minute), pair.RefreshToken, issuedAt, expiresAt); {
 	case errors.Is(err, db.ErrAlreadyEnrolled):
 		http.Error(w, "Node is already enrolled", http.StatusConflict)
 		return
