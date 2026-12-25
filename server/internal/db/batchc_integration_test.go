@@ -49,7 +49,7 @@ func TestMigrationsAuditLog(t *testing.T) {
 
 func TestMigrationsConfigExportImport(t *testing.T) {
 	useMigrated(t)
-	if err := EnrollNode("n1", "nonce-n1", time.Now().Add(10*time.Minute), "tok-n1", time.Now().Add(time.Hour)); err != nil {
+	if err := EnrollNode("n1", "nonce-n1", time.Now().Add(10*time.Minute), "tok-n1", time.Now(), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := UpdateHeartbeat("n1", "host-1", "linux", "Debian", "6.1", "boot", "v1", false, nil, nil); err != nil {

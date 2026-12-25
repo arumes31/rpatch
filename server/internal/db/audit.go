@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -17,8 +19,14 @@ type AuditEntry struct {
 	Detail string    `json:"detail"`
 }
 
-// Clip shortens s to at most n runes (PostgreSQL VARCHAR(n) counts characters).
+// Clip removes control characters from s and shortens it to at most n runes (PostgreSQL VARCHAR(n) counts characters).
 func Clip(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 	if utf8.RuneCountInString(s) <= n {
 		return s
 	}

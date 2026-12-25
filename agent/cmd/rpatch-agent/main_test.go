@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -203,7 +204,15 @@ func TestExecuteCommand(t *testing.T) {
 	// result was queued; wait for it, or these jobs are rejected as busy.
 	jobMu.Lock()
 	jobMu.Unlock() //nolint:staticcheck // SA2001: waiting for the lock is the point
+	// The commands wait rebootDelay for the server's ack; the bubble's fake clock skips that.
+	synctest.Test(t, testExecuteCommand)
+}
+
+func testExecuteCommand(t *testing.T) {
 	useTempResults(t)
+	oldAptConfig := aptConfigFunc
+	t.Cleanup(func() { aptConfigFunc = oldAptConfig })
+	aptConfigFunc = func() ([]byte, error) { return nil, errors.New("no apt") }
 	pm := &mockPM{}
 	oldSave, oldClear, oldDestruct, oldReboot := saveStateFunc, clearStateFunc, selfDestructFunc, rebootFunc
 	t.Cleanup(func() {

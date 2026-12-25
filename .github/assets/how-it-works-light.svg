@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
+<title id="title">How rpatch works</title>
+<desc id="desc">1. Agents connect to the server. 2. A patch window opens on your schedule. 3. One host is patched, rebooted if needed, and its containers are updated; then the next host starts.</desc>
+<style>
+@keyframes flow{from{stroke-dashoffset:96}}
+.flow{stroke-dasharray:12 12;animation:flow 4s linear infinite}
+.icon,.flow,.head{fill:none;stroke:#0f766e;stroke-width:6;stroke-linecap:round;stroke-linejoin:round}
+.flow,.head{stroke-width:5}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<defs><pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#1f262e" opacity=".06"/></pattern></defs>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="42">
+<rect x="2" y="2" width="350" height="268" rx="16" fill="#ffffff" stroke="#b9cbd0" stroke-width="2"/><rect x="2" y="2" width="350" height="268" rx="16" fill="url(#grid)"/>
+<g class="icon" transform="translate(30 28) scale(.9)"><rect x="8" y="14" width="80" height="28" rx="5"/><rect x="8" y="54" width="80" height="28" rx="5"/><path d="M24 28h.1M24 68h.1M44 28h28M44 68h28"/></g><text x="324" y="72" text-anchor="end" fill="#0f766e" font-weight="700">1</text>
+<text x="30" y="180" font-weight="700" fill="#1f262e">Connect</text><text x="30" y="230" font-size="36" fill="#4f5965">agents dial out</text>
+<rect x="425" y="2" width="350" height="268" rx="16" fill="#ffffff" stroke="#b9cbd0" stroke-width="2"/><rect x="425" y="2" width="350" height="268" rx="16" fill="url(#grid)"/>
+<g class="icon" transform="translate(453 28) scale(.9)"><circle cx="48" cy="48" r="38"/><path d="M48 24v24l16 12"/></g><text x="747" y="72" text-anchor="end" fill="#0f766e" font-weight="700">2</text>
+<text x="453" y="180" font-weight="700" fill="#1f262e">Window opens</text><text x="453" y="230" font-size="36" fill="#4f5965">on your schedule</text>
+<rect x="848" y="2" width="350" height="268" rx="16" fill="#ffffff" stroke="#b9cbd0" stroke-width="2"/><rect x="848" y="2" width="350" height="268" rx="16" fill="url(#grid)"/>
+<g class="icon" transform="translate(876 28) scale(.9)"><path d="M48 8v48M28 38l20 20 20-20M12 70v16h72V70"/></g><text x="1170" y="72" text-anchor="end" fill="#0f766e" font-weight="700">3</text>
+<text x="876" y="180" font-weight="700" fill="#1f262e">Patch host</text><text x="876" y="230" font-size="36" fill="#4f5965">reboot, containers</text>
+<path class="flow" d="M364 136h48"/><path class="head" transform="translate(414 136) rotate(0)" d="M-12 -11L4 0L-12 11"/>
+<path class="flow" d="M787 136h48"/><path class="head" transform="translate(837 136) rotate(0)" d="M-12 -11L4 0L-12 11"/>
+<path class="flow" d="M1023 282v24q0 24-24 24H908M716 330H624q-24 0-24-24V292"/><path class="head" transform="translate(600 288) rotate(-90)" d="M-12 -11L4 0L-12 11"/>
+<text x="812" y="343" text-anchor="middle" font-size="38" fill="#1f262e">next host</text>
+</g>
+</svg>

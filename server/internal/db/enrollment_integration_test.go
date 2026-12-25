@@ -12,13 +12,7 @@ import (
 
 // The TestMigrations prefix keeps this in the CI integration run.
 func TestMigrationsEnrollmentLifecycle(t *testing.T) {
-	conn, m := migrationDatabase(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	previous := DB
-	DB = conn
-	t.Cleanup(func() { DB = previous })
+	useMigrated(t)
 
 	// Agents identify with a UUID and have no nodes row before enrolling.
 	const mac = "5f0c2a9e-4b7d-4e61-9a43-0d8e6f1b2c3d"
@@ -27,7 +21,7 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	countTokens := func() int {
 		t.Helper()
 		var n int
-		if err := conn.QueryRow(`SELECT count(*) FROM refresh_tokens WHERE mac_address = $1`, mac).Scan(&n); err != nil {
+		if err := DB.QueryRow(`SELECT count(*) FROM refresh_tokens WHERE mac_address = $1`, mac).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -43,7 +37,7 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			token := fmt.Sprintf("token-%d", i)
-			switch err := EnrollNode(mac, fmt.Sprintf("race-nonce-%d", i), nonceExpires, token, expires); {
+			switch err := EnrollNode(mac, fmt.Sprintf("race-nonce-%d", i), nonceExpires, token, time.Now(), expires); {
 			case err == nil:
 				enrolled <- token
 			case !errors.Is(err, ErrAlreadyEnrolled):
@@ -68,25 +62,25 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var hostname string
-	if err := conn.QueryRow(`SELECT hostname FROM nodes WHERE mac_address = $1`, mac).Scan(&hostname); err != nil || hostname != "host-1" {
+	if err := DB.QueryRow(`SELECT hostname FROM nodes WHERE mac_address = $1`, mac).Scan(&hostname); err != nil || hostname != "host-1" {
 		t.Fatalf("node after heartbeat: hostname=%q err=%v", hostname, err)
 	}
 	// Normalize the winner's token for the rest of the test.
-	if _, err := conn.Exec(`UPDATE refresh_tokens SET token_hash = $2 WHERE mac_address = $1`, mac, hashToken("token-1")); err != nil {
+	if _, err := DB.Exec(`UPDATE refresh_tokens SET token_hash = $2 WHERE mac_address = $1`, mac, hashToken("token-1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnrollNode(mac, "nonce-2", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+	if err := EnrollNode(mac, "nonce-2", nonceExpires, "intruder", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("second enrollment: %v", err)
 	}
 
 	// Ownership survives while the node holds no refresh token at all.
-	if _, err := conn.Exec(`DELETE FROM refresh_tokens WHERE mac_address = $1`, mac); err != nil {
+	if _, err := DB.Exec(`DELETE FROM refresh_tokens WHERE mac_address = $1`, mac); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnrollNode(mac, "nonce-3", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+	if err := EnrollNode(mac, "nonce-3", nonceExpires, "intruder", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("enrollment without stored tokens: %v", err)
 	}
-	if _, err := conn.Exec(`INSERT INTO refresh_tokens (mac_address, token_hash, expires_at) VALUES ($1, $2, $3)`, mac, hashToken("token-1"), expires); err != nil {
+	if _, err := DB.Exec(`INSERT INTO refresh_tokens (mac_address, token_hash, expires_at) VALUES ($1, $2, $3)`, mac, hashToken("token-1"), expires); err != nil {
 		t.Fatal(err)
 	}
 
@@ -117,12 +111,12 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 		t.Fatalf("%d of %d retries within the grace period succeeded", rotated, workers)
 	}
 	var live int
-	if err := conn.QueryRow(`SELECT count(*) FROM refresh_tokens WHERE mac_address = $1 AND rotated_at IS NULL`, mac).Scan(&live); err != nil || live != 1 {
+	if err := DB.QueryRow(`SELECT count(*) FROM refresh_tokens WHERE mac_address = $1 AND rotated_at IS NULL`, mac).Scan(&live); err != nil || live != 1 {
 		t.Fatalf("%d unredeemed tokens after retries, want 1 (%v)", live, err)
 	}
 
 	// Reuse after the grace period is theft: every token of the node is revoked.
-	if _, err := conn.Exec(`UPDATE refresh_tokens SET rotated_at = CURRENT_TIMESTAMP - interval '3 minutes' WHERE mac_address = $1 AND rotated_at IS NOT NULL`, mac); err != nil {
+	if _, err := DB.Exec(`UPDATE refresh_tokens SET rotated_at = CURRENT_TIMESTAMP - interval '3 minutes' WHERE mac_address = $1 AND rotated_at IS NOT NULL`, mac); err != nil {
 		t.Fatal(err)
 	}
 	issued := time.Now().Truncate(time.Second) // an access token's iat before the reuse
@@ -135,15 +129,23 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if ok, err := IsEnrolled(mac, issued); err != nil || ok {
 		t.Fatalf("access token issued before the reuse still accepted: %v %v", ok, err)
 	}
-	if err := EnrollNode(mac, "nonce-4", nonceExpires, "intruder", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+	if err := EnrollNode(mac, "nonce-4", nonceExpires, "intruder", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("enrollment after reuse revocation: %v", err)
 	}
 
 	if err := RevokeEnrollment(mac); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnrollNode(mac, "nonce-5", nonceExpires, "token-2", expires); err != nil {
+	reissued := time.Now()
+	if err := EnrollNode(mac, "nonce-5", nonceExpires, "token-2", reissued, expires); err != nil {
 		t.Fatalf("re-enrollment after operator revocation: %v", err)
+	}
+	// Tokens from before the revocation stay useless, the new ones work.
+	if ok, err := IsEnrolled(mac, reissued.Truncate(time.Second).Add(-time.Second)); err != nil || ok {
+		t.Fatalf("token of the revoked enrollment accepted after re-enrollment: %v %v", ok, err)
+	}
+	if ok, err := IsEnrolled(mac, reissued.Truncate(time.Second)); err != nil || !ok {
+		t.Fatalf("token of the new enrollment refused: %v %v", ok, err)
 	}
 	if ok, err := RotateRefreshToken(mac, "token-2", "token-3", expires); err != nil || !ok {
 		t.Fatalf("rotation after re-enrollment = %v, %v", ok, err)

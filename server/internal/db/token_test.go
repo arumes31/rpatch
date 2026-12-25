@@ -59,11 +59,11 @@ func TestEnrollNode(t *testing.T) {
 		mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM node_enrollments`).WithArgs("node").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec("DELETE FROM registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO registration_nonces").WithArgs(digest("nonce"), nonceExpires).WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectExec("INSERT INTO node_enrollments").WithArgs("node", expires).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO node_enrollments").WithArgs("node", expires, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO nodes").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO refresh_tokens").WithArgs("node", digest("token"), expires).WillReturnResult(sqlmock.NewResult(1, 1))
 		mock.ExpectCommit()
-		if err := EnrollNode("node", "nonce", nonceExpires, "token", expires); err != nil {
+		if err := EnrollNode("node", "nonce", nonceExpires, "token", time.Now(), expires); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -72,7 +72,7 @@ func TestEnrollNode(t *testing.T) {
 		expectNodeLock(mock, "node")
 		mock.ExpectQuery("SELECT EXISTS").WithArgs("node").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 		mock.ExpectRollback()
-		if err := EnrollNode("node", "nonce", nonceExpires, "token", expires); !errors.Is(err, ErrAlreadyEnrolled) {
+		if err := EnrollNode("node", "nonce", nonceExpires, "token", time.Now(), expires); !errors.Is(err, ErrAlreadyEnrolled) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -83,7 +83,7 @@ func TestEnrollNode(t *testing.T) {
 		mock.ExpectExec("DELETE FROM registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("INSERT INTO registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectRollback()
-		if err := EnrollNode("node", "nonce", nonceExpires, "token", expires); !errors.Is(err, ErrNonceUsed) {
+		if err := EnrollNode("node", "nonce", nonceExpires, "token", time.Now(), expires); !errors.Is(err, ErrNonceUsed) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -97,7 +97,7 @@ func TestEnrollNode(t *testing.T) {
 		mock.ExpectExec("INSERT INTO nodes").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec("INSERT INTO refresh_tokens").WillReturnError(sql.ErrConnDone)
 		mock.ExpectRollback()
-		if err := EnrollNode("node", "nonce", nonceExpires, "token", expires); !errors.Is(err, sql.ErrConnDone) {
+		if err := EnrollNode("node", "nonce", nonceExpires, "token", time.Now(), expires); !errors.Is(err, sql.ErrConnDone) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -106,7 +106,7 @@ func TestEnrollNode(t *testing.T) {
 		mock.ExpectBegin()
 		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnError(sql.ErrConnDone)
 		mock.ExpectRollback()
-		if err := EnrollNode("node", "nonce", nonceExpires, "token", expires); !errors.Is(err, sql.ErrConnDone) {
+		if err := EnrollNode("node", "nonce", nonceExpires, "token", time.Now(), expires); !errors.Is(err, sql.ErrConnDone) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -117,7 +117,7 @@ func TestFailsClosedWithoutDatabase(t *testing.T) {
 	DB = nil
 	t.Cleanup(func() { DB = previous })
 	expires := time.Now().Add(time.Hour)
-	if err := EnrollNode("node", "nonce", expires, "token", expires); !errors.Is(err, errNoDB) {
+	if err := EnrollNode("node", "nonce", expires, "token", time.Now(), expires); !errors.Is(err, errNoDB) {
 		t.Fatalf("EnrollNode: %v", err)
 	}
 	if err := RevokeEnrollment("node"); !errors.Is(err, errNoDB) {

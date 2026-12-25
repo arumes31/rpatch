@@ -193,7 +193,7 @@ func (s *Scheduler) runContainerWindow(ctx context.Context, set db.Schedule, nod
 		msg += " Skipped: " + strings.Join(skipped, ", ") + "."
 	}
 	s.lastFailed = len(failed)
-	log.Print(msg)
+	log.Printf("%q", msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
 	return true
 }

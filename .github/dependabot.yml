@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # init and analyze must have the same version.
+      codeql:
+        patterns: ["github/codeql-action/*"]
   - package-ecosystem: "gomod"
     directory: "/agent"
     schedule:
@@ -12,11 +16,22 @@ updates:
     directory: "/server"
     schedule:
       interval: "weekly"
+  # Both images use the same base images: one pull request for both.
   - package-ecosystem: "docker"
-    directory: "/agent"
+    directories:
+      - "/agent"
+      - "/server"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "docker"
-    directory: "/server"
+    groups:
+      base-images:
+        patterns: ["*"]
+  # Not the root docker-compose.yml: its only versioned image is PostgreSQL, and
+  # a new major version there would upgrade the databases of running installs.
+  - package-ecosystem: "docker-compose"
+    directory: "/e2e"
     schedule:
       interval: "weekly"
+    ignore:
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]

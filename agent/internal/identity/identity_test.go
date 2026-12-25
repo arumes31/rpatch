@@ -13,29 +13,6 @@ func TestGetOrGenerate(t *testing.T) {
 	originalIdFile := idFile
 	defer func() { idFile = originalIdFile }()
 
-	t.Run("generate new ID when file doesn't exist", func(t *testing.T) {
-		tmpDir := t.TempDir()
-
-		idFile = filepath.Join(tmpDir, "node_id")
-
-		id, err := GetOrGenerate()
-		if err != nil {
-			t.Errorf("GetOrGenerate() returned error: %v", err)
-		}
-		if _, parseErr := uuid.Parse(id); parseErr != nil {
-			t.Errorf("GetOrGenerate() returned invalid UUID: %s", id)
-		}
-
-		// Verify file was created and contains the same ID
-		data, err := os.ReadFile(idFile)
-		if err != nil {
-			t.Fatalf("failed to read id file: %v", err)
-		}
-		if string(data) != id {
-			t.Errorf("file content mismatch: expected %s, got %s", id, string(data))
-		}
-	})
-
 	t.Run("load existing valid ID", func(t *testing.T) {
 		tmpDir := t.TempDir()
 

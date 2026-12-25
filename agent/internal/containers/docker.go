@@ -273,6 +273,25 @@ func (c container) ref() string {
 	return s
 }
 
+// dropInheritedRef removes a labelImageRef that ct has from its image: the
+// image's publisher must not choose what the next update pulls. Config.Image
+// cannot tell, as Podman shows a tag there even for a container pinned to an ID.
+func (c *client) dropInheritedRef(ctx context.Context, ct container) {
+	r := ct.labels()[labelImageRef]
+	if r == "" {
+		return
+	}
+	im, err := c.inspectImage(ctx, ct.Image)
+	inherited := (container{Config: im.Config}).labels()[labelImageRef] == r
+	if err != nil { // a container pinned to an ID must not lose its reference for good
+		s, _ := ct.Config["Image"].(string)
+		inherited = !strings.HasPrefix(s, "sha256:") && s != strings.TrimPrefix(ct.Image, "sha256:")
+	}
+	if inherited {
+		delete(ct.Config["Labels"].(map[string]any), labelImageRef)
+	}
+}
+
 func (c container) labels() map[string]string {
 	out := map[string]string{}
 	if m, ok := c.Config["Labels"].(map[string]any); ok {

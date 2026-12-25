@@ -18,7 +18,10 @@ or mail. It replaces unattended-upgrades and Watchtower with one schedule you
 control.
 
 <p align="center">
-  <img src="../assets/readme/fleet.png" width="100%" alt="The rpatch Fleet page: health tiles, tonight's patch order per schedule, and the host table with status, updates, resources and policy (sample hosts).">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/fleet-dark.png">
+    <img src="../assets/readme/fleet-light.png" width="100%" alt="The rpatch Fleet page: health tiles, tonight's patch order per schedule, and the host table with status, updates, resources and policy (sample hosts).">
+  </picture>
 </p>
 
 ## Contents
@@ -125,7 +128,8 @@ EOF
 in your password manager.
 
 **3. Turn on command signing (recommended).** Agents then refuse any job the
-server did not sign for them:
+server did not sign for them. Skip this step if `COMMAND_SIGNING_KEY` in `.env`
+already has a value, as after the README quick start:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out command-key.pem
@@ -508,7 +512,8 @@ an invalid file changes nothing.
 | `RPATCH_CONTROL_HOST` | | Hostname of the host running rpatch; it is patched last. |
 | `RPATCH_AGENT_AUTO_UPDATE` | | `true`: the server starts the agent update on its own when an online agent runs another build than the server hands out (the same update as **Update agents**: one host at a time, control host last, stops at the first failure). Not during a patch window; after a failure it tries again 6 hours later. Default off. |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | | Serve HTTPS directly (TLS 1.2+) instead of behind a TLS proxy. Paths inside the container. |
-| `PORT` | | Listen port inside the container. Default `8080`. |
+| `PORT` | | Listen port inside the container. Default `8080`. The compose file does not pass it on. |
+| `AGENT_DIR` | | Directory of the agent binaries the server hands out. Default `/app/agents`; only needed when you run the server outside its image. |
 
 Compose only: `POSTGRES_PASSWORD` (required), and `RPATCH_BIND` (address the
 server port binds to, default `127.0.0.1`).
@@ -573,7 +578,7 @@ gzip -c backups/dump.sql.tmp > "$f.tmp" && rm backups/dump.sql.tmp && mv "$f.tmp
 find backups -name 'rpatch-*.sql.gz' -mtime +14 -delete
 ```
 
-Also keep `.env` and `command-key.pem`. Without `JWT_SECRET` every agent has to
+Also keep `.env` (and `command-key.pem`, if you made one). Without `JWT_SECRET` every agent has to
 be reinstalled. The dumps hold the SMTP password and webhook URLs in clear
 text: keep them on encrypted storage or encrypt them (e.g. `age`, `gpg`).
 
@@ -680,6 +685,8 @@ cd server && RPATCH_MIGRATION_TEST_URL=postgres://postgres:password@localhost:54
 # Agent
 docker run --rm -v "$PWD:/src" -w /src/agent golang:1.27.5 go test ./...
 ```
+
+[CONTRIBUTING.md](../CONTRIBUTING.md) has the checks to run before a push.
 
 The web UI is plain ES modules in `server/static/assets/js` (no build step). The
 fonts are WOFF2 subsets made with fonttools + brotli: `pyftsubset <font>.ttf --flavor=woff2

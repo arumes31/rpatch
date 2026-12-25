@@ -60,6 +60,7 @@ func HandleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	t, _ := time.Parse(time.RFC3339, req.Timestamp) // valid: checked above
 
+	issuedAt := time.Now() // before signing: no new token may be older
 	pair, err := auth.GenerateTokenPair(req.MAC)
 	if err != nil {
 		http.Error(w, "Failed to generate tokens", http.StatusInternalServerError)
@@ -74,7 +75,7 @@ func HandleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	expiresAt := time.Now().Add(auth.RefreshTokenDuration)
 	// The used nonce is kept past the install token lifetime: an install token
 	// can fetch fresh grants with the same nonce until it expires.
-	switch err := db.EnrollNode(req.MAC, req.Nonce, t.Add(auth.SetupTokenTTL+10*time.Minute), pair.RefreshToken, expiresAt); {
+	switch err := db.EnrollNode(req.MAC, req.Nonce, t.Add(auth.SetupTokenTTL+10*time.Minute), pair.RefreshToken, issuedAt, expiresAt); {
 	case errors.Is(err, db.ErrAlreadyEnrolled):
 		http.Error(w, "Node is already enrolled", http.StatusConflict)
 		return
@@ -108,6 +109,24 @@ func HandleAgentRefresh(w http.ResponseWriter, r *http.Request) {
 	claims, err := auth.ValidateRefreshToken(req.RefreshToken)
 	if err != nil || claims == nil || (*claims)["sub"] != req.MAC {
 		http.Error(w, "Invalid refresh token payload", http.StatusUnauthorized)
+		return
+	}
+
+	// A token from before the current enrollment (revoked, then enrolled again) is
+	// refused without treating it as theft: that would revoke the new enrollment.
+	iat, err := claims.GetIssuedAt()
+	if err != nil || iat == nil {
+		http.Error(w, "Invalid refresh token payload", http.StatusUnauthorized)
+		return
+	}
+	enrolled, err := db.IsEnrolled(req.MAC, iat.Time)
+	if err != nil {
+		log.Printf("Enrollment lookup failed: %v", err)
+		http.Error(w, "Failed to rotate refresh token", http.StatusInternalServerError)
+		return
+	}
+	if !enrolled {
+		http.Error(w, "Invalid or expired refresh token", http.StatusUnauthorized)
 		return
 	}
 

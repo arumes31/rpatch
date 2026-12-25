@@ -439,7 +439,7 @@ func runSession(ctx context.Context, conn *websocket.Conn, nodeID string, pm upd
 				return
 			}
 			conn.SetReadLimit(1 << 20)
-	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 			if wsMsg.Type == MsgTypeAck {
 				var ack struct {
 					JobID string `json:"job_id"`
