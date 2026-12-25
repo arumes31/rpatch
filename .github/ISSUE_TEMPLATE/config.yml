@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/arumes31/rpatch/security/advisories/new
+    about: Please report security problems in private, not in an issue.
+  - name: Operations guide
+    url: https://github.com/arumes31/rpatch/blob/main/docs/operations-guide.md
+    about: Setup, reverse proxy, daily use, backup and the admin API.

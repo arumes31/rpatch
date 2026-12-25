@@ -1,0 +1,57 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove tokens, passwords, webhook URLs and private host names before you paste logs.
+        Report security problems [in private](https://github.com/arumes31/rpatch/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Also say what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Fleet
+        2. Click Patch on a Debian 13 host
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Affected part
+      options:
+        - Server or dashboard
+        - Agent (packages, reboot)
+        - Agent (containers)
+        - Installer or enrollment
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rpatch version
+      description: "The commit of your server image: `docker inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' ghcr.io/arumes31/rpatch/server:main`"
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Affected host
+      description: Distribution, architecture and init system. For container problems also the Docker or Podman version.
+      placeholder: Debian 13, amd64, systemd, Docker 29
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "Server: `docker compose logs server`. Agent: `journalctl -u rpatch-agent`, or `/var/log/rpatch-agent.log` with OpenRC. Or the job output from the dashboard."
+      render: text
