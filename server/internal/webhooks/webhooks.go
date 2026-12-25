@@ -67,7 +67,9 @@ func senders(set db.Notifications, p WebhookPayload) []delivery {
 	text := "[rpatch] " + p.Message
 	var out []delivery
 	if set.SlackURL != "" {
-		out = append(out, delivery{"Slack", func(ctx context.Context) error { return postJSON(ctx, "Slack", set.SlackURL, map[string]string{"text": text}) }})
+		out = append(out, delivery{"Slack", func(ctx context.Context) error {
+			return postJSON(ctx, "Slack", set.SlackURL, map[string]string{"text": text})
+		}})
 	}
 	if set.DiscordURL != "" {
 		// Discord rejects content over 2000 characters.
