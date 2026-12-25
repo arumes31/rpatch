@@ -364,6 +364,28 @@ func TestUnselectedDependantKeepsItsImage(t *testing.T) {
 	}
 }
 
+// Containers inherit their image's labels, so an image publisher can set
+// rpatch.image-ref: it must not redirect updates or undo a digest pin.
+func TestImageLabelCannotRedirectUpdates(t *testing.T) {
+	f := newFake()
+	pinned := "app@sha256:" + strings.Repeat("a", 64)
+	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
+	f.addImage("sha256:pin", pinned, map[string]any{}, true)
+	f.remote["nginx:1"] = "sha256:old"
+	f.remote["evil.example/x:1"] = "sha256:evil"
+	for id, ref := range map[string]string{"a": "nginx:1", "b": pinned} {
+		f.addContainer(hexID(id[0]), "c"+id, ref, true,
+			map[string]any{"Labels": map[string]any{labelImageRef: "evil.example/x:1"}}, map[string]any{}, nil)
+	}
+	rep, err := run(context.Background(), testClient(t, f), Options{})
+	if err != nil || rep.Updated != 0 || rep.Failed != 0 || !strings.Contains(rep.String(), "skip cb: image pinned") {
+		t.Fatalf("%v %s", err, rep)
+	}
+	if calls := strings.Join(f.calls, "\n"); strings.Contains(calls, "evil.example") {
+		t.Fatalf("pulled the image a label names:\n%s", calls)
+	}
+}
+
 func TestTargetedUpdateOfExcludedContainerFails(t *testing.T) {
 	f := newFake()
 	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)

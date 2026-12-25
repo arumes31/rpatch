@@ -264,12 +264,16 @@ type container struct {
 func (c container) name() string { return strings.TrimPrefix(c.Name, "/") }
 
 // ref is the image reference; a container pinned to an image ID keeps it in
-// labelImageRef.
+// labelImageRef. The label counts only on such a container: every other one
+// may have inherited it from its image, whose publisher must not choose what
+// the next update pulls.
+// shortcut: a container the user started by bare image ID can still inherit it; compare with the image's own labels if that matters.
 func (c container) ref() string {
-	if r := c.labels()[labelImageRef]; r != "" {
+	s, _ := c.Config["Image"].(string)
+	pinned := strings.HasPrefix(s, "sha256:") || s == strings.TrimPrefix(c.Image, "sha256:")
+	if r := c.labels()[labelImageRef]; r != "" && pinned {
 		return r
 	}
-	s, _ := c.Config["Image"].(string)
 	return s
 }
 
