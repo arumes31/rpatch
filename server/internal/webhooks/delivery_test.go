@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/smtp"
 	"strings"
@@ -24,9 +25,13 @@ func capture(t *testing.T, status int) chan map[string]string {
 	t.Cleanup(func() { webhookClient = previous })
 	got := make(chan map[string]string, 10)
 	webhookClient = &http.Client{Transport: deliveryTransport(func(r *http.Request) (*http.Response, error) {
-		body := map[string]string{}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			return nil, err
+		}
+		body := map[string]string{}
+		for k, v := range raw {
+			body[k] = fmt.Sprint(v)
 		}
 		body["url"], body["content-type"] = r.URL.Path, r.Header.Get("Content-Type")
 		got <- body
@@ -38,7 +43,7 @@ func capture(t *testing.T, status int) chan map[string]string {
 func TestProviderWebhookPayloads(t *testing.T) {
 	got := capture(t, 200)
 	set := db.Notifications{SlackURL: "https://hooks.example.invalid/slack", DiscordURL: "https://hooks.example.invalid/discord", TeamsURL: "https://hooks.example.invalid/teams"}
-	for _, d := range senders(set, WebhookPayload{Event: "job_failed", Message: strings.Repeat("x", 3000)}) {
+	for _, d := range senders(set, WebhookPayload{Event: "job_failed", Message: strings.Repeat("x", 3000) + " <!channel>"}) {
 		if err := d.send(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -50,6 +55,12 @@ func TestProviderWebhookPayloads(t *testing.T) {
 	}
 	if b := bodies["/slack"]; !strings.HasPrefix(b["text"], "[rpatch] xxx") || b["content-type"] != "application/json" {
 		t.Errorf("slack: %+v", b)
+	}
+	if b := bodies["/slack"]; !strings.HasSuffix(b["text"], " &lt;!channel&gt;") {
+		t.Error("slack: agent text can form a mention")
+	}
+	if b := bodies["/discord"]; b["allowed_mentions"] != "map[parse:[]]" {
+		t.Errorf("discord: mentions allowed: %q", b["allowed_mentions"])
 	}
 	if b := bodies["/discord"]; len([]rune(b["content"])) > 2000 || !strings.HasPrefix(b["content"], "[rpatch] xxx") {
 		t.Errorf("discord: %d characters", len([]rune(b["content"])))

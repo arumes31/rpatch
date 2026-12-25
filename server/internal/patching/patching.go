@@ -769,7 +769,7 @@ func (s *Scheduler) run(ctx context.Context, manual bool, scheduleID int, wantDa
 	}
 	msg += containerSummary(containerUpdates, containerFailed)
 	s.lastFailed = len(failed)
-	log.Print(msg)
+	log.Printf("%q", msg)
 	notify(webhooks.WebhookPayload{Event: "window_summary", Message: msg})
 	// Do not certify a paused/cutoff-expired window that patched zero hosts as
 	// a clean ring predecessor pass.

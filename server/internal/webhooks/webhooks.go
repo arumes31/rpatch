@@ -62,19 +62,22 @@ type delivery struct {
 	send   func(context.Context) error
 }
 
+// slackEscape keeps agent text from forming links or mentions such as <!channel>.
+var slackEscape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 // senders returns one delivery per configured target that takes this event.
 func senders(set db.Notifications, p WebhookPayload) []delivery {
 	text := "[rpatch] " + p.Message
 	var out []delivery
 	if set.SlackURL != "" {
 		out = append(out, delivery{"Slack", func(ctx context.Context) error {
-			return postJSON(ctx, "Slack", set.SlackURL, map[string]string{"text": text})
+			return postJSON(ctx, "Slack", set.SlackURL, map[string]string{"text": slackEscape.Replace(text)})
 		}})
 	}
 	if set.DiscordURL != "" {
 		// Discord rejects content over 2000 characters.
 		out = append(out, delivery{"Discord", func(ctx context.Context) error {
-			return postJSON(ctx, "Discord", set.DiscordURL, map[string]string{"content": truncate(text, 1900)})
+			return postJSON(ctx, "Discord", set.DiscordURL, map[string]any{"content": truncate(text, 1900), "allowed_mentions": map[string][]string{"parse": {}}})
 		}})
 	}
 	if set.TeamsURL != "" {

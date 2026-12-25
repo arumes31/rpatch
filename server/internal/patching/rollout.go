@@ -137,7 +137,7 @@ func runRollout(ctx context.Context, trigger string) (failed string) {
 		rollout.Current = n.Hostname
 		rolloutMu.Unlock()
 		if msg := updateOne(ctx, n, trigger); msg != "" {
-			log.Printf("Agent update stopped at %s: %s", n.Hostname, msg)
+			log.Printf("Agent update stopped at %s: %q", n.Hostname, msg)
 			return n.Hostname + ": " + msg
 		}
 		rolloutMu.Lock()
