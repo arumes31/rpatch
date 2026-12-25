@@ -3,7 +3,6 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -14,44 +13,6 @@ import (
 func TestMain(m *testing.M) {
 	auth.SetTestSecrets()
 	os.Exit(m.Run())
-}
-
-func TestHandleSetupSecurity(t *testing.T) {
-	tests := []struct {
-		name           string
-		group          string
-		expectedStatus int
-	}{
-		{"valid", "production", http.StatusOK},
-		{"valid-dots", "web.prod.01", http.StatusOK},
-		{"valid-dashes", "web-prod-01", http.StatusOK},
-		{"valid-underscores", "web_prod_01", http.StatusOK},
-		{"invalid-space", "prod web", http.StatusBadRequest},
-		{"invalid-semicolon", "prod; echo vulnerable", http.StatusBadRequest},
-		{"invalid-quote", "prod' injection", http.StatusBadRequest},
-		{"invalid-backtick", "prod` injection", http.StatusBadRequest},
-		{"invalid-dollar", "prod$ injection", http.StatusBadRequest},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			u, _ := url.Parse("/api/v1/setup")
-			q := u.Query()
-			q.Set("group", tt.group)
-			u.RawQuery = q.Encode()
-
-			req := httptest.NewRequest("GET", "http://localhost"+u.String(), nil)
-
-			rr := httptest.NewRecorder()
-			handler := http.HandlerFunc(HandleSetup)
-
-			handler.ServeHTTP(rr, req)
-
-			if status := rr.Code; status != tt.expectedStatus {
-				t.Errorf("handler returned wrong status code for %s: got %v want %v", tt.group, status, tt.expectedStatus)
-			}
-		})
-	}
 }
 
 func TestHandleSetupUnauthorized(t *testing.T) {

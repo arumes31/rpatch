@@ -66,6 +66,7 @@ func TestBearerRequestsRateLimited(t *testing.T) {
 	old, oldBad := apiLimiter, badTokenLimiter
 	apiLimiter, badTokenLimiter = NewRateLimiter(1, time.Minute), NewRateLimiter(2, time.Minute)
 	t.Cleanup(func() { apiLimiter, badTokenLimiter = old, oldBad })
+	audit := captureAudit(t)
 	h := AuthMiddleware(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	do := func(token string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
@@ -93,6 +94,9 @@ func TestBearerRequestsRateLimited(t *testing.T) {
 		if rr := do(token); rr.Code != http.StatusTooManyRequests {
 			t.Fatalf("%q after too many bad tokens: %d", token, rr.Code)
 		}
+	}
+	if a := *audit; len(a) != 2 || a[0].Action != "sign-in failed" || a[1].Action != "sign-in failed" {
+		t.Fatalf("want one audit entry per rejected token, got %+v", a)
 	}
 }
 

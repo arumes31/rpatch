@@ -49,23 +49,29 @@ func TestHandleWebSocket(t *testing.T) {
 	header := http.Header{}
 	header.Add("Authorization", "Bearer "+token)
 
-	t.Run("Heartbeat", func(t *testing.T) {
+	t.Run("Heartbeat and disconnect", func(t *testing.T) {
 		ws, _, err := websocket.DefaultDialer.Dial(u, header)
 		if err != nil {
 			t.Fatalf("Failed to connect to websocket: %v", err)
 		}
 		defer func() { _ = ws.Close() }()
-
-		heartbeat := struct {
-			Type    string          `json:"type"`
-			Payload json.RawMessage `json:"payload"`
-		}{
-			Type:    "heartbeat",
-			Payload: json.RawMessage(`{"mac_address":"test-mac", "hostname":"test-node", "os":"Linux"}`),
+		waitOnline := func(want bool) {
+			t.Helper()
+			for deadline := time.Now().Add(3 * time.Second); fleet.Registry.IsOnline("test-mac") != want; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("node online = %v, want %v", !want, want)
+				}
+			}
 		}
-		_ = ws.WriteJSON(heartbeat)
 
-		time.Sleep(50 * time.Millisecond)
+		if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"heartbeat","payload":{"mac_address":"test-mac","hostname":"test-node","os":"Linux"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		waitOnline(true)
+		if err := ws.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitOnline(false)
 	})
 
 	t.Run("Metrics and progress", func(t *testing.T) {
@@ -92,25 +98,6 @@ func TestHandleWebSocket(t *testing.T) {
 		if ws != nil {
 			defer func() { _ = ws.Close() }()
 			_ = ws.WriteMessage(websocket.TextMessage, []byte("invalid json"))
-			time.Sleep(50 * time.Millisecond)
-		}
-	})
-
-	t.Run("Disconnect", func(t *testing.T) {
-		ws, _, _ := websocket.DefaultDialer.Dial(u, header)
-		if ws != nil {
-			heartbeat := struct {
-				Type    string          `json:"type"`
-				Payload json.RawMessage `json:"payload"`
-			}{
-				Type:    "heartbeat",
-				Payload: json.RawMessage(`{"mac_address":"test-mac", "hostname":"temp"}`),
-			}
-			_ = ws.WriteJSON(heartbeat)
-			time.Sleep(50 * time.Millisecond)
-			if err := ws.Close(); err != nil {
-				t.Fatal(err)
-			}
 			time.Sleep(50 * time.Millisecond)
 		}
 	})

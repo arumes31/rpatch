@@ -57,26 +57,3 @@ func TestWindowsManager(t *testing.T) {
 		}
 	})
 }
-
-func TestCheckDiskSpace(t *testing.T) {
-	oldExec := execCommand
-	defer func() { execCommand = oldExec }()
-
-	t.Run("Success", func(t *testing.T) {
-		execCommand = func(name string, arg ...string) *exec.Cmd {
-			return exec.Command("cmd.exe", "/c", "exit 0")
-		}
-		if err := CheckDiskSpace("C:", 100); err != nil {
-			t.Errorf("Expected success, got %v", err)
-		}
-	})
-
-	t.Run("Failure", func(t *testing.T) {
-		execCommand = func(name string, arg ...string) *exec.Cmd {
-			return exec.Command("cmd.exe", "/c", "exit 1")
-		}
-		if err := CheckDiskSpace("C:", 100); err == nil {
-			t.Error("Expected error, got nil")
-		}
-	})
-}

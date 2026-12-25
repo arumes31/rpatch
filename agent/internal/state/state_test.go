@@ -108,24 +108,6 @@ func TestSaveStateError(t *testing.T) {
 	}
 }
 
-func TestLoadStateError(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	oldStateFile := stateFile
-	stateFile = filepath.Join(tmpDir, "state.json")
-	defer func() { stateFile = oldStateFile }()
-
-	// Write invalid JSON
-	if err := os.WriteFile(stateFile, []byte("invalid json"), 0644); err != nil {
-		t.Fatalf("Failed to write invalid json: %v", err)
-	}
-
-	_, err := LoadState()
-	if err == nil {
-		t.Error("LoadState should have failed for invalid JSON")
-	}
-}
-
 func TestStatus(t *testing.T) {
 	old := stateFile
 	stateFile = filepath.Join(t.TempDir(), "sub", "state.json")

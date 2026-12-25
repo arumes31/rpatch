@@ -237,28 +237,6 @@ func TestHandleAgentLoginRejectsStaleSignedRequest(t *testing.T) {
 	}
 }
 
-func TestHandleAgentLoginStorageFailure(t *testing.T) {
-	mock := apiDatabase(t)
-	expectNodeLock(mock, "node")
-	mock.ExpectQuery("SELECT EXISTS").WithArgs("node").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-	mock.ExpectExec("DELETE FROM registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("INSERT INTO registration_nonces").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO node_enrollments").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO nodes").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO refresh_tokens").WithArgs("node", sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnError(errors.New("storage unavailable"))
-	mock.ExpectRollback()
-	timestamp := time.Now().Format(time.RFC3339)
-	body, err := json.Marshal(signedLogin("node", timestamp))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rr := httptest.NewRecorder()
-	HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
-	if rr.Code != http.StatusInternalServerError || strings.Contains(rr.Body.String(), "access_token") {
-		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
-	}
-}
-
 func TestHandleAgentRefreshRotation(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                   string
@@ -374,6 +352,16 @@ func TestHandleAgentLoginDatabaseFailures(t *testing.T) {
 			m.ExpectExec("DELETE FROM registration_nonces").WillReturnError(errors.New("unavailable"))
 			m.ExpectRollback()
 		}},
+		{"token storage", func(m sqlmock.Sqlmock) {
+			expectNodeLock(m, "node")
+			m.ExpectQuery("SELECT EXISTS").WithArgs("node").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			m.ExpectExec("DELETE FROM registration_nonces").WillReturnResult(sqlmock.NewResult(0, 0))
+			m.ExpectExec("INSERT INTO registration_nonces").WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectExec("INSERT INTO node_enrollments").WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectExec("INSERT INTO nodes").WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectExec("INSERT INTO refresh_tokens").WithArgs("node", sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnError(errors.New("unavailable"))
+			m.ExpectRollback()
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.prepare(apiDatabase(t))
@@ -383,7 +371,7 @@ func TestHandleAgentLoginDatabaseFailures(t *testing.T) {
 			}
 			rr := httptest.NewRecorder()
 			HandleAgentLogin(rr, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
-			if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "Failed to record enrollment") {
+			if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "Failed to record enrollment") || strings.Contains(rr.Body.String(), "access_token") {
 				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 			}
 		})

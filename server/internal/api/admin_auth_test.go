@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/arumes31/rpatch/server/internal/auth"
-	"github.com/arumes31/rpatch/server/internal/db"
 )
 
 func okHandler(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
@@ -107,9 +106,11 @@ func TestAdminSessionEnds(t *testing.T) {
 		return rr.Code
 	}
 	cookie := loginCookie(t)
-	t.Setenv("ADMIN_TOKEN", "rotated-admin")
-	if got := get(cookie); got != http.StatusUnauthorized {
-		t.Errorf("session after ADMIN_TOKEN change: got %d", got)
+	for _, token := range []string{"rotated-admin", ""} {
+		t.Setenv("ADMIN_TOKEN", token)
+		if got := get(cookie); got != http.StatusUnauthorized {
+			t.Errorf("session after ADMIN_TOKEN change to %q: got %d", token, got)
+		}
 	}
 	t.Setenv("ADMIN_TOKEN", "secret-admin")
 	if got := get(cookie); got != http.StatusOK {
@@ -146,12 +147,18 @@ func TestRequireAdminPage(t *testing.T) {
 	if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/login" {
 		t.Errorf("no session: got %d %q", rr.Code, rr.Header().Get("Location"))
 	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("no session: Cache-Control=%q want no-store", got)
+	}
 	req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil)
 	req.AddCookie(loginCookie(t))
 	rr = httptest.NewRecorder()
 	RequireAdminPage(okHandler)(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Errorf("with session: got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("with session: Cache-Control=%q want no-store", got)
 	}
 }
 
@@ -179,20 +186,6 @@ func TestAdminLoginRateLimit(t *testing.T) {
 	}
 	if c := try("2.2.2.2"); c != http.StatusUnauthorized {
 		t.Errorf("another client behind the proxy must not be limited, got %d", c)
-	}
-}
-
-func TestSessionRequiresAdminToken(t *testing.T) {
-	auth.SetTestSecrets()
-	t.Setenv("ADMIN_TOKEN", "secret-admin")
-	cookie := loginCookie(t)
-	t.Setenv("ADMIN_TOKEN", "")
-	req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/api/v1/nodes", nil)
-	req.AddCookie(cookie)
-	rr := httptest.NewRecorder()
-	AuthMiddleware(okHandler)(rr, req)
-	if rr.Code != http.StatusUnauthorized {
-		t.Errorf("session accepted while ADMIN_TOKEN is unset: %d", rr.Code)
 	}
 }
 
@@ -243,21 +236,6 @@ func TestSameOriginAndSecurityHardening(t *testing.T) {
 		})
 	}
 
-	t.Run("RequireAdminPage sets no-store", func(t *testing.T) {
-		rr := httptest.NewRecorder()
-		RequireAdminPage(okHandler)(rr, httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil))
-		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
-			t.Fatalf("unauth Cache-Control=%q want no-store", got)
-		}
-		req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil)
-		req.AddCookie(cookie)
-		rr = httptest.NewRecorder()
-		RequireAdminPage(okHandler)(rr, req)
-		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
-			t.Fatalf("auth Cache-Control=%q want no-store", got)
-		}
-	})
-
 	t.Run("multi-header X-Forwarded-For uses rightmost", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/", nil)
 		req.RemoteAddr = "10.0.0.1:5555"
@@ -283,46 +261,6 @@ func TestSameOriginAndSecurityHardening(t *testing.T) {
 		}
 		if _, err := auth.ValidateAccessToken(agentTok); err != nil {
 			t.Fatalf("agent token invalidated: %v", err)
-		}
-	})
-
-	t.Run("badTokenLimiter reserves, refunds, and audits failures", func(t *testing.T) {
-		oldAudit := addAudit
-		t.Cleanup(func() { addAudit = oldAudit })
-		var actions []string
-		addAudit = func(e db.AuditEntry) error {
-			actions = append(actions, e.Action)
-			return nil
-		}
-		oldLimiter := badTokenLimiter
-		badTokenLimiter = NewRateLimiter(2, time.Minute)
-		t.Cleanup(func() { badTokenLimiter = oldLimiter })
-
-		call := func(tok string) int {
-			req := httptest.NewRequest(http.MethodGet, "http://rpatch.test/api/v1/nodes", nil)
-			req.RemoteAddr = "203.0.113.9:1234"
-			req.Header.Set("Authorization", "Bearer "+tok)
-			rr := httptest.NewRecorder()
-			AuthMiddleware(okHandler)(rr, req)
-			return rr.Code
-		}
-		if c := call("secret-admin"); c != http.StatusOK {
-			t.Fatalf("valid token: %d", c)
-		}
-		if c := call("secret-admin"); c != http.StatusOK {
-			t.Fatalf("second valid token refunded? got %d", c)
-		}
-		if c := call("bad1"); c != http.StatusUnauthorized {
-			t.Fatalf("bad1: %d", c)
-		}
-		if c := call("bad2"); c != http.StatusUnauthorized {
-			t.Fatalf("bad2: %d", c)
-		}
-		if c := call("secret-admin"); c != http.StatusTooManyRequests {
-			t.Fatalf("after limit exhausted: %d want 429", c)
-		}
-		if len(actions) != 2 || actions[0] != "sign-in failed" || actions[1] != "sign-in failed" {
-			t.Fatalf("audit actions=%v", actions)
 		}
 	})
 }

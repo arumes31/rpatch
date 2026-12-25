@@ -10,13 +10,6 @@ import (
 	"testing"
 )
 
-func TestUpdateResult(t *testing.T) {
-	res := UpdateResult{Success: true, Output: "done"}
-	if !res.Success || res.Output != "done" {
-		t.Errorf("Expected success and 'done' output, got Success:%v, Output:%s", res.Success, res.Output)
-	}
-}
-
 func TestSelfDestructPrivileges(t *testing.T) {
 	oldEuid := geteuidFunc
 	defer func() { geteuidFunc = oldEuid }()
@@ -183,6 +176,10 @@ func TestSelfDestruct(t *testing.T) {
 		linux(t, []string{"/run/systemd/system", "/etc/systemd/system/rpatch-agent.service"}, false,
 			"sh -c sleep 2; systemctl stop rpatch-agent; systemctl disable rpatch-agent; rm -f /etc/systemd/system/rpatch-agent.service; systemctl daemon-reload"+files)
 	})
+	t.Run("SystemdNotRunning", func(t *testing.T) {
+		linux(t, []string{"/etc/systemd/system/rpatch-agent.service"}, true,
+			"sh -c sleep 2; systemctl stop rpatch-agent; systemctl disable rpatch-agent; rm -f /etc/systemd/system/rpatch-agent.service; systemctl daemon-reload"+files)
+	})
 	t.Run("OpenRC", func(t *testing.T) {
 		linux(t, []string{"/etc/systemd/system/rpatch-agent.service", "/etc/init.d/rpatch-agent"}, true,
 			"sh -c sleep 2; rc-service rpatch-agent stop; rc-update del rpatch-agent default; rm -f /etc/init.d/rpatch-agent /var/log/rpatch-agent.log"+files)
@@ -251,37 +248,6 @@ func TestSelfDestruct(t *testing.T) {
 			t.Error("Expected failure due to cmd.Start failure")
 		}
 	})
-}
-
-func TestSelfDestruct_SystemdFailures(t *testing.T) {
-	oldEuid := geteuidFunc
-	defer func() { geteuidFunc = oldEuid }()
-	oldExec := execCommand
-	defer func() { execCommand = oldExec }()
-	oldStat := statFunc
-	defer func() { statFunc = oldStat }()
-	oldExe := osExecutableFunc
-	defer func() { osExecutableFunc = oldExe }()
-	oldGoos := goosFunc
-	defer func() { goosFunc = oldGoos }()
-
-	geteuidFunc = func() int { return 0 }
-	osExecutableFunc = func() (string, error) { return "/path/to/exe", nil }
-	goosFunc = func() string { return "linux" }
-	statFunc = func(name string) (os.FileInfo, error) {
-		if name == "/etc/systemd/system/rpatch-agent.service" {
-			return nil, nil
-		}
-		return nil, os.ErrNotExist
-	}
-	execCommand = func(name string, arg ...string) *exec.Cmd {
-		return getMockCommandNoCtx(name, arg...)
-	}
-
-	err := SelfDestruct()
-	if err != nil {
-		t.Errorf("Expected success even if systemctl fails (it ignores Run() errors), got %v", err)
-	}
 }
 
 func TestRunningKernelReplaced(t *testing.T) {

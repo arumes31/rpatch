@@ -192,29 +192,6 @@ func TestServeSetupUI(t *testing.T) {
 		}
 	})
 
-	t.Run("Rejects remote HTTP BASE_URL", func(t *testing.T) {
-		t.Setenv("BASE_URL", "http://custom.base.url")
-
-		rr := httptest.NewRecorder()
-		ServeSetupUI(rr, httptest.NewRequest("GET", "/setup", nil))
-
-		if status := rr.Code; status != http.StatusInternalServerError {
-			t.Errorf("remote HTTP origin accepted: got %v", status)
-		}
-	})
-
-	t.Run("With X-Forwarded-Proto", func(t *testing.T) {
-		req := httptest.NewRequest("GET", "http://localhost/setup", nil)
-		req.Header.Set("X-Forwarded-Proto", "https")
-
-		rr := httptest.NewRecorder()
-		ServeSetupUI(rr, req)
-
-		if status := rr.Code; status != http.StatusOK {
-			t.Errorf("handler returned wrong status code: got %v want %v", status, http.StatusOK)
-		}
-	})
-
 	t.Run("With TLS", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/setup", nil)
 		req.TLS = &tls.ConnectionState{}

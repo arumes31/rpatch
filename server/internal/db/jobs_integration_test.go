@@ -12,13 +12,7 @@ import (
 
 // The TestMigrations prefix keeps this in the CI integration run.
 func TestMigrationsPatchJobs(t *testing.T) {
-	conn, m := migrationDatabase(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	previous := DB
-	DB = conn
-	t.Cleanup(func() { DB = previous })
+	useMigrated(t)
 
 	const node = "0b5e2c1a-7d4f-4e2b-9c3a-1f2e3d4c5b6a"
 	if err := EnrollNode(node, "jobs-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {
@@ -125,7 +119,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	if open, err := ListOpenJobs(); err != nil || len(open) != 1 || open[node].ID != stale || open[node].Action != "reboot" {
 		t.Fatalf("open jobs: %+v %v", open, err)
 	}
-	if _, err := conn.Exec(`UPDATE jobs SET created_at = now() - interval '1 hour' WHERE id = $1`, stale); err != nil {
+	if _, err := DB.Exec(`UPDATE jobs SET created_at = now() - interval '1 hour' WHERE id = $1`, stale); err != nil {
 		t.Fatal(err)
 	}
 	if expired, err := ExpireJobs(); err != nil || len(expired) != 1 || expired[0].ID != stale || expired[0].Hostname != "host-a" {
@@ -142,7 +136,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 	}
 	// A container update may run for 3 hours; other jobs expire after 2.
 	long, _ := CreateJob(node, "update_containers", "manual", "boot-2")
-	if _, err := conn.Exec(`UPDATE jobs SET created_at = now() - interval '150 minutes' WHERE id = $1`, long); err != nil {
+	if _, err := DB.Exec(`UPDATE jobs SET created_at = now() - interval '150 minutes' WHERE id = $1`, long); err != nil {
 		t.Fatal(err)
 	}
 	if expired, _ := ExpireJobs(); len(expired) != 0 {
@@ -197,13 +191,7 @@ func TestMigrationsPatchJobs(t *testing.T) {
 }
 
 func TestMigrationsHostMetricsAndWindowControls(t *testing.T) {
-	conn, m := migrationDatabase(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	previous := DB
-	DB = conn
-	t.Cleanup(func() { DB = previous })
+	useMigrated(t)
 
 	const node = "5c1d9e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
 	if err := EnrollNode(node, "metrics-nonce", time.Now().Add(10*time.Minute), "tok", time.Now().Add(time.Hour)); err != nil {

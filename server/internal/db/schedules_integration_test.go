@@ -11,13 +11,7 @@ import (
 
 // The TestMigrations prefix keeps this in the CI integration run.
 func TestMigrationsSchedules(t *testing.T) {
-	conn, m := migrationDatabase(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	previous := DB
-	DB = conn
-	t.Cleanup(func() { DB = previous })
+	useMigrated(t)
 
 	nodes := []string{"node-a", "node-b", "node-c"}
 	for i, n := range nodes {
@@ -83,13 +77,7 @@ func TestMigrationsSchedules(t *testing.T) {
 }
 
 func TestMigrationsContainerPolicyAndSettings(t *testing.T) {
-	conn, m := migrationDatabase(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	previous := DB
-	DB = conn
-	t.Cleanup(func() { DB = previous })
+	useMigrated(t)
 
 	if err := EnrollNode("node-a", "nonce-a", time.Now().Add(10*time.Minute), "tok-a", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
