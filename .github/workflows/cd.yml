@@ -189,6 +189,7 @@ jobs:
     steps:
       - name: Find the published image of the tagged commit
         id: commit
+        shell: bash # with pipefail
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
