@@ -34,9 +34,10 @@ Integration tests need a PostgreSQL that may be wiped. Run them if you touched t
 ```bash
 docker run -d --rm --name rpatch-test-db -p 127.0.0.1:5432:5432 \
   -e POSTGRES_PASSWORD=password -e POSTGRES_DB=rpatch postgres:18-alpine
-cd server
-RPATCH_MIGRATION_TEST_URL='postgres://postgres:password@localhost:5432/rpatch?sslmode=disable' \
-  go test -tags integration -p 1 ./...
+for i in $(seq 60); do docker exec rpatch-test-db pg_isready -h localhost && break; sleep 1; done
+(cd server &&
+  RPATCH_MIGRATION_TEST_URL='postgres://postgres:password@localhost:5432/rpatch?sslmode=disable' \
+  go test -tags integration -p 1 ./...)
 docker stop rpatch-test-db
 ```
 
@@ -65,3 +66,5 @@ go test -race ./...
 ## Pull requests
 
 Create a branch, keep commits small and use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) subjects such as `fix(agent): wait for the dpkg lock`. A merge to `main` publishes new images that running installations pull, so `main` must always work.
+
+To release, push a `vX.Y.Z` tag on a `main` commit that has a `sha-` image. Commits that change only Markdown files get no image.

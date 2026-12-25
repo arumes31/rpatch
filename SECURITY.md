@@ -23,7 +23,7 @@ Please include the affected version (commit), the steps to reproduce and what an
 
 - Whoever has `ADMIN_TOKEN` can patch and reboot hosts, update containers, and add or remove hosts.
 - Whoever controls the server also controls the installer that new hosts run as root.
-- With `COMMAND_SIGNING_KEY` set, agents refuse jobs that this key did not sign for them. The key is in the server's environment, so it does not protect against a compromised server.
+- Agents installed while `COMMAND_SIGNING_KEY` is set refuse jobs that this key did not sign for them. If you set the key later, re-run the installer on the older hosts. The key is in the server's environment, so it does not protect against a compromised server.
 - Agents accept only self-updates signed by the key that the publishing workflow holds.
 
 **Where secrets are.** `.env` holds all server secrets. The database, and every backup of it, holds the SMTP password and the webhook URLs in clear text. An agent keeps its tokens in `/etc/rpatch/tokens.json`, readable by root only.

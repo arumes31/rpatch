@@ -128,8 +128,8 @@ EOF
 in your password manager.
 
 **3. Turn on command signing (recommended).** Agents then refuse any job the
-server did not sign for them. Skip this step if `.env` already has a
-`COMMAND_SIGNING_KEY`, as after the README quick start:
+server did not sign for them. Skip this step if `COMMAND_SIGNING_KEY` in `.env`
+already has a value, as after the README quick start:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out command-key.pem

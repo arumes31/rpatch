@@ -65,14 +65,14 @@ You need Docker with Compose, `curl` and `openssl`. This downloads the compose f
 
 ```bash
 mkdir rpatch && cd rpatch &&
-  curl -fsSLO https://raw.githubusercontent.com/arumes31/rpatch/main/docker-compose.yml
-(umask 077
-  for v in POSTGRES_PASSWORD JWT_SECRET REGISTRATION_SECRET ADMIN_TOKEN; do
-    echo "$v=$(openssl rand -hex 32)"
-  done > .env
-  echo "COMMAND_SIGNING_KEY=$(openssl rand -base64 32)" >> .env
-  echo "BASE_URL=http://localhost:8080" >> .env)
-docker compose up -d --wait
+  curl -fsSLO https://raw.githubusercontent.com/arumes31/rpatch/main/docker-compose.yml &&
+  (umask 077
+    for v in POSTGRES_PASSWORD JWT_SECRET REGISTRATION_SECRET ADMIN_TOKEN; do
+      echo "$v=$(openssl rand -hex 32)"
+    done > .env
+    echo "COMMAND_SIGNING_KEY=$(openssl rand -base64 32)" >> .env
+    echo "BASE_URL=http://localhost:8080" >> .env) &&
+  docker compose up -d --wait
 ```
 
 Open <http://localhost:8080> and sign in with the `ADMIN_TOKEN` from `.env`. Hosts cannot reach `localhost`, so continue with [Installation](#installation) to patch real machines.
@@ -127,7 +127,7 @@ services:
 <details>
 <summary><b>docker run</b></summary>
 
-Create `.env` with the second quick start command, then start PostgreSQL and the server. The server restarts until the database accepts connections.
+Create `.env` with the `(umask ...)` block of the quick start, then start PostgreSQL and the server. The server restarts until the database accepts connections.
 
 ```bash
 . ./.env
@@ -148,7 +148,12 @@ docker run -d --name rpatch --network rpatch --restart unless-stopped \
 
 ```bash
 git clone https://github.com/arumes31/rpatch.git && cd rpatch
-docker compose build server   # then create .env as in the quick start
+```
+
+Create `.env` with the `(umask ...)` block of the quick start, then build and start:
+
+```bash
+docker compose build server
 docker compose up -d
 ```
 
@@ -209,7 +214,7 @@ Set these in `.env`. Secrets need at least 32 characters. Schedules, host polici
 | `RPATCH_AGENT_AUTO_UPDATE` | `false` | no | Update outdated agents without a click |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | | no | Serve HTTPS without a proxy, set both |
 | `DB_URL` | set by Compose | yes | PostgreSQL URL for `docker run` |
-| `PORT` | `8080` | no | Listen port, `docker run` only |
+| `PORT` | `8080` | no | Listen port, `docker run` only. Change the second port in `-p` too |
 
 ## Documentation
 

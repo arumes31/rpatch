@@ -26,7 +26,7 @@ There is no release yet. Every change on `main` is published as `ghcr.io/arumes3
 - The compose file runs PostgreSQL 18 and upgrades an existing PostgreSQL 15 data directory in place. Back it up first.
 - Notifications are set up in the dashboard. The `SMTP_*`, `MAIL_*` and `*_WEBHOOK_URL` variables are imported once and then ignored.
 - Images are published only after CI passed for the newest commit of the branch.
-- Updated dependencies, among them the PostgreSQL driver pgx to 5.14.0.
+- Updated dependencies, among them the PostgreSQL driver pgx to 5.14.0. For an external database: PostgreSQL 14 is no longer supported, and `sslmode=verify-ca` without a root certificate now also checks the host name.
 - New blueprint gear logo and a shorter README. The details are in the operations guide.
 
 ### Fixed
@@ -41,7 +41,7 @@ There is no release yet. Every change on `main` is published as `ghcr.io/arumes3
 - Too many wrong API tokens block the client address for up to a minute.
 - Signing out revokes the session on the server.
 - Container updates ignore an image reference that was inherited from image labels.
-- Agent credentials issued before a revocation stay invalid after the host enrolls again.
+- Agent credentials issued before a revocation stay invalid after the host enrolls again. If you revoked a host because of a stolen token before this update, revoke and re-install it once more.
 - Host names and job errors sent by agents can no longer create mentions in Slack and Discord, disguised links in Slack, or fake log lines.
 - The images require patched BusyBox packages.
 
