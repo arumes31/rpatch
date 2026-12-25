@@ -405,6 +405,16 @@ func TestPinnedContainerFollowsItsLabelOnPodman(t *testing.T) {
 	}
 }
 
+func TestImageLabelWhenTheImageCannotBeInspected(t *testing.T) {
+	for configImage, want := range map[string]string{"sha256:gone": "app:1", "gone": "app:1", "nginx:1": "nginx:1"} {
+		ct := container{Image: "sha256:gone", Config: map[string]any{"Image": configImage, "Labels": map[string]any{labelImageRef: "app:1"}}}
+		testClient(t, newFake()).dropInheritedRef(context.Background(), ct)
+		if got := ct.ref(); got != want {
+			t.Errorf("%s: ref = %q, want %q", configImage, got, want)
+		}
+	}
+}
+
 func TestTargetedUpdateOfExcludedContainerFails(t *testing.T) {
 	f := newFake()
 	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)

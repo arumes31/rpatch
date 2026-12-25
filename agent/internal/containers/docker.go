@@ -282,7 +282,12 @@ func (c *client) dropInheritedRef(ctx context.Context, ct container) {
 		return
 	}
 	im, err := c.inspectImage(ctx, ct.Image)
-	if err != nil || (container{Config: im.Config}).labels()[labelImageRef] == r {
+	inherited := (container{Config: im.Config}).labels()[labelImageRef] == r
+	if err != nil { // a container pinned to an ID must not lose its reference for good
+		s, _ := ct.Config["Image"].(string)
+		inherited = !strings.HasPrefix(s, "sha256:") && s != strings.TrimPrefix(ct.Image, "sha256:")
+	}
+	if inherited {
 		delete(ct.Config["Labels"].(map[string]any), labelImageRef)
 	}
 }
