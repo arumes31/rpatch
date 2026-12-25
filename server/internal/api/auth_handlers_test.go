@@ -239,14 +239,15 @@ func TestHandleAgentLoginRejectsStaleSignedRequest(t *testing.T) {
 
 func TestHandleAgentRefreshRotation(t *testing.T) {
 	for _, tc := range []struct {
-		name                                                   string
-		reused, consumeError, invalid, mismatch, access, store bool
-		storeError                                             bool
-		status                                                 int
-		message                                                string
+		name                                                     string
+		reused, consumeError, invalid, mismatch, access, revoked bool
+		storeError                                               bool
+		status                                                   int
+		message                                                  string
 	}{
 		{name: "success", status: http.StatusOK},
 		{name: "reused token revokes node", reused: true, status: http.StatusUnauthorized, message: "Invalid or expired"},
+		{name: "token of a revoked enrollment revokes nothing", revoked: true, status: http.StatusUnauthorized, message: "Invalid or expired"},
 		{name: "database unavailable", consumeError: true, status: http.StatusInternalServerError, message: "Failed to rotate"},
 		{name: "invalid jwt", invalid: true, status: http.StatusUnauthorized, message: "Invalid refresh token payload"},
 		{name: "different subject", mismatch: true, status: http.StatusUnauthorized, message: "Invalid refresh token payload"},
@@ -273,6 +274,9 @@ func TestHandleAgentRefreshRotation(t *testing.T) {
 			hash := sha256.Sum256([]byte(token))
 			digest := hex.EncodeToString(hash[:])
 			if !tc.invalid && !tc.mismatch && !tc.access {
+				mock.ExpectQuery("SELECT EXISTS").WithArgs("node", sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(!tc.revoked))
+			}
+			if !tc.invalid && !tc.mismatch && !tc.access && !tc.revoked {
 				expectNodeLock(mock, "node")
 				mock.ExpectExec(`DELETE FROM refresh_tokens WHERE mac_address = \$1\s+AND \(expires_at`).WithArgs("node").WillReturnResult(sqlmock.NewResult(0, 0))
 				consume := mock.ExpectExec("UPDATE refresh_tokens SET rotated_at").WithArgs("node", digest, sqlmock.AnyArg())

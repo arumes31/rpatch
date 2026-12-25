@@ -146,8 +146,8 @@ func EnrollNode(mac, nonce string, nonceExpiresAt time.Time, refreshToken string
 		if !fresh {
 			return ErrNonceUsed
 		}
-		if _, err := tx.Exec(`INSERT INTO node_enrollments (mac_address, enrolled_at, expires_at) VALUES ($1, CURRENT_TIMESTAMP, $2)
-			ON CONFLICT (mac_address) DO UPDATE SET enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, tokens_valid_after = NULL`, mac, expiresAt); err != nil {
+		if _, err := tx.Exec(`INSERT INTO node_enrollments (mac_address, enrolled_at, expires_at, tokens_valid_after) VALUES ($1, CURRENT_TIMESTAMP, $2, $3)
+			ON CONFLICT (mac_address) DO UPDATE SET enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, tokens_valid_after = EXCLUDED.tokens_valid_after`, mac, expiresAt, time.Now().Add(-time.Minute)); err != nil {
 			return err
 		}
 		// refresh_tokens references nodes; the first heartbeat fills in the

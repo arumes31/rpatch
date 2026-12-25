@@ -139,6 +139,13 @@ func TestMigrationsEnrollmentLifecycle(t *testing.T) {
 	if err := EnrollNode(mac, "nonce-5", nonceExpires, "token-2", expires); err != nil {
 		t.Fatalf("re-enrollment after operator revocation: %v", err)
 	}
+	// Tokens from before the revocation stay useless, the new ones work.
+	if ok, err := IsEnrolled(mac, time.Now().Add(-2*time.Minute)); err != nil || ok {
+		t.Fatalf("token of the revoked enrollment accepted after re-enrollment: %v %v", ok, err)
+	}
+	if ok, err := IsEnrolled(mac, time.Now().Truncate(time.Second)); err != nil || !ok {
+		t.Fatalf("token of the new enrollment refused: %v %v", ok, err)
+	}
 	if ok, err := RotateRefreshToken(mac, "token-2", "token-3", expires); err != nil || !ok {
 		t.Fatalf("rotation after re-enrollment = %v, %v", ok, err)
 	}
