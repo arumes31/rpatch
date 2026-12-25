@@ -42,7 +42,7 @@ There is no release yet. Every change on `main` is published as `ghcr.io/arumes3
 - Signing out revokes the session on the server.
 - Container updates ignore an image reference that was inherited from image labels.
 - Agent credentials issued before a revocation stay invalid after the host enrolls again.
-- Host names and job errors sent by agents can no longer create mentions or links in Slack and Discord messages, or fake log lines.
+- Host names and job errors sent by agents can no longer create mentions in Slack and Discord, disguised links in Slack, or fake log lines.
 - The images require patched BusyBox packages.
 
 [Unreleased]: https://github.com/arumes31/rpatch/commits/main
