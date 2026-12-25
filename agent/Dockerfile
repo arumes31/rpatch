@@ -19,6 +19,7 @@ WORKDIR /app
 COPY --from=builder /app/rpatch-agent .
 
 # Healthy while the agent is connected: its last heartbeat is at most 60 s old.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+# Ten retries: a restart of the server must not mark every agent unhealthy.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=10 \
   CMD ["./rpatch-agent", "--status"]
 CMD ["./rpatch-agent"]
