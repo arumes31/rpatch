@@ -167,6 +167,7 @@ func run(ctx context.Context, c *client, o Options) (*Report, error) {
 			rep.logf("inspect %.12s failed: %v", it.ID, err)
 			continue
 		}
+		c.dropInheritedRef(ctx, ct)
 		inspected[ct.name()] = ct
 	}
 	c.recoverLeftovers(ctx, inspected, o, rep)

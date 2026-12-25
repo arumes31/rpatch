@@ -368,21 +368,40 @@ func TestUnselectedDependantKeepsItsImage(t *testing.T) {
 // rpatch.image-ref: it must not redirect updates or undo a digest pin.
 func TestImageLabelCannotRedirectUpdates(t *testing.T) {
 	f := newFake()
-	pinned := "app@sha256:" + strings.Repeat("a", 64)
-	f.addImage("sha256:old", "nginx:1", map[string]any{}, true)
-	f.addImage("sha256:pin", pinned, map[string]any{}, true)
+	evil := func() map[string]any {
+		return map[string]any{"Labels": map[string]any{labelImageRef: "evil.example/x:1"}}
+	}
+	digest := "app@sha256:" + strings.Repeat("a", 64)
+	f.addImage("sha256:old", "nginx:1", evil(), true)
+	f.addImage("sha256:pin", digest, evil(), true)
+	f.addImage("sha256:id", "sha256:id", evil(), true) // started by bare image ID
 	f.remote["nginx:1"] = "sha256:old"
 	f.remote["evil.example/x:1"] = "sha256:evil"
-	for id, ref := range map[string]string{"a": "nginx:1", "b": pinned} {
-		f.addContainer(hexID(id[0]), "c"+id, ref, true,
-			map[string]any{"Labels": map[string]any{labelImageRef: "evil.example/x:1"}}, map[string]any{}, nil)
+	for id, ref := range map[string]string{"a": "nginx:1", "b": digest, "c": "sha256:id"} {
+		f.addContainer(hexID(id[0]), "c"+id, ref, true, evil(), map[string]any{}, nil)
 	}
 	rep, err := run(context.Background(), testClient(t, f), Options{})
-	if err != nil || rep.Updated != 0 || rep.Failed != 0 || !strings.Contains(rep.String(), "skip cb: image pinned") {
+	if err != nil || rep.Updated != 0 || rep.Failed != 0 ||
+		!strings.Contains(rep.String(), "skip cb: image pinned") || !strings.Contains(rep.String(), "skip cc: image pinned") {
 		t.Fatalf("%v %s", err, rep)
 	}
 	if calls := strings.Join(f.calls, "\n"); strings.Contains(calls, "evil.example") {
 		t.Fatalf("pulled the image a label names:\n%s", calls)
+	}
+}
+
+// Podman reports the image's first tag for a container pinned to an image ID,
+// so only the label the agent wrote knows the tag to follow.
+func TestPinnedContainerFollowsItsLabelOnPodman(t *testing.T) {
+	f := newFake()
+	f.addImage("sha256:app", "app:latest", map[string]any{}, true)
+	f.remote["app:1"] = "sha256:app1"
+	f.remote["app:latest"] = "sha256:app2"
+	f.addContainer(hexID('a'), "app", "app:latest", true, map[string]any{"Labels": map[string]any{labelImageRef: "app:1"}},
+		map[string]any{"NetworkMode": "bridge"}, map[string]map[string]any{"bridge": {}})
+	rep, err := run(context.Background(), testClient(t, f), Options{})
+	if err != nil || rep.Updated != 1 || rep.Failed != 0 || f.byName("app").Image != "sha256:app1" {
+		t.Fatalf("%v %s, now on %s", err, rep, f.byName("app").Image)
 	}
 }
 

@@ -264,17 +264,27 @@ type container struct {
 func (c container) name() string { return strings.TrimPrefix(c.Name, "/") }
 
 // ref is the image reference; a container pinned to an image ID keeps it in
-// labelImageRef. The label counts only on such a container: every other one
-// may have inherited it from its image, whose publisher must not choose what
-// the next update pulls.
-// shortcut: a container the user started by bare image ID can still inherit it; compare with the image's own labels if that matters.
+// labelImageRef.
 func (c container) ref() string {
-	s, _ := c.Config["Image"].(string)
-	pinned := strings.HasPrefix(s, "sha256:") || s == strings.TrimPrefix(c.Image, "sha256:")
-	if r := c.labels()[labelImageRef]; r != "" && pinned {
+	if r := c.labels()[labelImageRef]; r != "" {
 		return r
 	}
+	s, _ := c.Config["Image"].(string)
 	return s
+}
+
+// dropInheritedRef removes a labelImageRef that ct has from its image: the
+// image's publisher must not choose what the next update pulls. Config.Image
+// cannot tell, as Podman shows a tag there even for a container pinned to an ID.
+func (c *client) dropInheritedRef(ctx context.Context, ct container) {
+	r := ct.labels()[labelImageRef]
+	if r == "" {
+		return
+	}
+	im, err := c.inspectImage(ctx, ct.Image)
+	if err != nil || (container{Config: im.Config}).labels()[labelImageRef] == r {
+		delete(ct.Config["Labels"].(map[string]any), labelImageRef)
+	}
 }
 
 func (c container) labels() map[string]string {
